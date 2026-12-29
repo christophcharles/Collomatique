@@ -4,14 +4,18 @@
 use std::sync::Arc;
 
 use collomatique_constraints_colloscopes::{ExactBackend, ExactPhase, ExactTelemetry};
-use collomatique_ir_solver::{SolverPhase, VisualSnapshot};
+use collomatique_ir_solver::{SolveStatus, SolverPhase, VisualSnapshot};
 use collomatique_model_ir::IrStats;
 use gtk::pango;
-use gtk::prelude::{BoxExt, ButtonExt, GridExt, WidgetExt};
+use gtk::prelude::{BoxExt, ButtonExt, GridExt, ToggleButtonExt, WidgetExt};
 use relm4::gtk;
 
 use super::cbc_console::{CbcConsoleView, ConsoleRingBuffer};
+use super::convergence_chart::ConvergenceChart;
 use super::minimap::{ColloscopeMinimap, MinimapFrame, MinimapLayout};
+
+/// Tab name for the main dashboard page in `adw::ViewStack`.
+pub(crate) const DASHBOARD_TAB: &str = "dashboard";
 
 /// Tab name for the exact-solver detail page in `adw::ViewStack`.
 pub(crate) const EXACT_TAB: &str = "exact";
@@ -19,15 +23,80 @@ pub(crate) const EXACT_TAB: &str = "exact";
 /// Maximum characters displayed per line in the compact 4-line exact-solver card preview.
 const CBC_PREVIEW_MAX_CHARS: usize = 58;
 
-/// Fixed horizontal width (px) for compact heuristic worker dashboard cards.
+/// Fixed horizontal width (px) for compact heuristic worker dashboard cards
+/// and the single-preview dashboard tab card (first-solution mode).
 const HEURISTIC_CARD_WIDTH: i32 = 210;
+
+/// Fixed horizontal width (px) for the combined dashboard tab card
+/// (best-solution minimap + convergence sparkline side by side).
+const DASHBOARD_CARD_WIDE_WIDTH: i32 = 300;
 
 /// Fixed horizontal width (px) for the compact exact-solver dashboard card.
 const EXACT_CARD_WIDTH: i32 = 320;
 
+/// Fixed width (px) for the right-hand stats / ILP-metrics sidebar on detail tabs.
+const DETAIL_SIDEBAR_WIDTH: i32 = 300;
+
 /// Maximum character width requested by compact exact-solver console preview labels
 /// so live log lines never widen the fixed-size card.
 const EXACT_PREVIEW_MAX_WIDTH_CHARS: i32 = 38;
+
+/// Registers the lightweight CSS classes used by the permanent bottom visual tab bar
+/// once per display, built from Libadwaita's semantic theme colors.
+pub(crate) fn ensure_solver_tabs_css() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            #[allow(deprecated)]
+            provider.load_from_data(
+                ".solver-tab-bar {\n\
+                    background-color: alpha(@window_fg_color, 0.03);\n\
+                }\n\
+                button.solver-tab-card {\n\
+                    padding: 0;\n\
+                    transition: box-shadow 120ms ease, background-color 120ms ease;\n\
+                }\n\
+                button.solver-tab-card:checked {\n\
+                    box-shadow: inset 0 0 0 2px @accent_bg_color;\n\
+                    background-color: alpha(@accent_bg_color, 0.10);\n\
+                }\n\
+                button.solver-tab-card:checked:hover {\n\
+                    background-color: alpha(@accent_bg_color, 0.14);\n\
+                }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+    });
+}
+
+/// Format the compact one-line subtitle on the permanent `Tableau de bord` thumbnail tab.
+pub(crate) fn format_dashboard_card_subtitle(
+    best_objective: Option<f64>,
+    dual_bound: Option<f64>,
+    finished_status: Option<SolveStatus>,
+) -> String {
+    if let Some(obj) = best_objective.filter(|v| v.is_finite()) {
+        let obj_str = format_objective(Some(obj));
+        if finished_status == Some(SolveStatus::Optimal) {
+            return format!("Optimal · {obj_str}");
+        }
+        if let Some(gap_str) = format_gap(Some(obj), dual_bound) {
+            return format!("{obj_str} · {gap_str}");
+        }
+        return obj_str;
+    }
+
+    match finished_status {
+        Some(SolveStatus::Infeasible) => "Infaisable".to_string(),
+        Some(_) => "Aucune solution".to_string(),
+        None => "Recherche…".to_string(),
+    }
+}
 
 /// All CSS accent/status classes dynamically toggled on exact-solver phase badges.
 const CBC_PHASE_CSS_CLASSES: [&str; 5] = ["dimmed", "accent", "success", "warning", "error"];
@@ -35,12 +104,14 @@ const CBC_PHASE_CSS_CLASSES: [&str; 5] = ["dimmed", "accent", "success", "warnin
 /// Backend-specific French UI labels for the exact-solver dashboard card and detail tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExactUiLabels {
+    #[allow(dead_code)]
     pub tab_title: &'static str,
     pub card_title: &'static str,
     pub card_tooltip: &'static str,
     pub detail_header_title: &'static str,
     pub solutions_caption: &'static str,
     pub best_primal_caption: &'static str,
+    #[allow(dead_code)]
     pub console_caption: &'static str,
 }
 
@@ -354,6 +425,7 @@ impl HeuristicWorkerState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn title(&self) -> String {
         format!("Heuristique {}", self.worker_id + 1)
     }
@@ -589,26 +661,24 @@ pub(crate) fn format_cbc_metrics(
 // GTK4 dynamic widget helpers
 // ---------------------------------------------------------------------------
 
-fn make_stat_cell(grid: &gtk::Grid, col: i32, row: i32, caption: &str) -> gtk::Label {
-    let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    cell.set_hexpand(true);
-
+fn make_sidebar_stat_row(grid: &gtk::Grid, row: i32, caption: &str) -> gtk::Label {
     let key = gtk::Label::new(Some(caption));
     key.add_css_class("caption");
     key.add_css_class("dimmed");
     key.set_halign(gtk::Align::Start);
     key.set_xalign(0.0);
+    key.set_hexpand(true);
+    key.set_ellipsize(pango::EllipsizeMode::End);
 
     let val = gtk::Label::new(Some("-"));
-    val.add_css_class("heading");
+    val.add_css_class("caption");
     val.add_css_class("numeric");
-    val.set_halign(gtk::Align::Start);
-    val.set_xalign(0.0);
+    val.set_halign(gtk::Align::End);
+    val.set_xalign(1.0);
     val.set_ellipsize(pango::EllipsizeMode::End);
 
-    cell.append(&key);
-    cell.append(&val);
-    grid.attach(&cell, col, row, 1, 1);
+    grid.attach(&key, 0, row, 1, 1);
+    grid.attach(&val, 1, row, 1, 1);
     val
 }
 
@@ -619,9 +689,113 @@ fn apply_cbc_phase_class(label: &gtk::Label, css_class: &str) {
     label.add_css_class(css_class);
 }
 
-/// Clickable dashboard summary card for one heuristic worker thread.
+/// Permanent first tab card in the bottom visual tab bar representing the main
+/// dashboard (`Tableau de bord`), displaying the best-solution minimap alongside
+/// an optional convergence sparkline in continuous optimization mode.
+pub(crate) struct DashboardCardWidgets {
+    pub card_button: gtk::ToggleButton,
+    subtitle_label: gtk::Label,
+    pub minimap: ColloscopeMinimap,
+    chart_frame: gtk::Box,
+    pub chart: ConvergenceChart,
+}
+
+impl DashboardCardWidgets {
+    pub(crate) fn new(on_select: impl Fn(String) + 'static) -> Self {
+        let card_button = gtk::ToggleButton::new();
+        card_button.add_css_class("card");
+        card_button.add_css_class("solver-tab-card");
+        card_button.set_size_request(DASHBOARD_CARD_WIDE_WIDTH, -1);
+        card_button.set_hexpand(false);
+        card_button.set_halign(gtk::Align::Start);
+        card_button.set_active(true);
+        card_button.set_tooltip_text(Some("Afficher le tableau de bord global"));
+        card_button.connect_toggled(move |btn| {
+            if btn.is_active() {
+                on_select(DASHBOARD_TAB.to_string());
+            }
+        });
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        root.set_margin_top(6);
+        root.set_margin_bottom(6);
+        root.set_margin_start(8);
+        root.set_margin_end(8);
+
+        let title_label = gtk::Label::new(Some("Tableau de bord"));
+        title_label.add_css_class("caption-heading");
+        title_label.set_halign(gtk::Align::Start);
+
+        let subtitle_label = gtk::Label::new(Some("Recherche…"));
+        subtitle_label.add_css_class("caption");
+        subtitle_label.add_css_class("numeric");
+        subtitle_label.add_css_class("dimmed");
+        subtitle_label.set_halign(gtk::Align::Start);
+        subtitle_label.set_xalign(0.0);
+        subtitle_label.set_ellipsize(pango::EllipsizeMode::End);
+        subtitle_label.set_max_width_chars(34);
+
+        let previews = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        previews.set_hexpand(true);
+
+        let minimap = ColloscopeMinimap::new_compact();
+        minimap.set_size_request(134, 62);
+
+        let minimap_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        minimap_frame.add_css_class("frame");
+        minimap_frame.set_hexpand(true);
+        minimap_frame.set_overflow(gtk::Overflow::Hidden);
+        minimap_frame.append(&minimap);
+
+        let chart = ConvergenceChart::new_compact();
+        chart.set_size_request(134, 62);
+
+        let chart_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        chart_frame.add_css_class("frame");
+        chart_frame.set_hexpand(true);
+        chart_frame.set_overflow(gtk::Overflow::Hidden);
+        chart_frame.append(&chart);
+
+        previews.append(&minimap_frame);
+        previews.append(&chart_frame);
+
+        root.append(&title_label);
+        root.append(&subtitle_label);
+        root.append(&previews);
+        card_button.set_child(Some(&root));
+
+        Self {
+            card_button,
+            subtitle_label,
+            minimap,
+            chart_frame,
+            chart,
+        }
+    }
+
+    /// Adapt card width and preview layout depending on whether the convergence chart is active.
+    pub(crate) fn set_show_chart(&self, show_chart: bool) {
+        self.chart_frame.set_visible(show_chart);
+        if show_chart {
+            self.card_button
+                .set_size_request(DASHBOARD_CARD_WIDE_WIDTH, -1);
+            self.minimap.set_size_request(134, 62);
+            self.subtitle_label.set_max_width_chars(34);
+        } else {
+            self.card_button.set_size_request(HEURISTIC_CARD_WIDTH, -1);
+            self.minimap.set_size_request(184, 62);
+            self.subtitle_label.set_max_width_chars(24);
+        }
+    }
+
+    pub(crate) fn set_subtitle(&self, text: &str) {
+        self.subtitle_label.set_label(text);
+    }
+}
+
+/// Clickable tab card for one heuristic worker thread in the bottom visual tab bar.
 pub(crate) struct HeuristicCardWidgets {
-    pub card_button: gtk::Button,
+    pub card_button: gtk::ToggleButton,
     leader_label: gtk::Label,
     status_label: gtk::Label,
     pub minimap: ColloscopeMinimap,
@@ -631,11 +805,14 @@ impl HeuristicCardWidgets {
     pub(crate) fn new(
         worker_id: usize,
         is_leader: bool,
+        tab_group: &gtk::ToggleButton,
         on_select: impl Fn(String) + 'static,
     ) -> Self {
         let page_name = format!("worker-{worker_id}");
-        let card_button = gtk::Button::new();
+        let card_button = gtk::ToggleButton::new();
+        card_button.set_group(Some(tab_group));
         card_button.add_css_class("card");
+        card_button.add_css_class("solver-tab-card");
         card_button.set_size_request(HEURISTIC_CARD_WIDTH, -1);
         card_button.set_hexpand(false);
         card_button.set_halign(gtk::Align::Start);
@@ -643,8 +820,10 @@ impl HeuristicCardWidgets {
             "Ouvrir l'onglet détaillé Heuristique {}",
             worker_id + 1
         )));
-        card_button.connect_clicked(move |_| {
-            on_select(page_name.clone());
+        card_button.connect_toggled(move |btn| {
+            if btn.is_active() {
+                on_select(page_name.clone());
+            }
         });
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -713,14 +892,17 @@ impl HeuristicCardWidgets {
     }
 }
 
-/// Dedicated detail tab (`adw::ViewStack` page) for one heuristic worker thread.
+/// Dedicated detail tab (`adw::ViewStack` page) for one heuristic worker thread,
+/// laid out as a two-column view: large live minimap on the left, technical stats
+/// sidebar on the right.
 pub(crate) struct HeuristicTabWidgets {
     pub page_root: gtk::Box,
     leader_badge: gtk::Label,
     phase_label: gtk::Label,
     epoch_label: gtk::Label,
-    objectives_label: gtk::Label,
     pub minimap: ColloscopeMinimap,
+    current_obj_val: gtk::Label,
+    best_obj_val: gtk::Label,
     nodes_val: gtk::Label,
     backtracks_val: gtk::Label,
     propagations_val: gtk::Label,
@@ -734,7 +916,7 @@ pub(crate) struct HeuristicTabWidgets {
 
 impl HeuristicTabWidgets {
     pub(crate) fn new(worker_id: usize, is_leader: bool) -> Self {
-        let page_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let page_root = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         page_root.set_hexpand(true);
         page_root.set_vexpand(true);
         page_root.set_margin_top(10);
@@ -742,20 +924,16 @@ impl HeuristicTabWidgets {
         page_root.set_margin_start(12);
         page_root.set_margin_end(12);
 
-        // Header bar card: title, leader badge, phase, epoch, objectives.
-        let header_card = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        header_card.add_css_class("card");
-        header_card.set_margin_bottom(0);
+        // Left column: worker header + large live minimap.
+        let left_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        left_col.set_hexpand(true);
+        left_col.set_vexpand(true);
 
-        let header_inner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header_inner.set_hexpand(true);
-        header_inner.set_margin_top(8);
-        header_inner.set_margin_bottom(8);
-        header_inner.set_margin_start(12);
-        header_inner.set_margin_end(12);
+        let left_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        left_header.set_valign(gtk::Align::Center);
 
         let title = gtk::Label::new(Some(&format!("Heuristique {}", worker_id + 1)));
-        title.add_css_class("title-4");
+        title.add_css_class("heading");
         title.set_halign(gtk::Align::Start);
 
         let leader_badge = gtk::Label::new(Some("★ Leader"));
@@ -770,25 +948,16 @@ impl HeuristicTabWidgets {
         let epoch_label = gtk::Label::new(Some("-"));
         epoch_label.add_css_class("caption");
         epoch_label.add_css_class("numeric");
+        epoch_label.add_css_class("dimmed");
+        epoch_label.set_halign(gtk::Align::End);
+        epoch_label.set_hexpand(true);
         epoch_label.set_ellipsize(pango::EllipsizeMode::End);
 
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
+        left_header.append(&title);
+        left_header.append(&leader_badge);
+        left_header.append(&phase_label);
+        left_header.append(&epoch_label);
 
-        let objectives_label = gtk::Label::new(Some("Courant : -  ·  Meilleur local : -"));
-        objectives_label.add_css_class("caption");
-        objectives_label.add_css_class("numeric");
-        objectives_label.set_ellipsize(pango::EllipsizeMode::End);
-
-        header_inner.append(&title);
-        header_inner.append(&leader_badge);
-        header_inner.append(&phase_label);
-        header_inner.append(&epoch_label);
-        header_inner.append(&spacer);
-        header_inner.append(&objectives_label);
-        header_card.append(&header_inner);
-
-        // Large live ColloscopeMinimap.
         let minimap = ColloscopeMinimap::new();
         let minimap_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         minimap_card.add_css_class("card");
@@ -797,42 +966,75 @@ impl HeuristicTabWidgets {
         minimap_card.set_vexpand(true);
         minimap_card.append(&minimap);
 
-        // Full technical statistics grid (3x3).
+        left_col.append(&left_header);
+        left_col.append(&minimap_card);
+
+        // Right column: fixed-width technical statistics sidebar.
+        let right_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        right_col.set_hexpand(false);
+        right_col.set_vexpand(true);
+        right_col.set_size_request(DETAIL_SIDEBAR_WIDTH, -1);
+
+        let right_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        right_header.set_valign(gtk::Align::Center);
+        let stats_title = gtk::Label::new(Some("Statistiques"));
+        stats_title.add_css_class("heading");
+        stats_title.set_halign(gtk::Align::Start);
+        stats_title.set_hexpand(true);
+        right_header.append(&stats_title);
+
         let stats_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stats_card.add_css_class("card");
+        stats_card.set_hexpand(true);
+        stats_card.set_vexpand(true);
 
         let grid = gtk::Grid::new();
-        grid.set_column_spacing(18);
-        grid.set_row_spacing(10);
-        grid.set_column_homogeneous(true);
-        grid.set_margin_top(10);
-        grid.set_margin_bottom(10);
-        grid.set_margin_start(12);
-        grid.set_margin_end(12);
+        grid.set_column_spacing(12);
+        grid.set_row_spacing(8);
+        grid.set_hexpand(true);
+        grid.set_valign(gtk::Align::Start);
 
-        let nodes_val = make_stat_cell(&grid, 0, 0, "Nœuds");
-        let backtracks_val = make_stat_cell(&grid, 1, 0, "Backtracks");
-        let propagations_val = make_stat_cell(&grid, 2, 0, "Propagations");
-        let rollbacks_val = make_stat_cell(&grid, 0, 1, "Rollbacks inter-époques");
-        let restarts_val = make_stat_cell(&grid, 1, 1, "Redémarrages");
-        let solutions_val = make_stat_cell(&grid, 2, 1, "Solutions locales");
-        let lns_val = make_stat_cell(&grid, 0, 2, "LNS (amél. / itér.)");
-        let max_epoch_val = make_stat_cell(&grid, 1, 2, "Époque maximale");
-        let constraints_val = make_stat_cell(&grid, 2, 2, "Contraintes (présolve)");
+        let current_obj_val = make_sidebar_stat_row(&grid, 0, "Score courant");
+        let best_obj_val = make_sidebar_stat_row(&grid, 1, "Meilleur local");
+        let nodes_val = make_sidebar_stat_row(&grid, 2, "Nœuds");
+        let backtracks_val = make_sidebar_stat_row(&grid, 3, "Backtracks");
+        let propagations_val = make_sidebar_stat_row(&grid, 4, "Propagations");
+        let rollbacks_val = make_sidebar_stat_row(&grid, 5, "Rollbacks inter-époques");
+        let restarts_val = make_sidebar_stat_row(&grid, 6, "Redémarrages");
+        let solutions_val = make_sidebar_stat_row(&grid, 7, "Solutions locales");
+        let lns_val = make_sidebar_stat_row(&grid, 8, "LNS (amél. / itér.)");
+        let max_epoch_val = make_sidebar_stat_row(&grid, 9, "Époque maximale");
+        let constraints_val = make_sidebar_stat_row(&grid, 10, "Contraintes (présolve)");
 
-        stats_card.append(&grid);
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_hexpand(true);
+        scroller.set_vexpand(true);
+        scroller.set_margin_top(10);
+        scroller.set_margin_bottom(10);
+        scroller.set_margin_start(12);
+        scroller.set_margin_end(12);
+        scroller.set_child(Some(&grid));
+        stats_card.append(&scroller);
 
-        page_root.append(&header_card);
-        page_root.append(&minimap_card);
-        page_root.append(&stats_card);
+        right_col.append(&right_header);
+        right_col.append(&stats_card);
+
+        let header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+        header_size_group.add_widget(&left_header);
+        header_size_group.add_widget(&right_header);
+
+        page_root.append(&left_col);
+        page_root.append(&right_col);
 
         Self {
             page_root,
             leader_badge,
             phase_label,
             epoch_label,
-            objectives_label,
             minimap,
+            current_obj_val,
+            best_obj_val,
             nodes_val,
             backtracks_val,
             propagations_val,
@@ -859,10 +1061,8 @@ impl HeuristicTabWidgets {
         let m = state.detail_metrics(ir_stats);
         self.phase_label.set_label(m.phase);
         self.epoch_label.set_label(&m.epoch);
-        self.objectives_label.set_label(&format!(
-            "Courant : {}  ·  Meilleur local : {}",
-            m.current_objective, m.best_objective
-        ));
+        self.current_obj_val.set_label(&m.current_objective);
+        self.best_obj_val.set_label(&m.best_objective);
         self.nodes_val.set_label(&m.nodes_and_rate);
         self.backtracks_val.set_label(&m.backtracks);
         self.propagations_val.set_label(&m.propagations);
@@ -891,11 +1091,12 @@ impl HeuristicWorkerUi {
     pub(crate) fn new(
         worker_id: usize,
         is_leader: bool,
+        tab_group: &gtk::ToggleButton,
         on_select: impl Fn(String) + 'static,
     ) -> Self {
         Self {
             page_name: format!("worker-{worker_id}"),
-            card: HeuristicCardWidgets::new(worker_id, is_leader, on_select),
+            card: HeuristicCardWidgets::new(worker_id, is_leader, tab_group, on_select),
             tab: HeuristicTabWidgets::new(worker_id, is_leader),
         }
     }
@@ -919,9 +1120,9 @@ impl HeuristicWorkerUi {
     }
 }
 
-/// Clickable dashboard summary card for the exact ILP solver (live phase, dual bound, 4-line console preview).
+/// Clickable tab card for the exact ILP solver (live phase, dual bound, 4-line console preview).
 pub(crate) struct CbcCardWidgets {
-    pub card_button: gtk::Button,
+    pub card_button: gtk::ToggleButton,
     phase_label: gtk::Label,
     bound_label: gtk::Label,
     preview_lines: [gtk::Label; 4],
@@ -931,18 +1132,23 @@ impl CbcCardWidgets {
     pub(crate) fn new(
         backend: ExactBackend,
         exact_threads: usize,
+        tab_group: &gtk::ToggleButton,
         on_select: impl Fn(String) + 'static,
     ) -> Self {
         let labels = ExactUiLabels::for_backend(backend);
 
-        let card_button = gtk::Button::new();
+        let card_button = gtk::ToggleButton::new();
+        card_button.set_group(Some(tab_group));
         card_button.add_css_class("card");
+        card_button.add_css_class("solver-tab-card");
         card_button.set_size_request(EXACT_CARD_WIDTH, -1);
         card_button.set_hexpand(false);
         card_button.set_halign(gtk::Align::Start);
         card_button.set_tooltip_text(Some(labels.card_tooltip));
-        card_button.connect_clicked(move |_| {
-            on_select(EXACT_TAB.to_string());
+        card_button.connect_toggled(move |btn| {
+            if btn.is_active() {
+                on_select(EXACT_TAB.to_string());
+            }
         });
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -1030,7 +1236,8 @@ impl CbcCardWidgets {
     }
 }
 
-/// Dedicated exact-solver detail tab with ILP/cooperation KPIs and permanently visible console.
+/// Dedicated exact-solver detail tab laid out as a two-column view:
+/// permanently visible live console on the left, ILP & cooperation metrics sidebar on the right.
 pub(crate) struct CbcTabWidgets {
     pub page_root: gtk::Box,
     phase_label: gtk::Label,
@@ -1050,7 +1257,7 @@ impl CbcTabWidgets {
     pub(crate) fn new(backend: ExactBackend, exact_threads: usize) -> Self {
         let labels = ExactUiLabels::for_backend(backend);
 
-        let page_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let page_root = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         page_root.set_hexpand(true);
         page_root.set_vexpand(true);
         page_root.set_margin_top(10);
@@ -1058,24 +1265,21 @@ impl CbcTabWidgets {
         page_root.set_margin_start(12);
         page_root.set_margin_end(12);
 
-        // Header card with phase badge and human-readable status detail.
-        let header_card = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header_card.add_css_class("card");
+        // Left column: solver title/phase header + full-height scrollable live console.
+        let left_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        left_col.set_hexpand(true);
+        left_col.set_vexpand(true);
 
-        let header_inner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header_inner.set_hexpand(true);
-        header_inner.set_margin_top(8);
-        header_inner.set_margin_bottom(8);
-        header_inner.set_margin_start(12);
-        header_inner.set_margin_end(12);
+        let left_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        left_header.set_valign(gtk::Align::Center);
 
         let detail_header = ExactUiLabels::format_detail_header(backend, exact_threads);
         let title = gtk::Label::new(Some(&detail_header));
-        title.add_css_class("title-4");
+        title.add_css_class("heading");
         title.set_halign(gtk::Align::Start);
 
         let phase_label = gtk::Label::new(Some(format_cbc_phase(ExactPhase::WaitingWarmStart)));
-        phase_label.add_css_class("heading");
+        phase_label.add_css_class("caption-heading");
         phase_label.add_css_class(cbc_phase_css_class(ExactPhase::WaitingWarmStart));
 
         let status_detail_label = gtk::Label::new(None);
@@ -1087,47 +1291,69 @@ impl CbcTabWidgets {
         status_detail_label.set_ellipsize(pango::EllipsizeMode::End);
         status_detail_label.set_visible(false);
 
-        header_inner.append(&title);
-        header_inner.append(&phase_label);
-        header_inner.append(&status_detail_label);
-        header_card.append(&header_inner);
-
-        // ILP & cooperation metrics grid (4x2).
-        let kpi_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        kpi_card.add_css_class("card");
-
-        let grid = gtk::Grid::new();
-        grid.set_column_spacing(18);
-        grid.set_row_spacing(10);
-        grid.set_column_homogeneous(true);
-        grid.set_margin_top(10);
-        grid.set_margin_bottom(10);
-        grid.set_margin_start(12);
-        grid.set_margin_end(12);
-
-        let ilp_dims_val = make_stat_cell(&grid, 0, 0, "Dimensions ILP");
-        let warm_start_val = make_stat_cell(&grid, 1, 0, "Warm-start initial");
-        let live_injections_val = make_stat_cell(&grid, 2, 0, "Injections à chaud");
-        let cbc_solutions_val = make_stat_cell(&grid, 3, 0, labels.solutions_caption);
-        let dual_bound_val = make_stat_cell(&grid, 0, 1, "Borne duale");
-        let gap_val = make_stat_cell(&grid, 1, 1, "Écart d'optimalité");
-        let cbc_best_val = make_stat_cell(&grid, 2, 1, labels.best_primal_caption);
-        let nodes_val = make_stat_cell(&grid, 3, 1, "Nœuds Branch-and-Bound");
-
-        kpi_card.append(&grid);
-
-        // Console header label + permanently mounted scrollable console (zero toggle button).
-        let console_caption = gtk::Label::new(Some(labels.console_caption));
-        console_caption.add_css_class("caption-heading");
-        console_caption.add_css_class("dimmed");
-        console_caption.set_halign(gtk::Align::Start);
+        left_header.append(&title);
+        left_header.append(&phase_label);
+        left_header.append(&status_detail_label);
 
         let console = CbcConsoleView::new();
 
-        page_root.append(&header_card);
-        page_root.append(&kpi_card);
-        page_root.append(&console_caption);
-        page_root.append(console.widget());
+        left_col.append(&left_header);
+        left_col.append(console.widget());
+
+        // Right column: fixed-width ILP & cooperation metrics sidebar.
+        let right_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        right_col.set_hexpand(false);
+        right_col.set_vexpand(true);
+        right_col.set_size_request(DETAIL_SIDEBAR_WIDTH, -1);
+
+        let right_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        right_header.set_valign(gtk::Align::Center);
+        let metrics_title = gtk::Label::new(Some("Métriques ILP"));
+        metrics_title.add_css_class("heading");
+        metrics_title.set_halign(gtk::Align::Start);
+        metrics_title.set_hexpand(true);
+        right_header.append(&metrics_title);
+
+        let kpi_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        kpi_card.add_css_class("card");
+        kpi_card.set_hexpand(true);
+        kpi_card.set_vexpand(true);
+
+        let grid = gtk::Grid::new();
+        grid.set_column_spacing(12);
+        grid.set_row_spacing(8);
+        grid.set_hexpand(true);
+        grid.set_valign(gtk::Align::Start);
+
+        let ilp_dims_val = make_sidebar_stat_row(&grid, 0, "Dimensions ILP");
+        let warm_start_val = make_sidebar_stat_row(&grid, 1, "Warm-start initial");
+        let live_injections_val = make_sidebar_stat_row(&grid, 2, "Injections à chaud");
+        let cbc_solutions_val = make_sidebar_stat_row(&grid, 3, labels.solutions_caption);
+        let dual_bound_val = make_sidebar_stat_row(&grid, 4, "Borne duale");
+        let gap_val = make_sidebar_stat_row(&grid, 5, "Écart d'optimalité");
+        let cbc_best_val = make_sidebar_stat_row(&grid, 6, labels.best_primal_caption);
+        let nodes_val = make_sidebar_stat_row(&grid, 7, "Nœuds Branch & Bound");
+
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_hexpand(true);
+        scroller.set_vexpand(true);
+        scroller.set_margin_top(10);
+        scroller.set_margin_bottom(10);
+        scroller.set_margin_start(12);
+        scroller.set_margin_end(12);
+        scroller.set_child(Some(&grid));
+        kpi_card.append(&scroller);
+
+        right_col.append(&right_header);
+        right_col.append(&kpi_card);
+
+        let header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+        header_size_group.add_widget(&left_header);
+        header_size_group.add_widget(&right_header);
+
+        page_root.append(&left_col);
+        page_root.append(&right_col);
 
         Self {
             page_root,
@@ -1172,10 +1398,11 @@ impl CbcWorkerUi {
     pub(crate) fn new(
         backend: ExactBackend,
         exact_threads: usize,
+        tab_group: &gtk::ToggleButton,
         on_select: impl Fn(String) + 'static,
     ) -> Self {
         Self {
-            card: CbcCardWidgets::new(backend, exact_threads, on_select),
+            card: CbcCardWidgets::new(backend, exact_threads, tab_group, on_select),
             tab: CbcTabWidgets::new(backend, exact_threads),
         }
     }
@@ -1627,5 +1854,33 @@ mod tests {
         assert_eq!(preview_lines[2], "line-4");
         assert!(preview_lines[3].ends_with('…'));
         assert_eq!(preview_lines[3].chars().count(), CBC_PREVIEW_MAX_CHARS);
+    }
+
+    #[test]
+    fn dashboard_card_subtitle_formats_all_lifecycle_states() {
+        assert_eq!(
+            format_dashboard_card_subtitle(None, None, None),
+            "Recherche…"
+        );
+        assert_eq!(
+            format_dashboard_card_subtitle(None, None, Some(SolveStatus::Infeasible)),
+            "Infaisable"
+        );
+        assert_eq!(
+            format_dashboard_card_subtitle(None, None, Some(SolveStatus::Stopped)),
+            "Aucune solution"
+        );
+        assert_eq!(
+            format_dashboard_card_subtitle(Some(1_420.0), None, None),
+            "1\u{202f}420,0"
+        );
+        assert_eq!(
+            format_dashboard_card_subtitle(Some(100.0), Some(85.0), None),
+            "100,0 · 15,0 %"
+        );
+        assert_eq!(
+            format_dashboard_card_subtitle(Some(42.0), Some(42.0), Some(SolveStatus::Optimal)),
+            "Optimal · 42,0"
+        );
     }
 }

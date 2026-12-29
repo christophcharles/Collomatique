@@ -11,7 +11,8 @@ use adw::prelude::{AdwDialogExt, AlertDialogExt, AlertDialogExtManual};
 use gtk::glib;
 use gtk::pango;
 use gtk::prelude::{
-    BoxExt, ButtonExt, Cast, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt, ToggleButtonExt,
+    WidgetExt,
 };
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
@@ -31,15 +32,17 @@ use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
 use crate::editor::ir_solver::cbc_console::ConsoleRingBuffer;
-use crate::editor::ir_solver::convergence_chart::{ConvergenceChart, ScaleMode, format_time_label};
+use crate::editor::ir_solver::convergence_chart::{
+    ConvergenceChart, ConvergenceSeries, ScaleMode, format_time_label,
+};
 use crate::editor::ir_solver::minimap::{
     ColloscopeMinimap, MinimapFrame, MinimapLayout, extract_root_fixed_mask,
 };
 use crate::editor::ir_solver::score_breakdown::{ScoreBreakdown, compute_score_breakdown};
 use crate::editor::ir_solver::worker_views::{
-    CbcWorkerUi, EXACT_TAB, ExactUiLabels, HeuristicWorkerState, HeuristicWorkerUi,
-    format_cbc_card_preview, format_cbc_metrics, format_count, format_gap, format_objective,
-    valid_dual_bound,
+    CbcWorkerUi, DASHBOARD_TAB, DashboardCardWidgets, EXACT_TAB, HeuristicWorkerState,
+    HeuristicWorkerUi, ensure_solver_tabs_css, format_cbc_card_preview, format_cbc_metrics,
+    format_count, format_dashboard_card_subtitle, format_gap, format_objective, valid_dual_bound,
 };
 use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
@@ -51,9 +54,6 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 /// phase-transition `CbcStatus`, `Finished`, and `Failed` use `blocking_send`
 /// and are never lost.
 const WORKER_CHANNEL_CAPACITY: usize = 64;
-
-/// Tab name for the main dashboard page in `adw::ViewStack`.
-const DASHBOARD_TAB: &str = "dashboard";
 
 /// Number of live console lines shown on the dashboard exact-solver summary card.
 const CBC_CARD_PREVIEW_LINES: usize = 4;
@@ -473,6 +473,7 @@ pub struct Dialog {
     // Imperative GTK4 containers mounted via `#[local_ref]` in `view!`.
     view_stack: adw::ViewStack,
     cards_strip_box: gtk::Box,
+    dashboard_card: DashboardCardWidgets,
     left_breakdown_slot: gtk::Box,
     right_breakdown_slot: gtk::Box,
     breakdown_card: gtk::Box,
@@ -707,7 +708,28 @@ impl Dialog {
             self.leader_or_fallback_snapshot(),
             self.root_fixed_mask.as_deref(),
         );
+        self.dashboard_card.minimap.set_frame(frame.clone());
         self.minimap.set_frame(frame);
+    }
+
+    fn refresh_dashboard_card_subtitle(&self) {
+        let finished_status = match self.phase {
+            DialogPhase::Finished(status) => Some(status),
+            _ => None,
+        };
+        let subtitle = format_dashboard_card_subtitle(
+            self.best_objective(),
+            self.effective_dual_bound(),
+            finished_status,
+        );
+        self.dashboard_card.set_subtitle(&subtitle);
+    }
+
+    fn update_charts(&self, update: impl Fn(&mut ConvergenceSeries)) {
+        self.chart.update_series(&update);
+        if self.show_convergence_chart() {
+            self.dashboard_card.chart.update_series(&update);
+        }
     }
 
     fn refresh_breakdown_grid(&self) {
@@ -781,25 +803,10 @@ impl Dialog {
             new_state.is_leader = true;
         }
         let layout = self.layout.as_deref();
-        if self.active_tab == DASHBOARD_TAB {
-            if let (Some(st), Some(ui)) = (
-                self.worker_states.get(old_leader),
-                self.worker_uis.get(old_leader),
-            ) {
+        for wid in [old_leader, new_leader] {
+            if let (Some(st), Some(ui)) = (self.worker_states.get(wid), self.worker_uis.get(wid)) {
                 ui.update_card(st, layout);
-            }
-            if let (Some(st), Some(ui)) = (
-                self.worker_states.get(new_leader),
-                self.worker_uis.get(new_leader),
-            ) {
-                ui.update_card(st, layout);
-            }
-        } else {
-            for wid in [old_leader, new_leader] {
-                if let (Some(st), Some(ui)) =
-                    (self.worker_states.get(wid), self.worker_uis.get(wid))
-                    && self.active_tab == ui.page_name
-                {
+                if self.active_tab == ui.page_name {
                     ui.update_tab(st, layout, self.ir_stats);
                 }
             }
@@ -847,15 +854,17 @@ impl Dialog {
 
     fn refresh_active_tab(&mut self) {
         let layout = self.layout.as_deref();
-        if self.active_tab == DASHBOARD_TAB {
-            self.refresh_dashboard_minimap();
-            for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
-                ui.update_card(state, layout);
-            }
-            self.refresh_cbc_card();
-        } else if self.active_tab == EXACT_TAB {
+        // The bottom visual tab strip is permanently visible across all tabs.
+        self.refresh_dashboard_minimap();
+        self.refresh_dashboard_card_subtitle();
+        for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
+            ui.update_card(state, layout);
+        }
+        self.refresh_cbc_card();
+
+        if self.active_tab == EXACT_TAB {
             self.refresh_cbc_tab();
-        } else {
+        } else if self.active_tab != DASHBOARD_TAB {
             for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
                 if self.active_tab == ui.page_name {
                     ui.update_tab(state, layout, self.ir_stats);
@@ -885,12 +894,15 @@ impl Dialog {
         // so GTK never emits spurious `visible-child-name` switches to sibling pages.
         self.active_tab = DASHBOARD_TAB.to_string();
         self.view_stack.set_visible_child_name(DASHBOARD_TAB);
+        self.dashboard_card.card_button.set_active(true);
 
         for ui in self.worker_uis.drain(..) {
+            ui.card.card_button.set_group(gtk::ToggleButton::NONE);
             self.view_stack.remove(&ui.tab.page_root);
             self.cards_strip_box.remove(&ui.card.card_button);
         }
         if let Some(cbc_ui) = self.cbc_ui.take() {
+            cbc_ui.card.card_button.set_group(gtk::ToggleButton::NONE);
             self.view_stack.remove(&cbc_ui.tab.page_root);
             self.cards_strip_box.remove(&cbc_ui.card.card_button);
         }
@@ -902,16 +914,17 @@ impl Dialog {
             let is_leader = wid == self.leader_worker_id;
             let state = HeuristicWorkerState::new(wid, is_leader);
             let input_sender = sender.input_sender().clone();
-            let ui = HeuristicWorkerUi::new(wid, is_leader, move |tab_name| {
-                input_sender.emit(DialogInput::SelectTab(tab_name));
-            });
-
-            self.view_stack.add_titled_with_icon(
-                &ui.tab.page_root,
-                Some(&state.page_name()),
-                &state.title(),
-                "system-run-symbolic",
+            let ui = HeuristicWorkerUi::new(
+                wid,
+                is_leader,
+                &self.dashboard_card.card_button,
+                move |tab_name| {
+                    input_sender.emit(DialogInput::SelectTab(tab_name));
+                },
             );
+
+            self.view_stack
+                .add_named(&ui.tab.page_root, Some(&state.page_name()));
             self.cards_strip_box.append(&ui.card.card_button);
 
             self.worker_states.push(state);
@@ -936,18 +949,14 @@ impl Dialog {
             let cbc_ui = CbcWorkerUi::new(
                 self.exact_backend,
                 self.slot_plan.exact_threads,
+                &self.dashboard_card.card_button,
                 move |tab_name| {
                     input_sender.emit(DialogInput::SelectTab(tab_name));
                 },
             );
 
-            let exact_labels = ExactUiLabels::for_backend(self.exact_backend);
-            self.view_stack.add_titled_with_icon(
-                &cbc_ui.tab.page_root,
-                Some(EXACT_TAB),
-                exact_labels.tab_title,
-                "accessories-calculator-symbolic",
-            );
+            self.view_stack
+                .add_named(&cbc_ui.tab.page_root, Some(EXACT_TAB));
             self.cards_strip_box.append(&cbc_ui.card.card_button);
 
             self.cbc_telemetry = Some(initial_tel);
@@ -1039,41 +1048,6 @@ impl Component for Dialog {
                     set_hexpand: true,
                     set_vexpand: true,
 
-                    // Navigation switcher bar (hidden during BuildingIr and Failed).
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_hexpand: true,
-                        #[watch]
-                        set_visible: !matches!(
-                            model.phase,
-                            DialogPhase::BuildingIr | DialogPhase::Failed(_)
-                        ),
-
-                        gtk::ScrolledWindow {
-                            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
-                            set_propagate_natural_height: true,
-                            set_hexpand: true,
-
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_halign: gtk::Align::Center,
-                                set_margin_top: 4,
-                                set_margin_bottom: 4,
-                                set_margin_start: 12,
-                                set_margin_end: 12,
-
-                                adw::ViewSwitcher {
-                                    set_stack: Some(view_stack_widget),
-                                    set_policy: adw::ViewSwitcherPolicy::Wide,
-                                },
-                            },
-                        },
-
-                        gtk::Separator {
-                            set_orientation: gtk::Orientation::Horizontal,
-                        },
-                    },
-
                     // Phase: BuildingIr
                     gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
@@ -1130,9 +1104,12 @@ impl Component for Dialog {
                         },
                     },
 
-                    // Phase: Running / Finished / Idle (multi-engine ViewStack)
-                    #[local_ref]
-                    view_stack_widget -> adw::ViewStack {
+                    // Phase: Running / Finished / Idle:
+                    //   1. Permanent global KPI strip + Stop button (top)
+                    //   2. Central active view (`adw::ViewStack`)
+                    //   3. Permanent visual thumbnail tab bar (bottom)
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
                         set_hexpand: true,
                         set_vexpand: true,
                         #[watch]
@@ -1140,14 +1117,264 @@ impl Component for Dialog {
                             model.phase,
                             DialogPhase::BuildingIr | DialogPhase::Failed(_)
                         ),
+
+                        // 1. Curated permanent KPI strip (visible across all views).
+                        gtk::Box {
+                            add_css_class: "card",
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_hexpand: true,
+                            set_margin_top: 10,
+                            set_margin_start: 12,
+                            set_margin_end: 12,
+
+                            adw::WrapBox {
+                                set_child_spacing: 18,
+                                set_line_spacing: 8,
+                                set_hexpand: true,
+                                set_margin_top: 8,
+                                set_margin_bottom: 8,
+                                set_margin_start: 14,
+                                set_margin_end: 14,
+
+                                // Status + icon
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Statut",
+                                    },
+                                    gtk::Box {
+                                        set_orientation: gtk::Orientation::Horizontal,
+                                        set_spacing: 6,
+                                        set_valign: gtk::Align::Center,
+
+                                        adw::Spinner {
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_visible: model.status_icon() == StatusIcon::Spinner,
+                                        },
+                                        gtk::Image::from_icon_name("object-select-symbolic") {
+                                            set_pixel_size: 16,
+                                            add_css_class: "success",
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_visible: model.status_icon() == StatusIcon::Success,
+                                        },
+                                        gtk::Image::from_icon_name("dialog-error-symbolic") {
+                                            set_pixel_size: 16,
+                                            add_css_class: "error",
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_visible: model.status_icon() == StatusIcon::Error,
+                                        },
+                                        gtk::Image::from_icon_name("dialog-warning-symbolic") {
+                                            set_pixel_size: 16,
+                                            add_css_class: "warning",
+                                            set_valign: gtk::Align::Center,
+                                            #[watch]
+                                            set_visible: model.status_icon() == StatusIcon::Warning,
+                                        },
+                                        gtk::Label {
+                                            add_css_class: "heading",
+                                            set_halign: gtk::Align::Start,
+                                            set_use_markup: false,
+                                            #[watch]
+                                            set_label: model.status_kpi(),
+                                        },
+                                    },
+                                },
+
+                                // Temps écoulé
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Temps",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "numeric",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.elapsed_kpi(),
+                                    },
+                                },
+
+                                // Meilleur score
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Meilleur score",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "numeric",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.best_score_kpi(),
+                                    },
+                                },
+
+                                // Borne duale & Écart (when the exact solver is active or dual bound is known)
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+                                    #[watch]
+                                    set_visible: model.show_bound_kpi(),
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Borne & Écart",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "numeric",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.bound_and_gap_kpi(),
+                                    },
+                                },
+
+                                // 1re solution
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "1re solution",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "numeric",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.first_solution_kpi(),
+                                    },
+                                },
+
+                                // Solutions / Améliorations
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Solutions",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        add_css_class: "numeric",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.solutions_kpi(),
+                                    },
+                                },
+
+                                // Moteurs
+                                append = &gtk::Box {
+                                    set_orientation: gtk::Orientation::Vertical,
+                                    set_spacing: 2,
+
+                                    gtk::Label {
+                                        add_css_class: "caption",
+                                        add_css_class: "dimmed",
+                                        set_halign: gtk::Align::Start,
+                                        set_label: "Moteurs",
+                                    },
+                                    gtk::Label {
+                                        add_css_class: "heading",
+                                        set_halign: gtk::Align::Start,
+                                        set_use_markup: false,
+                                        #[watch]
+                                        set_label: &model.engines_kpi(),
+                                    },
+                                },
+                            },
+
+                            gtk::Button {
+                                set_tooltip_text: Some("Arrêter la recherche"),
+                                set_valign: gtk::Align::Center,
+                                set_margin_end: 10,
+                                #[watch]
+                                set_visible: model.is_running(),
+                                connect_clicked => DialogInput::StopSolve,
+
+                                #[wrap(Some)]
+                                set_child = &adw::ButtonContent {
+                                    set_icon_name: "media-playback-stop-symbolic",
+                                    set_label: "Arrêter",
+                                },
+                            },
+                        },
+
+                        // 2. Central active display area (switches between Dashboard, Heuristic k, HiGHS).
+                        #[local_ref]
+                        view_stack_widget -> adw::ViewStack {
+                            set_hexpand: true,
+                            set_vexpand: true,
+                        },
+
+                        // 3. Permanent visual thumbnail tab bar at the bottom.
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Horizontal,
+                        },
+
+                        gtk::Box {
+                            add_css_class: "solver-tab-bar",
+                            set_orientation: gtk::Orientation::Vertical,
+                            set_hexpand: true,
+
+                            gtk::ScrolledWindow {
+                                set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
+                                set_propagate_natural_height: true,
+                                set_hexpand: true,
+                                set_margin_top: 8,
+                                set_margin_bottom: 8,
+                                set_margin_start: 12,
+                                set_margin_end: 12,
+
+                                #[local_ref]
+                                cards_strip_widget -> gtk::Box {},
+                            },
+                        },
                     },
                 },
             },
         },
 
         // Detached main dashboard page registered once into `view_stack` in `init()`.
+        // Adaptive two-column central area:
+        //   - Continuous optimization (50/50): Left (Minimap + compact score breakdown),
+        //     Right (ConvergenceChart).
+        //   - First-solution search (asymmetrical): Left (expanded full-height Minimap),
+        //     Right (fixed-width full-height score breakdown).
         dashboard_page = gtk::Box {
-            set_orientation: gtk::Orientation::Vertical,
+            set_orientation: gtk::Orientation::Horizontal,
             set_spacing: 10,
             set_hexpand: true,
             set_vexpand: true,
@@ -1155,388 +1382,142 @@ impl Component for Dialog {
             set_margin_bottom: 10,
             set_margin_start: 12,
             set_margin_end: 12,
+            #[watch]
+            set_homogeneous: model.show_convergence_chart(),
 
-            // 1. Curated permanent KPI strip (zero internal search counters).
+            // Left column: Selected candidate minimap (+ compact breakdown when chart is shown).
             gtk::Box {
-                add_css_class: "card",
-                set_orientation: gtk::Orientation::Horizontal,
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 8,
                 set_hexpand: true,
+                set_vexpand: true,
 
-                adw::WrapBox {
-                    set_child_spacing: 18,
-                    set_line_spacing: 8,
-                    set_hexpand: true,
-                    set_margin_top: 8,
-                    set_margin_bottom: 8,
-                    set_margin_start: 14,
-                    set_margin_end: 14,
+                #[name(left_pane_header)]
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Center,
 
-                    // Status + icon
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Statut",
-                        },
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_spacing: 6,
-                            set_valign: gtk::Align::Center,
-
-                            adw::Spinner {
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                set_visible: model.status_icon() == StatusIcon::Spinner,
-                            },
-                            gtk::Image::from_icon_name("object-select-symbolic") {
-                                set_pixel_size: 16,
-                                add_css_class: "success",
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                set_visible: model.status_icon() == StatusIcon::Success,
-                            },
-                            gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                set_pixel_size: 16,
-                                add_css_class: "error",
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                set_visible: model.status_icon() == StatusIcon::Error,
-                            },
-                            gtk::Image::from_icon_name("dialog-warning-symbolic") {
-                                set_pixel_size: 16,
-                                add_css_class: "warning",
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                set_visible: model.status_icon() == StatusIcon::Warning,
-                            },
-                            gtk::Label {
-                                add_css_class: "heading",
-                                set_halign: gtk::Align::Start,
-                                set_use_markup: false,
-                                #[watch]
-                                set_label: model.status_kpi(),
-                            },
-                        },
-                    },
-
-                    // Temps écoulé
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Temps",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.elapsed_kpi(),
-                        },
-                    },
-
-                    // Meilleur score
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Meilleur score",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.best_score_kpi(),
-                        },
-                    },
-
-                    // Borne duale & Écart (when the exact solver is active or dual bound is known)
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
+                    gtk::Label {
+                        add_css_class: "heading",
+                        add_css_class: "numeric",
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
+                        set_xalign: 0.0,
+                        set_hexpand: true,
+                        set_ellipsize: pango::EllipsizeMode::End,
+                        set_use_markup: false,
                         #[watch]
-                        set_visible: model.show_bound_kpi(),
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Borne & Écart",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.bound_and_gap_kpi(),
-                        },
-                    },
-
-                    // 1re solution
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "1re solution",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.first_solution_kpi(),
-                        },
-                    },
-
-                    // Solutions / Améliorations
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Solutions",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.solutions_kpi(),
-                        },
-                    },
-
-                    // Moteurs
-                    append = &gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 2,
-
-                        gtk::Label {
-                            add_css_class: "caption",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_label: "Moteurs",
-                        },
-                        gtk::Label {
-                            add_css_class: "heading",
-                            set_halign: gtk::Align::Start,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.engines_kpi(),
-                        },
+                        set_label: &model.candidate_header(),
                     },
                 },
 
-                gtk::Button {
-                    set_tooltip_text: Some("Arrêter la recherche"),
-                    set_valign: gtk::Align::Center,
-                    set_margin_end: 10,
-                    #[watch]
-                    set_visible: model.is_running(),
-                    connect_clicked => DialogInput::StopSolve,
+                gtk::Box {
+                    add_css_class: "card",
+                    set_overflow: gtk::Overflow::Hidden,
+                    set_hexpand: true,
+                    set_vexpand: true,
 
-                    #[wrap(Some)]
-                    set_child = &adw::ButtonContent {
-                        set_icon_name: "media-playback-stop-symbolic",
-                        set_label: "Arrêter",
-                    },
+                    #[local_ref]
+                    minimap_widget -> ColloscopeMinimap {},
+                },
+
+                #[local_ref]
+                left_breakdown_slot_widget -> gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_hexpand: true,
+                    #[watch]
+                    set_visible: model.show_convergence_chart(),
                 },
             },
 
-            // 2. Central two-column area:
-            //    - Continuous optimization (50/50): Left (Minimap + compact score breakdown),
-            //      Right (ConvergenceChart).
-            //    - First-solution search (asymmetrical): Left (expanded full-height Minimap),
-            //      Right (fixed-width full-height score breakdown).
+            // Right column (continuous mode): Convergence chart + Global / Local scale toggle.
             gtk::Box {
-                set_orientation: gtk::Orientation::Horizontal,
-                set_spacing: 10,
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 8,
                 set_hexpand: true,
                 set_vexpand: true,
                 #[watch]
-                set_homogeneous: model.show_convergence_chart(),
+                set_visible: model.show_convergence_chart(),
 
-                // Left column: Selected candidate minimap (+ compact breakdown when chart is shown).
+                #[name(right_pane_header)]
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
+                    set_orientation: gtk::Orientation::Horizontal,
                     set_spacing: 8,
-                    set_hexpand: true,
-                    set_vexpand: true,
+                    set_valign: gtk::Align::Center,
 
-                    #[name(left_pane_header)]
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_halign: gtk::Align::Start,
                         set_valign: gtk::Align::Center,
-
-                        gtk::Label {
-                            add_css_class: "heading",
-                            add_css_class: "numeric",
-                            set_halign: gtk::Align::Start,
-                            set_valign: gtk::Align::Center,
-                            set_xalign: 0.0,
-                            set_hexpand: true,
-                            set_ellipsize: pango::EllipsizeMode::End,
-                            set_use_markup: false,
-                            #[watch]
-                            set_label: &model.candidate_header(),
-                        },
+                        set_hexpand: true,
+                        set_label: "Convergence",
                     },
 
-                    gtk::Box {
-                        add_css_class: "card",
-                        set_overflow: gtk::Overflow::Hidden,
-                        set_hexpand: true,
-                        set_vexpand: true,
-
-                        #[local_ref]
-                        minimap_widget -> ColloscopeMinimap {},
-                    },
-
-                    #[local_ref]
-                    left_breakdown_slot_widget -> gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_hexpand: true,
-                        #[watch]
-                        set_visible: model.show_convergence_chart(),
+                    #[name(local_scale_check)]
+                    gtk::CheckButton {
+                        set_label: Some("Afficher les 5 dernières minutes"),
+                        set_tooltip_text: Some(
+                            "Afficher une fenêtre glissante sur les 5 dernières minutes",
+                        ),
+                        set_valign: gtk::Align::Center,
+                        #[track(
+                            local_scale_check.is_active()
+                                != (model.scale_mode == ScaleMode::Local)
+                        )]
+                        #[block_signal(local_scale_toggled)]
+                        set_active: model.scale_mode == ScaleMode::Local,
+                        connect_toggled[sender] => move |btn| {
+                            sender.input(DialogInput::SetScaleMode(if btn.is_active() {
+                                ScaleMode::Local
+                            } else {
+                                ScaleMode::Global
+                            }));
+                        } @local_scale_toggled,
                     },
                 },
 
-                // Right column (continuous mode): Convergence chart + Global / Local scale toggle.
                 gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 8,
+                    add_css_class: "card",
+                    set_overflow: gtk::Overflow::Hidden,
                     set_hexpand: true,
                     set_vexpand: true,
-                    #[watch]
-                    set_visible: model.show_convergence_chart(),
-
-                    #[name(right_pane_header)]
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
-                        set_valign: gtk::Align::Center,
-
-                        gtk::Label {
-                            add_css_class: "heading",
-                            set_halign: gtk::Align::Start,
-                            set_valign: gtk::Align::Center,
-                            set_hexpand: true,
-                            set_label: "Convergence",
-                        },
-
-                        #[name(local_scale_check)]
-                        gtk::CheckButton {
-                            set_label: Some("Afficher les 5 dernières minutes"),
-                            set_tooltip_text: Some(
-                                "Afficher une fenêtre glissante sur les 5 dernières minutes",
-                            ),
-                            set_valign: gtk::Align::Center,
-                            #[track(
-                                local_scale_check.is_active()
-                                    != (model.scale_mode == ScaleMode::Local)
-                            )]
-                            #[block_signal(local_scale_toggled)]
-                            set_active: model.scale_mode == ScaleMode::Local,
-                            connect_toggled[sender] => move |btn| {
-                                sender.input(DialogInput::SetScaleMode(if btn.is_active() {
-                                    ScaleMode::Local
-                                } else {
-                                    ScaleMode::Global
-                                }));
-                            } @local_scale_toggled,
-                        },
-                    },
-
-                    gtk::Box {
-                        add_css_class: "card",
-                        set_overflow: gtk::Overflow::Hidden,
-                        set_hexpand: true,
-                        set_vexpand: true,
-
-                        #[local_ref]
-                        chart_widget -> ConvergenceChart {},
-                    },
-                },
-
-                // Right column (first-solution mode): Compact fixed-width score breakdown sidebar.
-                gtk::Box {
-                    set_orientation: gtk::Orientation::Vertical,
-                    set_spacing: 8,
-                    set_hexpand: false,
-                    set_vexpand: true,
-                    set_size_request: (BREAKDOWN_SIDEBAR_WIDTH, -1),
-                    #[watch]
-                    set_visible: !model.show_convergence_chart(),
-
-                    #[name(right_breakdown_header)]
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 8,
-                        set_valign: gtk::Align::Center,
-
-                        gtk::Label {
-                            add_css_class: "heading",
-                            set_halign: gtk::Align::Start,
-                            set_valign: gtk::Align::Center,
-                            set_hexpand: true,
-                            set_label: "Décomposition du score",
-                        },
-                    },
 
                     #[local_ref]
-                    right_breakdown_slot_widget -> gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_hexpand: true,
-                        set_vexpand: true,
-                    },
+                    chart_widget -> ConvergenceChart {},
                 },
             },
 
-            // 3. Bottom live engine activity strip (clickable mini-cards).
+            // Right column (first-solution mode): Compact fixed-width score breakdown sidebar.
             gtk::Box {
                 set_orientation: gtk::Orientation::Vertical,
-                set_spacing: 4,
-                set_hexpand: true,
+                set_spacing: 8,
+                set_hexpand: false,
+                set_vexpand: true,
+                set_size_request: (BREAKDOWN_SIDEBAR_WIDTH, -1),
+                #[watch]
+                set_visible: !model.show_convergence_chart(),
 
-                gtk::Label {
-                    add_css_class: "caption-heading",
-                    add_css_class: "dimmed",
-                    set_halign: gtk::Align::Start,
-                    set_label: "Activité des moteurs (cliquer pour inspecter)",
+                #[name(right_breakdown_header)]
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 8,
+                    set_valign: gtk::Align::Center,
+
+                    gtk::Label {
+                        add_css_class: "heading",
+                        set_halign: gtk::Align::Start,
+                        set_valign: gtk::Align::Center,
+                        set_hexpand: true,
+                        set_label: "Décomposition du score",
+                    },
                 },
 
-                gtk::ScrolledWindow {
-                    set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
-                    set_propagate_natural_height: true,
+                #[local_ref]
+                right_breakdown_slot_widget -> gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
                     set_hexpand: true,
-
-                    #[local_ref]
-                    cards_strip_widget -> gtk::Box {},
+                    set_vexpand: true,
                 },
             },
         }
@@ -1547,10 +1528,17 @@ impl Component for Dialog {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        ensure_solver_tabs_css();
+
         let view_stack = adw::ViewStack::new();
         let cards_strip_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         cards_strip_box.set_hexpand(true);
-        cards_strip_box.set_margin_bottom(2);
+
+        let dash_sender = sender.input_sender().clone();
+        let dashboard_card = DashboardCardWidgets::new(move |tab_name| {
+            dash_sender.emit(DialogInput::SelectTab(tab_name));
+        });
+        cards_strip_box.append(&dashboard_card.card_button);
 
         let left_breakdown_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let right_breakdown_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1608,6 +1596,7 @@ impl Component for Dialog {
             active_tab: DASHBOARD_TAB.to_string(),
             view_stack,
             cards_strip_box,
+            dashboard_card,
             left_breakdown_slot,
             right_breakdown_slot,
             breakdown_card,
@@ -1655,13 +1644,13 @@ impl Component for Dialog {
         pane_header_size_group.add_widget(&widgets.right_breakdown_header);
 
         model.sync_breakdown_placement();
+        model
+            .dashboard_card
+            .set_show_chart(model.show_convergence_chart());
 
-        model.view_stack.add_titled_with_icon(
-            &widgets.dashboard_page,
-            Some(DASHBOARD_TAB),
-            "Tableau de bord",
-            "view-grid-symbolic",
-        );
+        model
+            .view_stack
+            .add_named(&widgets.dashboard_page, Some(DASHBOARD_TAB));
         model.view_stack.set_visible_child_name(DASHBOARD_TAB);
 
         let input_sender = sender.input_sender().clone();
@@ -1698,12 +1687,16 @@ impl Component for Dialog {
                 self.exact_backend = coop_cfg.exact_backend;
                 self.slot_plan = coop_cfg.resolve_slots();
                 self.sync_breakdown_placement();
+                self.dashboard_card
+                    .set_show_chart(self.show_convergence_chart());
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
                 self.scale_mode = ScaleMode::Global;
                 self.chart.set_scale_mode(ScaleMode::Global);
                 self.chart.clear();
+                self.dashboard_card.chart.set_scale_mode(ScaleMode::Global);
+                self.dashboard_card.chart.clear();
                 self.layout = None;
                 self.ir_stats = None;
                 self.root_fixed_mask = None;
@@ -1713,6 +1706,8 @@ impl Component for Dialog {
                 self.incumbent_count = 0;
                 self.first_solution_ms = None;
                 self.minimap.clear();
+                self.dashboard_card.minimap.clear();
+                self.refresh_dashboard_card_subtitle();
                 self.refresh_breakdown_grid();
                 self.rebuild_engine_views(&sender);
 
@@ -1847,6 +1842,7 @@ impl Component for Dialog {
                 if self.scale_mode != mode {
                     self.scale_mode = mode;
                     self.chart.set_scale_mode(mode);
+                    self.dashboard_card.chart.set_scale_mode(mode);
                 }
             }
             DialogInput::SelectTab(name) => {
@@ -1894,7 +1890,9 @@ impl Component for Dialog {
                     return;
                 }
                 if self.solve_start.is_some() && self.show_convergence_chart() {
-                    self.chart.set_elapsed_ms(self.solve_elapsed_ms());
+                    let elapsed = self.solve_elapsed_ms();
+                    self.chart.set_elapsed_ms(elapsed);
+                    self.dashboard_card.chart.set_elapsed_ms(elapsed);
                 }
                 sender.oneshot_command(async move {
                     tokio::time::sleep(REFRESH_INTERVAL).await;
@@ -1914,8 +1912,9 @@ impl Component for Dialog {
                         "Le thread du solveur s'est interrompu de façon inattendue.".to_string(),
                     );
                 }
-                self.chart.update_series(|s| {
-                    s.set_elapsed_ms(self.solve_elapsed_ms());
+                let elapsed = self.solve_elapsed_ms();
+                self.update_charts(|s| {
+                    s.set_elapsed_ms(elapsed);
                     s.set_finished(true);
                 });
                 self.refresh_breakdown_grid();
@@ -1933,6 +1932,7 @@ impl Component for Dialog {
                         self.solve_start = Some(Instant::now());
                         self.ir_stats = Some(ir_stats);
                         self.minimap.set_layout(Arc::clone(&layout));
+                        self.dashboard_card.minimap.set_layout(Arc::clone(&layout));
                         for ui in &self.worker_uis {
                             ui.set_layout(Arc::clone(&layout));
                         }
@@ -1953,7 +1953,7 @@ impl Component for Dialog {
                         }
                         if let Some(bound) = valid_dual_bound(snap.stats.best_bound) {
                             let elapsed_ms = snap.stats.elapsed_ms;
-                            self.chart.update_series(|s| s.push_dual(elapsed_ms, bound));
+                            self.update_charts(|s| s.push_dual(elapsed_ms, bound));
                         }
                         self.latest_stats = snap.stats.clone();
 
@@ -1967,13 +1967,13 @@ impl Component for Dialog {
                             }
                             self.worker_states[wid].latest_snapshot = Some(snap);
 
-                            if self.active_tab == DASHBOARD_TAB {
-                                self.worker_uis[wid]
-                                    .update_card(&self.worker_states[wid], self.layout.as_deref());
-                                if (self.candidates.is_empty() && is_leader) || mask_initialized {
-                                    self.refresh_dashboard_minimap();
-                                }
-                            } else if self.active_tab == self.worker_uis[wid].page_name {
+                            // Bottom visual tab bar is always visible across all tabs.
+                            self.worker_uis[wid]
+                                .update_card(&self.worker_states[wid], self.layout.as_deref());
+                            if (self.candidates.is_empty() && is_leader) || mask_initialized {
+                                self.refresh_dashboard_minimap();
+                            }
+                            if self.active_tab == self.worker_uis[wid].page_name {
                                 self.worker_uis[wid].update_tab(
                                     &self.worker_states[wid],
                                     self.layout.as_deref(),
@@ -1982,9 +1982,7 @@ impl Component for Dialog {
                             }
                         } else {
                             self.fallback_snapshot = Some(snap);
-                            if self.active_tab == DASHBOARD_TAB
-                                && (self.candidates.is_empty() || mask_initialized)
-                            {
+                            if self.candidates.is_empty() || mask_initialized {
                                 self.refresh_dashboard_minimap();
                             }
                         }
@@ -2023,7 +2021,7 @@ impl Component for Dialog {
                             origin,
                         );
 
-                        self.chart.update_series(|series| {
+                        self.update_charts(|series| {
                             series.push_primal(found_at_ms, objective);
                             if let Some(b) = dual_bound {
                                 series.push_dual(found_at_ms, b);
@@ -2031,10 +2029,10 @@ impl Component for Dialog {
                         });
 
                         self.refresh_breakdown_grid();
-                        if self.active_tab == DASHBOARD_TAB {
-                            self.refresh_dashboard_minimap();
-                            self.refresh_cbc_card();
-                        } else if self.active_tab == EXACT_TAB {
+                        self.refresh_dashboard_minimap();
+                        self.refresh_dashboard_card_subtitle();
+                        self.refresh_cbc_card();
+                        if self.active_tab == EXACT_TAB {
                             self.refresh_cbc_tab();
                         }
 
@@ -2049,13 +2047,13 @@ impl Component for Dialog {
                             self.latest_stats.best_bound =
                                 Some(prev.map_or(bound, |p| p.max(bound)));
                             let t_ms = telemetry.elapsed_ms;
-                            self.chart.update_series(|s| s.push_dual(t_ms, bound));
+                            self.update_charts(|s| s.push_dual(t_ms, bound));
                         }
                         self.cbc_telemetry = Some(telemetry);
 
-                        if self.active_tab == DASHBOARD_TAB {
-                            self.refresh_cbc_card();
-                        } else if self.active_tab == EXACT_TAB {
+                        self.refresh_dashboard_card_subtitle();
+                        self.refresh_cbc_card();
+                        if self.active_tab == EXACT_TAB {
                             self.refresh_cbc_tab();
                         }
                     }
@@ -2065,16 +2063,15 @@ impl Component for Dialog {
                         }
                         self.cbc_console_buf.push_batch(lines.clone());
                         if let Some(cbc_ui) = &self.cbc_ui {
+                            let preview = format_cbc_card_preview(
+                                &self.cbc_console_buf,
+                                self.cbc_telemetry.as_ref(),
+                                CBC_CARD_PREVIEW_LINES,
+                            );
+                            cbc_ui.card.update_preview(&preview);
                             if self.active_tab == EXACT_TAB {
                                 cbc_ui.tab.console.append_owned_lines(&lines);
                                 self.cbc_console_synced = self.cbc_console_buf.total_received();
-                            } else if self.active_tab == DASHBOARD_TAB {
-                                let preview = format_cbc_card_preview(
-                                    &self.cbc_console_buf,
-                                    self.cbc_telemetry.as_ref(),
-                                    CBC_CARD_PREVIEW_LINES,
-                                );
-                                cbc_ui.card.update_preview(&preview);
                             }
                         }
                     }
@@ -2112,7 +2109,7 @@ impl Component for Dialog {
 
                         let end_ms = self.latest_stats.elapsed_ms.max(self.solve_elapsed_ms());
                         let final_bound = self.effective_dual_bound();
-                        self.chart.update_series(|series| {
+                        self.update_charts(|series| {
                             series.set_elapsed_ms(end_ms);
                             if let Some(b) = final_bound {
                                 series.push_dual(end_ms, b);
@@ -2129,7 +2126,7 @@ impl Component for Dialog {
                     WorkerMsg::Failed(err) => {
                         self.phase = DialogPhase::Failed(err);
                         self.run_end = Some(Instant::now());
-                        self.chart.update_series(|s| s.set_finished(true));
+                        self.update_charts(|s| s.set_finished(true));
                     }
                 }
             }
@@ -2163,6 +2160,7 @@ mod tests {
         ConvergenceSeries, compute_viewport, format_chart_tooltip,
     };
     use crate::editor::ir_solver::minimap::{MinimapCellKind, MinimapCellState};
+    use crate::editor::ir_solver::worker_views::ExactUiLabels;
     use crate::editor::ir_solver::{IrSolveStopMode, ThreadAllocation};
 
     fn load_hogwarts() -> InnerData {

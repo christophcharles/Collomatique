@@ -395,6 +395,28 @@ impl ChartViewport {
     }
 }
 
+/// Margins around the plot rectangle in standard full-size mode.
+struct PlotMargins {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
+const STANDARD_MARGINS: PlotMargins = PlotMargins {
+    left: MARGIN_LEFT,
+    right: MARGIN_RIGHT,
+    top: MARGIN_TOP,
+    bottom: MARGIN_BOTTOM,
+};
+
+const COMPACT_MARGINS: PlotMargins = PlotMargins {
+    left: 4.0,
+    right: 4.0,
+    top: 4.0,
+    bottom: 4.0,
+};
+
 /// Compute the plot [`ChartViewport`] for the given widget dimensions, series, and [`ScaleMode`].
 ///
 /// Returns `None` if the widget dimensions are too small to form a valid plot area.
@@ -404,13 +426,33 @@ pub fn compute_viewport(
     series: &ConvergenceSeries,
     scale_mode: ScaleMode,
 ) -> Option<ChartViewport> {
+    compute_viewport_with_margins(width, height, series, scale_mode, STANDARD_MARGINS)
+}
+
+/// Compute a tight, margin-minimal [`ChartViewport`] suitable for compact sparkline thumbnails.
+pub fn compute_compact_viewport(
+    width: f64,
+    height: f64,
+    series: &ConvergenceSeries,
+    scale_mode: ScaleMode,
+) -> Option<ChartViewport> {
+    compute_viewport_with_margins(width, height, series, scale_mode, COMPACT_MARGINS)
+}
+
+fn compute_viewport_with_margins(
+    width: f64,
+    height: f64,
+    series: &ConvergenceSeries,
+    scale_mode: ScaleMode,
+    margins: PlotMargins,
+) -> Option<ChartViewport> {
     if !width.is_finite() || !height.is_finite() {
         return None;
     }
-    let plot_x = MARGIN_LEFT;
-    let plot_y = MARGIN_TOP;
-    let plot_w = width - MARGIN_LEFT - MARGIN_RIGHT;
-    let plot_h = height - MARGIN_TOP - MARGIN_BOTTOM;
+    let plot_x = margins.left;
+    let plot_y = margins.top;
+    let plot_w = width - margins.left - margins.right;
+    let plot_h = height - margins.top - margins.bottom;
     if plot_w < 16.0 || plot_h < 16.0 {
         return None;
     }
@@ -1106,6 +1148,7 @@ mod imp {
     pub struct ConvergenceChart {
         pub(super) series: RefCell<ConvergenceSeries>,
         pub(super) scale_mode: Cell<ScaleMode>,
+        pub(super) compact: Cell<bool>,
         pub(super) hover_pos: Cell<Option<(f64, f64)>>,
         pub(super) style_handlers: RefCell<Vec<glib::SignalHandlerId>>,
     }
@@ -1179,10 +1222,18 @@ mod imp {
 
     impl WidgetImpl for ConvergenceChart {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            match orientation {
-                gtk::Orientation::Horizontal => (280, 420, -1, -1),
-                gtk::Orientation::Vertical => (170, 230, -1, -1),
-                _ => (0, 0, -1, -1),
+            if self.compact.get() {
+                match orientation {
+                    gtk::Orientation::Horizontal => (84, 132, -1, -1),
+                    gtk::Orientation::Vertical => (52, 62, -1, -1),
+                    _ => (0, 0, -1, -1),
+                }
+            } else {
+                match orientation {
+                    gtk::Orientation::Horizontal => (280, 420, -1, -1),
+                    gtk::Orientation::Vertical => (170, 230, -1, -1),
+                    _ => (0, 0, -1, -1),
+                }
             }
         }
 
@@ -1210,6 +1261,15 @@ impl ConvergenceChart {
     /// Create a new empty [`ConvergenceChart`].
     pub fn new() -> Self {
         glib::Object::new()
+    }
+
+    /// Create a compact sparkline [`ConvergenceChart`] tailored for the dashboard
+    /// thumbnail tab (no axes, labels, legend, or hover tooltips).
+    pub fn new_compact() -> Self {
+        let widget = Self::new();
+        widget.imp().compact.set(true);
+        widget.set_has_tooltip(false);
+        widget
     }
 
     /// Switch the vertical auto-scaling strategy and redraw immediately if changed.
@@ -1263,11 +1323,17 @@ impl ConvergenceChart {
     }
 
     fn handle_motion(&self, x: f64, y: f64) {
+        if self.imp().compact.get() {
+            return;
+        }
         self.imp().hover_pos.set(Some((x, y)));
         self.queue_draw();
     }
 
     fn handle_leave(&self) {
+        if self.imp().compact.get() {
+            return;
+        }
         if self.imp().hover_pos.replace(None).is_some() {
             self.queue_draw();
         }
@@ -1275,6 +1341,9 @@ impl ConvergenceChart {
 
     fn handle_query_tooltip(&self, x: f64, y: f64, tooltip: &gtk::Tooltip) -> bool {
         let imp = self.imp();
+        if imp.compact.get() {
+            return false;
+        }
         let series = imp.series.borrow();
         let scale_mode = imp.scale_mode.get();
         let Some(vp) = compute_viewport(
@@ -1329,6 +1398,110 @@ impl ConvergenceChart {
         layout
     }
 
+    fn draw_compact_snapshot(
+        &self,
+        snapshot: &gtk::Snapshot,
+        width: f64,
+        height: f64,
+        scheme: &ChartColorScheme,
+    ) {
+        let imp = self.imp();
+        let series = imp.series.borrow();
+        let scale_mode = imp.scale_mode.get();
+
+        let Some(vp) = compute_compact_viewport(width, height, &series, scale_mode) else {
+            return;
+        };
+
+        let primal_color = if series.proven_optimal {
+            scheme.optimal_stroke
+        } else {
+            scheme.primal_stroke
+        };
+
+        let cr = snapshot.append_cairo(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
+
+        set_rgba(&cr, scheme.plot_bg);
+        cr.rectangle(vp.plot_x, vp.plot_y, vp.plot_w, vp.plot_h);
+        let _ = cr.fill();
+
+        let _ = cr.save();
+        cr.rectangle(vp.plot_x, vp.plot_y, vp.plot_w, vp.plot_h);
+        cr.clip();
+
+        if !series.is_empty() {
+            let t_end_all = series
+                .elapsed_ms
+                .max(series.primal.last().map(|p| p.t_ms).unwrap_or(0))
+                .max(series.dual.last().map(|d| d.t_ms).unwrap_or(0));
+
+            // Subtle wait zone [0, t_1st] shading
+            let wait_end_ms = series.first_solution_ms.unwrap_or(t_end_all);
+            if wait_end_ms > vp.x_min_ms {
+                let wait_w = (vp.time_to_x(wait_end_ms) - vp.plot_x).max(0.0);
+                if wait_w > 0.5 {
+                    set_rgba(&cr, scheme.wait_zone_fill);
+                    cr.rectangle(vp.plot_x, vp.plot_y, wait_w, vp.plot_h);
+                    let _ = cr.fill();
+                }
+            }
+
+            // Primal-dual gap fill
+            let gap_segments = compute_gap_segments(&series, vp.x_min_ms, t_end_all);
+            if !gap_segments.is_empty() {
+                set_rgba(&cr, scheme.gap_fill);
+                let first_seg = gap_segments[0];
+                cr.move_to(
+                    vp.time_to_x(first_seg.t0),
+                    vp.value_to_y_clamped(first_seg.upper),
+                );
+                for seg in &gap_segments {
+                    let y_u = vp.value_to_y_clamped(seg.upper);
+                    cr.line_to(vp.time_to_x(seg.t0), y_u);
+                    cr.line_to(vp.time_to_x(seg.t1), y_u);
+                }
+                for seg in gap_segments.iter().rev() {
+                    let y_l = vp.value_to_y_clamped(seg.lower);
+                    cr.line_to(vp.time_to_x(seg.t1), y_l);
+                    cr.line_to(vp.time_to_x(seg.t0), y_l);
+                }
+                cr.close_path();
+                let _ = cr.fill();
+            }
+
+            // Dashed dual step curve
+            if !series.dual.is_empty() {
+                set_rgba(&cr, scheme.dual_stroke);
+                cr.set_line_width(1.25);
+                cr.set_dash(&[3.0, 2.5], 0.0);
+                stroke_step_curve(&cr, &vp, &series.dual, t_end_all);
+                cr.set_dash(&[], 0.0);
+            }
+
+            // Solid primal step curve + live endpoint dot
+            if !series.primal.is_empty() {
+                set_rgba(&cr, primal_color);
+                cr.set_line_width(1.75);
+                stroke_step_curve(&cr, &vp, &series.primal, t_end_all);
+
+                if let Some(last) = series.primal.last() {
+                    let dot_t = t_end_all.max(last.t_ms);
+                    if dot_t >= vp.x_min_ms && dot_t <= vp.x_max_ms {
+                        fill_dot(
+                            &cr,
+                            vp.time_to_x(dot_t),
+                            vp.value_to_y_clamped(last.value),
+                            2.2,
+                            primal_color,
+                        );
+                    }
+                }
+            }
+        }
+
+        let _ = cr.restore();
+    }
+
     fn draw_snapshot(&self, snapshot: &gtk::Snapshot) {
         let width = self.width() as f64;
         let height = self.height() as f64;
@@ -1343,6 +1516,10 @@ impl ConvergenceChart {
         );
 
         let imp = self.imp();
+        if imp.compact.get() {
+            self.draw_compact_snapshot(snapshot, width, height, &scheme);
+            return;
+        }
         let series = imp.series.borrow();
         let scale_mode = imp.scale_mode.get();
         let hover_pos = imp.hover_pos.get();
@@ -2279,5 +2456,26 @@ mod tests {
         assert!(light.surface.red() > dark.surface.red() + 0.5);
         assert!(light.plot_bg.red() > dark.plot_bg.red() + 0.5);
         assert!(dark.text.red() > light.text.red() + 0.5);
+    }
+
+    #[test]
+    fn compact_viewport_handles_thumbnail_dimensions() {
+        let mut s = ConvergenceSeries::new();
+        s.push_primal(200, 1_200.0);
+        s.push_dual(500, 900.0);
+        s.push_primal(1_200, 1_000.0);
+        s.set_elapsed_ms(2_000);
+
+        // Standard viewport rejects small 134x62 thumbnail (margins exceed height),
+        // whereas compact viewport fits cleanly.
+        assert!(compute_viewport(134.0, 62.0, &s, ScaleMode::Global).is_none());
+        let vp = compute_compact_viewport(134.0, 62.0, &s, ScaleMode::Global)
+            .expect("compact viewport should fit 134x62");
+        assert!((vp.plot_w - 126.0).abs() < 1e-9);
+        assert!((vp.plot_h - 54.0).abs() < 1e-9);
+        assert!(vp.y_lo < 900.0 && vp.y_hi > 1_200.0);
+
+        // Too-tiny dimensions still safely return None.
+        assert!(compute_compact_viewport(12.0, 12.0, &s, ScaleMode::Global).is_none());
     }
 }
