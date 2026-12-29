@@ -22,8 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[cfg(not(target_arch = "wasm32"))]
 use collomatique_ir_coop::{
-    CooperativeConfig, CooperativeEvent, CooperativeSolveError, solve_ir_cooperative,
-    solve_ir_cooperative_with_events, solve_ir_cooperative_with_telemetry,
+    CooperativeConfig, CooperativeEvent, CooperativeSolveError,
+    solve_ir_cooperative_with_pareto_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, Epoch, EpochPlan, HeuristicConfig, HeuristicSolver, IrSolverEvent, SolveError,
@@ -36,6 +36,7 @@ use collomatique_state_colloscopes::ids::{GroupListId, PeriodId, SlotId, Student
 
 use crate::ConfiguredIrModel;
 use crate::ids::GroupNum;
+use crate::pareto::build_colloscope_pareto_plan;
 use crate::tools;
 use crate::vars::Var;
 
@@ -259,8 +260,10 @@ pub fn decode_ir_solution(
     Some(colloscope)
 }
 
-/// Solve `ir` with the epoch-based heuristic IR solver, streaming throttled
-/// [`IrSolverEvent::Snapshot`]s, verified [`IrSolverEvent::Incumbent`]s, and the terminal
+/// Solve `ir` with the epoch-based heuristic IR solver, wiring passive multi-criteria Pareto
+/// capture via [`build_colloscope_pareto_plan`], and streaming throttled
+/// [`IrSolverEvent::Snapshot`]s, verified [`IrSolverEvent::Incumbent`]s, throttled
+/// [`IrSolverEvent::ParetoArchive`] updates (when active), and the terminal
 /// [`IrSolverEvent::Finished`] event to `on_event`.
 pub fn solve_configured_ir_with_events<F>(
     params: &Parameters,
@@ -273,7 +276,15 @@ where
     F: FnMut(IrSolverEvent),
 {
     let plan = build_ir_epoch_plan(params, ir);
-    HeuristicSolver::solve_with_events(ir, &plan, config, cancel, on_event)
+    let pareto_plan = build_colloscope_pareto_plan(ir);
+    HeuristicSolver::solve_with_pareto_events(
+        ir,
+        &plan,
+        Some(&pareto_plan),
+        config,
+        cancel,
+        on_event,
+    )
 }
 
 /// Convenience wrapper around [`solve_configured_ir_with_events`] ignoring intermediate events.
@@ -283,13 +294,14 @@ pub fn solve_configured_ir(
     config: &HeuristicConfig,
     cancel: &CancelToken,
 ) -> Result<SolveOutcome, SolveError> {
-    let plan = build_ir_epoch_plan(params, ir);
-    HeuristicSolver::solve(ir, &plan, config, cancel)
+    solve_configured_ir_with_events(params, ir, config, cancel, |_| {})
 }
 
 /// Solve `ir` with the cooperative multi-seed portfolio heuristic solver according to
-/// `config.threads`, streaming a strictly-decreasing [`IrSolverEvent::Incumbent`] stream,
-/// leader [`collomatique_ir_solver::VisualSnapshot`]s with aggregated portfolio stats,
+/// `config.threads`, wiring passive multi-criteria Pareto capture via
+/// [`build_colloscope_pareto_plan`], and streaming a strictly-decreasing
+/// [`IrSolverEvent::Incumbent`] stream, leader [`collomatique_ir_solver::VisualSnapshot`]s with
+/// aggregated portfolio stats, throttled [`IrSolverEvent::ParetoArchive`] updates (when active),
 /// and the terminal [`IrSolverEvent::Finished`] event to `on_event`.
 ///
 /// When `collomatique_ir_solver::resolve_portfolio_threads(config.threads) <= 1`
@@ -305,7 +317,15 @@ where
     F: FnMut(IrSolverEvent) + Send,
 {
     let plan = build_ir_epoch_plan(params, ir);
-    HeuristicSolver::solve_portfolio_with_events(ir, &plan, config, cancel, on_event)
+    let pareto_plan = build_colloscope_pareto_plan(ir);
+    HeuristicSolver::solve_portfolio_with_pareto_events(
+        ir,
+        &plan,
+        Some(&pareto_plan),
+        config,
+        cancel,
+        on_event,
+    )
 }
 
 /// Convenience wrapper around [`solve_configured_ir_portfolio_with_events`] ignoring
@@ -316,8 +336,7 @@ pub fn solve_configured_ir_portfolio(
     config: &HeuristicConfig,
     cancel: &CancelToken,
 ) -> Result<SolveOutcome, SolveError> {
-    let plan = build_ir_epoch_plan(params, ir);
-    HeuristicSolver::solve_portfolio(ir, &plan, config, cancel)
+    solve_configured_ir_portfolio_with_events(params, ir, config, cancel, |_| {})
 }
 
 /// Solve `ir` cooperatively using the engine combination configured in `config`
@@ -325,8 +344,9 @@ pub fn solve_configured_ir_portfolio(
 /// [`CooperativeEvent`] telemetry (`IrSolverEvent`, `ExactStatus`, and normalized batched
 /// `ExactLogLines`) to `on_event`.
 ///
-/// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
-/// [`collomatique_ir_coop::solve_ir_cooperative_with_telemetry`].
+/// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and the 4-axis
+/// [`collomatique_ir_solver::ParetoPlan`] via [`build_colloscope_pareto_plan`], and delegates to
+/// [`collomatique_ir_coop::solve_ir_cooperative_with_pareto_telemetry`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn solve_configured_ir_cooperative_with_telemetry<F>(
     params: &Parameters,
@@ -339,30 +359,42 @@ where
     F: FnMut(CooperativeEvent) + Send,
 {
     let plan = build_ir_epoch_plan(params, ir);
-    solve_ir_cooperative_with_telemetry(ir, &plan, config, cancel, on_event)
+    let pareto_plan = build_colloscope_pareto_plan(ir);
+    solve_ir_cooperative_with_pareto_telemetry(
+        ir,
+        &plan,
+        Some(&pareto_plan),
+        config,
+        cancel,
+        on_event,
+    )
 }
 
 /// Solve `ir` cooperatively using the engine combination configured in `config`
 /// (`HybridCooperative`, `HeuristicOnly`, or `ExactOnly`), streaming strictly-decreasing
 /// [`IrSolverEvent::Incumbent`] events, throttled
-/// [`collomatique_ir_solver::VisualSnapshot`] updates, and the single terminal
+/// [`collomatique_ir_solver::VisualSnapshot`] updates, throttled
+/// [`IrSolverEvent::ParetoArchive`] updates (when active), and the single terminal
 /// [`IrSolverEvent::Finished`] event to `on_event`.
 ///
-/// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
-/// [`collomatique_ir_coop::solve_ir_cooperative_with_events`].
+/// Delegates to [`solve_configured_ir_cooperative_with_telemetry`] so the domain
+/// [`collomatique_ir_solver::ParetoPlan`] is always wired.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn solve_configured_ir_cooperative_with_events<F>(
     params: &Parameters,
     ir: &ConfiguredIrModel,
     config: &CooperativeConfig,
     cancel: &CancelToken,
-    on_event: F,
+    mut on_event: F,
 ) -> Result<SolveOutcome, CooperativeSolveError>
 where
     F: FnMut(IrSolverEvent) + Send,
 {
-    let plan = build_ir_epoch_plan(params, ir);
-    solve_ir_cooperative_with_events(ir, &plan, config, cancel, on_event)
+    solve_configured_ir_cooperative_with_telemetry(params, ir, config, cancel, move |ev| {
+        if let CooperativeEvent::Solver(solver_ev) = ev {
+            on_event(solver_ev);
+        }
+    })
 }
 
 /// Convenience wrapper around [`solve_configured_ir_cooperative_with_events`] ignoring
@@ -374,8 +406,7 @@ pub fn solve_configured_ir_cooperative(
     config: &CooperativeConfig,
     cancel: &CancelToken,
 ) -> Result<SolveOutcome, CooperativeSolveError> {
-    let plan = build_ir_epoch_plan(params, ir);
-    solve_ir_cooperative(ir, &plan, config, cancel)
+    solve_configured_ir_cooperative_with_events(params, ir, config, cancel, |_| {})
 }
 
 #[cfg(test)]

@@ -18,13 +18,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
-    BuildMode, ColloscopeEvaluator, CompiledEvaluator, ConfiguredColloscopeEvaluator,
-    ConfiguredIrModel, CooperativeConfig, CooperativeEvent, DEFAULT_HEURISTIC_AFFINITY,
-    DEFAULT_HIGHS_AFFINITY, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry,
-    GroupListRecompute, SolveConfig, allocate_threads_by_affinity, available_cpus,
-    build_ir_epoch_plan, decode_ir_solution, resolve_auto_total_slots,
-    solve_configured_ir_cooperative, solve_configured_ir_cooperative_with_events,
-    solve_configured_ir_cooperative_with_telemetry,
+    BuildMode, ColloscopeEvaluator, ColloscopeParetoAxis, CompiledEvaluator,
+    ConfiguredColloscopeEvaluator, ConfiguredIrModel, CooperativeConfig, CooperativeEvent,
+    DEFAULT_HEURISTIC_AFFINITY, DEFAULT_HIGHS_AFFINITY, EngineMode, EngineSlotPlan, ExactPhase,
+    ExactTelemetry, GroupListRecompute, ParetoArchive, ParetoPlan, ParetoRole, SolveConfig,
+    allocate_threads_by_affinity, available_cpus, build_colloscope_pareto_plan,
+    build_ir_epoch_plan, decode_ir_solution, format_pareto_axis_highlights, label_pareto_archive,
+    resolve_auto_total_slots, solve_configured_ir_cooperative,
+    solve_configured_ir_cooperative_with_events, solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSource, IrSolverEvent, SolveOutcome, SolveStatus,
@@ -2254,6 +2255,498 @@ fn highs_default_auto_multicore_preset() {
         println!(
             "  [highs multicore 2h+4e soft_4w_2s] status={:?} obj={:.1} dual={dual_bound:.1} t_1st={:?}ms logs={num_logs}",
             outcome.status, sol.objective, outcome.stats.first_solution_ms,
+        );
+    }
+}
+
+fn strictly_dominates_active_axes(u: &[f64], v: &[f64], active_axes: &[bool]) -> bool {
+    const EPS: f64 = 1e-6;
+    let mut strictly_better = false;
+    for (a, &is_active) in active_axes.iter().enumerate() {
+        if !is_active {
+            continue;
+        }
+        if u[a] > v[a] + EPS {
+            return false;
+        }
+        if u[a] < v[a] - EPS {
+            strictly_better = true;
+        }
+    }
+    strictly_better
+}
+
+fn verify_pareto_archive_run(
+    label: &str,
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    fixed_groups: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    expected_plan: &ParetoPlan,
+    events: &[CooperativeEvent],
+    outcome: &SolveOutcome,
+) {
+    assert!(
+        matches!(
+            events.last(),
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                if out.pareto_archive == outcome.pareto_archive
+        ),
+        "{label}: Finished must be strictly the last event and carry outcome.pareto_archive"
+    );
+
+    let solver_events: Vec<IrSolverEvent> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            CooperativeEvent::Solver(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_event_stream_invariants(label, &solver_events, outcome);
+
+    if solver_events.len() >= 2 {
+        assert!(
+            matches!(
+                solver_events[solver_events.len() - 2],
+                IrSolverEvent::Snapshot(_)
+            ),
+            "{label}: penultimate IrSolverEvent must remain Snapshot (ParetoArchive emitted before final Snapshot)"
+        );
+    }
+
+    let mut prev_rev = 0u64;
+    let mut pareto_event_count = 0usize;
+    for ev in &solver_events {
+        if let IrSolverEvent::ParetoArchive(ev_archive) = ev {
+            pareto_event_count += 1;
+            assert!(
+                ev_archive.revision > prev_rev,
+                "{label}: ParetoArchive event revisions must strictly increase ({} <= {prev_rev})",
+                ev_archive.revision
+            );
+            prev_rev = ev_archive.revision;
+            assert_eq!(
+                ev_archive.active_axes,
+                expected_plan.active_axes(),
+                "{label}: ParetoArchive event active_axes mismatch"
+            );
+            assert!(
+                !ev_archive.is_empty(),
+                "{label}: emitted ParetoArchive event must be non-empty"
+            );
+        }
+    }
+
+    let archive: &ParetoArchive = &outcome.pareto_archive;
+    assert!(
+        !archive.is_empty(),
+        "{label}: expected non-empty outcome.pareto_archive"
+    );
+    assert_eq!(
+        archive.active_axes,
+        expected_plan.active_axes(),
+        "{label}: outcome.pareto_archive.active_axes mismatch"
+    );
+    assert!(
+        archive.front_size >= archive.len(),
+        "{label}: front_size ({}) must be >= curated len ({})",
+        archive.front_size,
+        archive.len()
+    );
+    if pareto_event_count > 0 {
+        assert!(
+            prev_rev <= archive.revision,
+            "{label}: last streamed ParetoArchive revision ({prev_rev}) > final revision ({})",
+            archive.revision
+        );
+    }
+
+    let best = outcome
+        .best_solution
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label}: expected best_solution"));
+    let slot0 = &archive.solutions[0];
+    assert_eq!(
+        slot0.role,
+        ParetoRole::GlobalBest,
+        "{label}: Slot 0 must be ParetoRole::GlobalBest"
+    );
+    assert_eq!(
+        archive.global_best(),
+        Some(slot0),
+        "{label}: ParetoArchive::global_best() must return Slot 0"
+    );
+    assert_eq!(
+        slot0.base_values, best.base_values,
+        "{label}: Slot 0 base_values must match outcome.best_solution"
+    );
+    assert!(
+        (slot0.objective - best.objective).abs() < 1e-6,
+        "{label}: Slot 0 objective ({}) != best_solution objective ({})",
+        slot0.objective,
+        best.objective
+    );
+    assert_eq!(
+        slot0.source, best.source,
+        "{label}: Slot 0 source must match outcome.best_solution.source"
+    );
+
+    // Every ParetoSolution decodes to a valid 0-violation Colloscope and matches eval_objective_by_tag.
+    let compiled = CompiledEvaluator::from_model(ir);
+    let mut scratch = compiled.new_scratch();
+    for (idx, sol) in archive.solutions.iter().enumerate() {
+        let sol_label = format!("{label}[pareto #{idx} id={}]", sol.id);
+        assert_eq!(
+            sol.axis_scores.len(),
+            ColloscopeParetoAxis::COUNT,
+            "{sol_label}: expected {} axis scores",
+            ColloscopeParetoAxis::COUNT
+        );
+        verify_colloscope_solution(
+            &sol_label,
+            params,
+            ir,
+            fixed_groups,
+            &sol.base_values,
+            sol.objective,
+            outcome.stats.best_bound,
+        );
+
+        let by_tag = compiled
+            .eval_objective_by_tag(&sol.base_values, &mut scratch)
+            .unwrap_or_else(|e| panic!("{sol_label}: eval_objective_by_tag failed: {e:?}"));
+        let mut expected_axes = [0.0f64; ColloscopeParetoAxis::COUNT];
+        let mut expected_total = 0.0f64;
+        for (&tag, &score) in &by_tag {
+            expected_total += score;
+            expected_axes[ColloscopeParetoAxis::from_tag(tag).index()] += score;
+        }
+        assert!(
+            (expected_total - sol.objective).abs() < 1e-6,
+            "{sol_label}: eval_objective_by_tag sum ({expected_total}) != sol.objective ({})",
+            sol.objective
+        );
+        for (a, &expected_score) in expected_axes.iter().enumerate() {
+            assert!(
+                (expected_score - sol.axis_scores[a]).abs() < 1e-6,
+                "{sol_label}: axis {a} mismatch (expected {expected_score}, got {})",
+                sol.axis_scores[a]
+            );
+            if !archive.active_axes[a] {
+                assert!(
+                    sol.axis_scores[a].abs() < 1e-9,
+                    "{sol_label}: inactive axis {a} must be 0.0, got {}",
+                    sol.axis_scores[a]
+                );
+            }
+        }
+
+        if idx > 0 {
+            let highlights = format_pareto_axis_highlights(sol, slot0, &archive.active_axes, 2);
+            assert!(highlights.len() <= 2);
+            for (axis, delta) in highlights {
+                assert!(
+                    archive.active_axes[axis.index()],
+                    "{sol_label}: highlight axis {axis:?} must be active"
+                );
+                assert!(delta.is_finite() && delta.abs() > 1e-6);
+            }
+        }
+    }
+
+    // Pairwise non-dominance on active axes across all curated solutions.
+    for i in 0..archive.solutions.len() {
+        for j in 0..archive.solutions.len() {
+            if i == j {
+                continue;
+            }
+            assert!(
+                !strictly_dominates_active_axes(
+                    &archive.solutions[i].axis_scores,
+                    &archive.solutions[j].axis_scores,
+                    &archive.active_axes,
+                ),
+                "{label}: curated solution #{i} ({:?}) strictly dominates #{j} ({:?}) on active axes {:?}",
+                archive.solutions[i].axis_scores,
+                archive.solutions[j].axis_scores,
+                archive.active_axes
+            );
+        }
+    }
+
+    // Auto-labeling returns unique, non-empty French labels aligned with archive.solutions.
+    let labels = label_pareto_archive(archive);
+    assert_eq!(
+        labels.len(),
+        archive.len(),
+        "{label}: label count must equal archive.len()"
+    );
+    let expected_slot0_label = if archive.len() > 1 {
+        "Meilleure globale"
+    } else {
+        "Meilleure solution"
+    };
+    assert_eq!(
+        labels[0], expected_slot0_label,
+        "{label}: unexpected Slot 0 label"
+    );
+    let mut unique_labels = HashSet::new();
+    for l in &labels {
+        assert!(!l.trim().is_empty(), "{label}: empty pareto label");
+        assert!(
+            unique_labels.insert(l.as_str()),
+            "{label}: duplicate pareto label {l:?} in {labels:?}"
+        );
+    }
+
+    println!(
+        "  [pareto {label}] status={:?} front={} curated={} events={} labels={labels:?}",
+        outcome.status,
+        archive.front_size,
+        archive.len(),
+        pareto_event_count,
+    );
+}
+
+#[test]
+fn highs_pareto_archive_captures_valid_tradeoffs_and_respects_inactivity() {
+    // 1. `soft_4w_2s` in HybridCooperative continuous mode -> valid curated Pareto archive.
+    let soft_inner = build_soft_synthetic_class(4, 2, 6, 4);
+    let soft_params = &soft_inner.params;
+    let soft_solve_cfg = SolveConfig::default().sanitize(soft_params);
+    let soft_fixed_groups = soft_solve_cfg.fixed_group_lists(soft_params, &soft_inner.colloscope);
+    let soft_ir = soft_solve_cfg
+        .build_ir(&soft_inner, &mut |_| {})
+        .expect("soft_4w_2s build_ir succeeds");
+    let soft_plan = build_colloscope_pareto_plan(&soft_ir);
+    assert!(
+        soft_plan.is_meaningful(),
+        "soft_4w_2s must have >= 2 active macro-axes, got {:?}",
+        soft_plan.active_axes()
+    );
+
+    {
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(3),
+            exact_warm_start_wait_ms: 200,
+            exact_disable_logging: true,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = false;
+        cfg.heuristic.time_limit_ms = Some(2_500);
+        cfg.heuristic.pareto.emit_interval_ms = 100;
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            soft_params,
+            &soft_ir,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("soft_4w_2s hybrid pareto solve must succeed");
+
+        verify_pareto_archive_run(
+            "soft_4w_2s hybrid",
+            soft_params,
+            &soft_ir,
+            &soft_fixed_groups,
+            &soft_plan,
+            &events,
+            &outcome,
+        );
+    }
+
+    // 2. `hogwarts_fixed` in HybridCooperative continuous mode (~2.5s budget).
+    {
+        let hogwarts = load_hogwarts();
+        let params = &hogwarts.params;
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &hogwarts.colloscope);
+        let ir = solve_cfg
+            .build_ir(&hogwarts, &mut |_| {})
+            .expect("hogwarts_fixed build_ir succeeds");
+        let plan = build_colloscope_pareto_plan(&ir);
+        assert!(
+            plan.is_meaningful(),
+            "hogwarts_fixed must have >= 2 active macro-axes, got {:?}",
+            plan.active_axes()
+        );
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(3),
+            exact_warm_start_wait_ms: 800,
+            exact_disable_logging: true,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = false;
+        cfg.heuristic.time_limit_ms = Some(2_500);
+        cfg.heuristic.pareto.emit_interval_ms = 100;
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            params,
+            &ir,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("hogwarts_fixed hybrid pareto solve must succeed");
+
+        verify_pareto_archive_run(
+            "hogwarts_fixed hybrid",
+            params,
+            &ir,
+            &fixed_groups,
+            &plan,
+            &events,
+            &outcome,
+        );
+    }
+
+    // 3. `tight_coupled_33s` (0 active axes) -> 0 ParetoArchive events & empty archive.
+    {
+        let tight = build_tight_coupled_synthetic_class();
+        let params = &tight.params;
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let ir = solve_cfg
+            .build_ir(&tight, &mut |_| {})
+            .expect("tight_coupled_33s build_ir succeeds");
+        let plan = build_colloscope_pareto_plan(&ir);
+        assert_eq!(
+            plan.num_active_axes(),
+            0,
+            "tight_coupled_33s expected 0 active axes, got {:?}",
+            plan.active_axes()
+        );
+        assert!(!plan.is_meaningful());
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(2),
+            exact_warm_start_wait_ms: 200,
+            exact_disable_logging: true,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = false;
+        cfg.heuristic.time_limit_ms = Some(2_000);
+        cfg.heuristic.pareto.emit_interval_ms = 0;
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            params,
+            &ir,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("tight_coupled_33s solve must succeed");
+
+        let pareto_events = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(_))
+                )
+            })
+            .count();
+        assert_eq!(
+            pareto_events, 0,
+            "tight_coupled_33s (0 active axes) must emit 0 ParetoArchive events"
+        );
+        assert!(
+            outcome.pareto_archive.is_empty(),
+            "tight_coupled_33s (0 active axes) must return an empty pareto_archive"
+        );
+    }
+
+    // 4. `FirstSolution` (`stop_on_first_solution: true` on `soft_4w_2s`) -> 0 ParetoArchive events & empty archive.
+    {
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(2),
+            exact_warm_start_wait_ms: 1_000,
+            exact_disable_logging: true,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = true;
+        cfg.heuristic.time_limit_ms = Some(10_000);
+        cfg.heuristic.pareto.emit_interval_ms = 0;
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            soft_params,
+            &soft_ir,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("soft_4w_2s FirstSolution must succeed");
+
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome.best_solution.is_some());
+        let pareto_events = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(_))
+                )
+            })
+            .count();
+        assert_eq!(
+            pareto_events, 0,
+            "FirstSolution mode must emit 0 ParetoArchive events"
+        );
+        assert!(
+            outcome.pareto_archive.is_empty(),
+            "FirstSolution mode must return an empty pareto_archive"
+        );
+    }
+
+    // 5. `pareto.enabled = false` (continuous on `soft_4w_2s`) -> 0 ParetoArchive events & empty archive.
+    {
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(2),
+            exact_warm_start_wait_ms: 200,
+            exact_disable_logging: true,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = false;
+        cfg.heuristic.time_limit_ms = Some(1_500);
+        cfg.heuristic.pareto.enabled = false;
+        cfg.heuristic.pareto.emit_interval_ms = 0;
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            soft_params,
+            &soft_ir,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("soft_4w_2s pareto.enabled=false must succeed");
+
+        assert!(outcome.best_solution.is_some());
+        let pareto_events = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(_))
+                )
+            })
+            .count();
+        assert_eq!(
+            pareto_events, 0,
+            "pareto.enabled=false must emit 0 ParetoArchive events"
+        );
+        assert!(
+            outcome.pareto_archive.is_empty(),
+            "pareto.enabled=false must return an empty pareto_archive"
         );
     }
 }

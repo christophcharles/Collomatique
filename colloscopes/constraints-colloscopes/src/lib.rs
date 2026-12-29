@@ -6,6 +6,7 @@ mod group_list_checker;
 pub mod ids;
 pub mod ir_builder;
 pub mod ir_solve;
+pub mod pareto;
 pub mod tools;
 mod types;
 pub mod vars;
@@ -46,9 +47,16 @@ pub use types::{
     StructuralConstraint,
 };
 
+pub use collomatique_ir_solver::{
+    ParetoArchive, ParetoConfig, ParetoPlan, ParetoRole, ParetoSolution,
+};
 pub use collomatique_model_ir::{
     BuildMode, CompiledEvaluator, EvalScratch, IlpConstraintSource, IlpVar, IrModel, IrStats,
     MinimalBlame, ViolationImplication, lower_to_ilp_problem,
+};
+pub use pareto::{
+    ColloscopeParetoAxis, build_colloscope_pareto_plan, format_pareto_axis_highlights,
+    label_pareto_archive,
 };
 pub use vars::Var;
 
