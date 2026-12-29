@@ -58,6 +58,32 @@ impl ExactUiLabels {
             },
         }
     }
+
+    /// Format the detail-tab header title, appending the thread count when `exact_threads > 1`.
+    pub(crate) fn format_detail_header(backend: ExactBackend, exact_threads: usize) -> String {
+        if exact_threads > 1 {
+            match backend {
+                ExactBackend::Highs => {
+                    format!("Solveur exact HiGHS (intégré · {exact_threads} fils)")
+                }
+                ExactBackend::CoinCbc => {
+                    format!("Solveur exact CoinCBC (sous-processus · {exact_threads} fils)")
+                }
+            }
+        } else {
+            Self::for_backend(backend).detail_header_title.to_string()
+        }
+    }
+
+    /// Format the compact dashboard card title, appending the thread count when `exact_threads > 1`.
+    pub(crate) fn format_card_title(backend: ExactBackend, exact_threads: usize) -> String {
+        let base = Self::for_backend(backend).card_title;
+        if exact_threads > 1 {
+            format!("{base} ({exact_threads} fils)")
+        } else {
+            base.to_string()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -888,7 +914,11 @@ pub(crate) struct CbcCardWidgets {
 }
 
 impl CbcCardWidgets {
-    pub(crate) fn new(backend: ExactBackend, on_select: impl Fn(String) + 'static) -> Self {
+    pub(crate) fn new(
+        backend: ExactBackend,
+        exact_threads: usize,
+        on_select: impl Fn(String) + 'static,
+    ) -> Self {
         let labels = ExactUiLabels::for_backend(backend);
 
         let card_button = gtk::Button::new();
@@ -907,7 +937,8 @@ impl CbcCardWidgets {
         root.set_margin_end(10);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let title_label = gtk::Label::new(Some(labels.card_title));
+        let card_title = ExactUiLabels::format_card_title(backend, exact_threads);
+        let title_label = gtk::Label::new(Some(&card_title));
         title_label.add_css_class("caption-heading");
         title_label.set_halign(gtk::Align::Start);
 
@@ -999,7 +1030,7 @@ pub(crate) struct CbcTabWidgets {
 }
 
 impl CbcTabWidgets {
-    pub(crate) fn new(backend: ExactBackend) -> Self {
+    pub(crate) fn new(backend: ExactBackend, exact_threads: usize) -> Self {
         let labels = ExactUiLabels::for_backend(backend);
 
         let page_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -1021,7 +1052,8 @@ impl CbcTabWidgets {
         header_inner.set_margin_start(12);
         header_inner.set_margin_end(12);
 
-        let title = gtk::Label::new(Some(labels.detail_header_title));
+        let detail_header = ExactUiLabels::format_detail_header(backend, exact_threads);
+        let title = gtk::Label::new(Some(&detail_header));
         title.add_css_class("title-4");
         title.set_halign(gtk::Align::Start);
 
@@ -1120,10 +1152,14 @@ pub(crate) struct CbcWorkerUi {
 }
 
 impl CbcWorkerUi {
-    pub(crate) fn new(backend: ExactBackend, on_select: impl Fn(String) + 'static) -> Self {
+    pub(crate) fn new(
+        backend: ExactBackend,
+        exact_threads: usize,
+        on_select: impl Fn(String) + 'static,
+    ) -> Self {
         Self {
-            card: CbcCardWidgets::new(backend, on_select),
-            tab: CbcTabWidgets::new(backend),
+            card: CbcCardWidgets::new(backend, exact_threads, on_select),
+            tab: CbcTabWidgets::new(backend, exact_threads),
         }
     }
 }
@@ -1420,6 +1456,55 @@ mod tests {
                 !field.contains("sous-processus"),
                 "HiGHS label must not mention subprocess: {field}"
             );
+        }
+    }
+
+    #[test]
+    fn exact_ui_thread_aware_titles_format_single_and_multicore() {
+        for threads in [0usize, 1] {
+            let highs_header = ExactUiLabels::format_detail_header(ExactBackend::Highs, threads);
+            assert_eq!(highs_header, "Solveur exact HiGHS (intégré)");
+            assert!(!highs_header.contains("CoinCBC"));
+            assert!(!highs_header.contains("sous-processus"));
+
+            let highs_card = ExactUiLabels::format_card_title(ExactBackend::Highs, threads);
+            assert_eq!(highs_card, "HiGHS");
+            assert!(!highs_card.contains("CoinCBC"));
+
+            let cbc_header = ExactUiLabels::format_detail_header(ExactBackend::CoinCbc, threads);
+            assert_eq!(cbc_header, "Solveur exact CoinCBC (sous-processus)");
+            assert!(!cbc_header.contains("HiGHS"));
+            assert!(!cbc_header.contains("intégré"));
+
+            let cbc_card = ExactUiLabels::format_card_title(ExactBackend::CoinCbc, threads);
+            assert_eq!(cbc_card, "CoinCBC");
+            assert!(!cbc_card.contains("HiGHS"));
+        }
+
+        for threads in [2usize, 4] {
+            let highs_header = ExactUiLabels::format_detail_header(ExactBackend::Highs, threads);
+            assert_eq!(
+                highs_header,
+                format!("Solveur exact HiGHS (intégré · {threads} fils)")
+            );
+            assert!(!highs_header.contains("CoinCBC"));
+            assert!(!highs_header.contains("sous-processus"));
+
+            let highs_card = ExactUiLabels::format_card_title(ExactBackend::Highs, threads);
+            assert_eq!(highs_card, format!("HiGHS ({threads} fils)"));
+            assert!(!highs_card.contains("CoinCBC"));
+
+            let cbc_header = ExactUiLabels::format_detail_header(ExactBackend::CoinCbc, threads);
+            assert_eq!(
+                cbc_header,
+                format!("Solveur exact CoinCBC (sous-processus · {threads} fils)")
+            );
+            assert!(!cbc_header.contains("HiGHS"));
+            assert!(!cbc_header.contains("intégré"));
+
+            let cbc_card = ExactUiLabels::format_card_title(ExactBackend::CoinCbc, threads);
+            assert_eq!(cbc_card, format!("CoinCBC ({threads} fils)"));
+            assert!(!cbc_card.contains("HiGHS"));
         }
     }
 

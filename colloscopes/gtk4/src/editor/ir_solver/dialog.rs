@@ -17,18 +17,19 @@ use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk}
 
 use collomatique_constraints_colloscopes::{
     CompiledEvaluator, CooperativeEvent, EngineExe, EngineMode, EngineSlotPlan, ExactBackend,
-    ExactPhase, ExactTelemetry, SolveConfig, available_cpus, decode_ir_solution,
-    resolve_engine_slots, solve_configured_ir_cooperative_with_telemetry,
+    ExactPhase, ExactTelemetry, SolveConfig, decode_ir_solution,
+    solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
-    CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
-    SolverStats, VisualSnapshot,
+    CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverStats,
+    VisualSnapshot,
 };
 use collomatique_model_ir::IrStats;
 use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
+use crate::editor::ir_solver::IrSolveOptions;
 use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
 use crate::editor::ir_solver::cbc_console::ConsoleRingBuffer;
 use crate::editor::ir_solver::convergence_chart::{ConvergenceChart, ScaleMode, format_time_label};
@@ -41,7 +42,6 @@ use crate::editor::ir_solver::worker_views::{
     format_cbc_card_preview, format_cbc_metrics, format_count, format_gap, format_objective,
     valid_dual_bound,
 };
-use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
 /// Wall-clock refresh period for the elapsed timer and live convergence X-axis.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -398,10 +398,17 @@ fn format_engine_mode_summary(
     let backend_name = exact_backend.display_name();
     match mode {
         EngineMode::HybridCooperative => {
-            format!(
-                "Hybride ({} IR + {backend_name})",
-                slot_plan.heuristic_workers
-            )
+            if slot_plan.exact_threads > 1 {
+                format!(
+                    "Hybride ({} IR + {} {backend_name})",
+                    slot_plan.heuristic_workers, slot_plan.exact_threads
+                )
+            } else {
+                format!(
+                    "Hybride ({} IR + {backend_name})",
+                    slot_plan.heuristic_workers
+                )
+            }
         }
         EngineMode::ExactOnly => {
             if slot_plan.exact_threads > 1 {
@@ -430,43 +437,12 @@ fn finalize_pending_exact_detail(backend: ExactBackend, status: SolveStatus) -> 
     }
 }
 
-fn format_header_subtitle(
-    phase: &DialogPhase,
-    stop_mode: IrSolveStopMode,
-    solver_phase: Option<SolverPhase>,
-    elapsed: Duration,
-) -> String {
-    let elapsed = format_elapsed(elapsed);
-    let status = match phase {
-        DialogPhase::Idle => "Prêt",
-        DialogPhase::BuildingIr => "Construction du modèle IR…",
-        DialogPhase::Running => {
-            if solver_phase == Some(SolverPhase::Lns) {
-                "Amélioration locale (LNS)"
-            } else {
-                match stop_mode {
-                    IrSolveStopMode::Continuous => "Optimisation en cours",
-                    IrSolveStopMode::FirstSolution => "Recherche d'une solution…",
-                }
-            }
-        }
-        DialogPhase::Finished(SolveStatus::Optimal) => "Solution optimale prouvée",
-        DialogPhase::Finished(SolveStatus::FirstSolutionFound) => "Première solution trouvée",
-        DialogPhase::Finished(SolveStatus::Stopped) => "Arrêté",
-        DialogPhase::Finished(SolveStatus::Exhausted) => "Exploration exhaustive",
-        DialogPhase::Finished(SolveStatus::Infeasible) => "Modèle infaisable",
-        DialogPhase::Failed(_) => "Erreur",
-    };
-    format!("{status} · {elapsed}")
-}
-
 /// Non-modal real-time cooperative IR + exact ILP solver dashboard window.
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     title: String,
     phase: DialogPhase,
-    stop_mode: IrSolveStopMode,
     engine_mode: EngineMode,
     exact_backend: ExactBackend,
     slot_plan: EngineSlotPlan,
@@ -599,23 +575,6 @@ impl Dialog {
             (Some(s), None) => s.elapsed().as_millis() as u64,
             _ => 0,
         }
-    }
-
-    fn leader_solver_phase(&self) -> Option<SolverPhase> {
-        self.worker_states
-            .get(self.leader_worker_id)
-            .and_then(|w| w.latest_snapshot.as_ref())
-            .or(self.fallback_snapshot.as_ref())
-            .map(|s| s.phase)
-    }
-
-    fn header_subtitle(&self) -> String {
-        format_header_subtitle(
-            &self.phase,
-            self.stop_mode,
-            self.leader_solver_phase(),
-            self.elapsed_duration(),
-        )
     }
 
     fn status_icon(&self) -> StatusIcon {
@@ -911,9 +870,13 @@ impl Dialog {
                 ..Default::default()
             };
             let input_sender = sender.input_sender().clone();
-            let cbc_ui = CbcWorkerUi::new(self.exact_backend, move |tab_name| {
-                input_sender.emit(DialogInput::SelectTab(tab_name));
-            });
+            let cbc_ui = CbcWorkerUi::new(
+                self.exact_backend,
+                self.slot_plan.exact_threads,
+                move |tab_name| {
+                    input_sender.emit(DialogInput::SelectTab(tab_name));
+                },
+            );
 
             let exact_labels = ExactUiLabels::for_backend(self.exact_backend);
             self.view_stack.add_titled_with_icon(
@@ -983,8 +946,6 @@ impl Component for Dialog {
                     set_title_widget = &adw::WindowTitle {
                         #[watch]
                         set_title: &model.title,
-                        #[watch]
-                        set_subtitle: &model.header_subtitle(),
                     },
 
                     pack_end = &gtk::Button {
@@ -1328,14 +1289,18 @@ impl Component for Dialog {
                 },
 
                 gtk::Button {
-                    set_icon_name: "media-playback-stop-symbolic",
                     set_tooltip_text: Some("Arrêter la recherche"),
-                    add_css_class: "circular",
                     set_valign: gtk::Align::Center,
                     set_margin_end: 10,
                     #[watch]
                     set_visible: model.is_running(),
                     connect_clicked => DialogInput::StopSolve,
+
+                    #[wrap(Some)]
+                    set_child = &adw::ButtonContent {
+                        set_icon_name: "media-playback-stop-symbolic",
+                        set_label: "Arrêter",
+                    },
                 },
             },
 
@@ -1437,7 +1402,7 @@ impl Component for Dialog {
 
                         #[name(local_scale_check)]
                         gtk::CheckButton {
-                            set_label: Some("Échelle locale (5 min)"),
+                            set_label: Some("Afficher les 5 dernières minutes"),
                             set_tooltip_text: Some(
                                 "Afficher une fenêtre glissante sur les 5 dernières minutes",
                             ),
@@ -1512,23 +1477,16 @@ impl Component for Dialog {
 
         let minimap = ColloscopeMinimap::new();
         let chart = ConvergenceChart::new();
-        let default_mode = EngineMode::default();
-        let default_backend = ExactBackend::default();
-        let default_plan = resolve_engine_slots(
-            default_mode,
-            default_backend,
-            None,
-            None,
-            None,
-            available_cpus(),
-        );
+        let default_coop = IrSolveOptions::default().to_cooperative_config(0);
+        let default_mode = default_coop.engine_mode;
+        let default_backend = default_coop.exact_backend;
+        let default_plan = default_coop.resolve_slots();
 
         let model = Dialog {
             hidden: true,
             move_front: false,
             title,
             phase: DialogPhase::Idle,
-            stop_mode: IrSolveStopMode::default(),
             engine_mode: default_mode,
             exact_backend: default_backend,
             slot_plan: default_plan,
@@ -1614,7 +1572,6 @@ impl Component for Dialog {
                 self.move_front = true;
                 self.phase = DialogPhase::BuildingIr;
                 let coop_cfg = options.to_cooperative_config(0);
-                self.stop_mode = options.stop_mode;
                 self.engine_mode = coop_cfg.engine_mode;
                 self.exact_backend = coop_cfg.exact_backend;
                 self.slot_plan = coop_cfg.resolve_slots();
@@ -2073,14 +2030,17 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
-    use collomatique_constraints_colloscopes::{ConfiguredObjectiveTag, ObjectiveTag};
-    use collomatique_ir_solver::{BaseVarVisualState, IncumbentSource};
+    use collomatique_constraints_colloscopes::{
+        ConfiguredObjectiveTag, ObjectiveTag, available_cpus,
+    };
+    use collomatique_ir_solver::{BaseVarVisualState, IncumbentSource, SolverPhase};
     use collomatique_storage::deserialize_data;
 
     use crate::editor::ir_solver::convergence_chart::{
         ConvergenceSeries, compute_viewport, format_chart_tooltip,
     };
     use crate::editor::ir_solver::minimap::{MinimapCellKind, MinimapCellState};
+    use crate::editor::ir_solver::{IrSolveStopMode, ThreadAllocation};
 
     fn load_hogwarts() -> InnerData {
         let path =
@@ -2224,6 +2184,24 @@ mod tests {
             ),
             "Hybride (3 IR + HiGHS)"
         );
+        for (exact_threads, expected) in [
+            (2, "Hybride (2 IR + 2 HiGHS)"),
+            (4, "Hybride (2 IR + 4 HiGHS)"),
+            (6, "Hybride (2 IR + 6 HiGHS)"),
+        ] {
+            assert_eq!(
+                format_engine_mode_summary(
+                    EngineMode::HybridCooperative,
+                    ExactBackend::Highs,
+                    EngineSlotPlan {
+                        heuristic_workers: 2,
+                        run_exact: true,
+                        exact_threads,
+                    }
+                ),
+                expected
+            );
+        }
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::ExactOnly,
@@ -2306,26 +2284,104 @@ mod tests {
             finalize_pending_exact_detail(ExactBackend::CoinCbc, SolveStatus::Infeasible),
             "Infaisabilité prouvée à la racine"
         );
+    }
 
-        // Header subtitle.
-        let elapsed = Duration::from_secs(5);
+    #[test]
+    fn options_cooperative_config_is_single_source_of_truth_for_ui_summary() {
+        let host_cpus = available_cpus();
+
+        // 1. Default preset (complete optimization: auto Hybrid + HiGHS).
+        let default_opts = IrSolveOptions::default();
+        let default_coop = default_opts.to_cooperative_config(0);
+        let default_plan = default_coop.resolve_slots();
+        assert_eq!(default_coop.engine_mode, EngineMode::HybridCooperative);
+        assert_eq!(default_coop.exact_backend, ExactBackend::Highs);
+        assert_eq!(default_plan, default_opts.resolve_slots(host_cpus));
+        let default_summary = format_engine_mode_summary(
+            default_coop.engine_mode,
+            default_coop.exact_backend,
+            default_plan,
+        );
+        if default_plan.exact_threads > 1 {
+            assert_eq!(
+                default_summary,
+                format!(
+                    "Hybride ({} IR + {} HiGHS)",
+                    default_plan.heuristic_workers, default_plan.exact_threads
+                )
+            );
+        } else {
+            assert_eq!(
+                default_summary,
+                format!("Hybride ({} IR + HiGHS)", default_plan.heuristic_workers)
+            );
+        }
+
+        // 2. Simple search preset (1 heuristic thread, HiGHS disabled).
+        let simple_opts = IrSolveOptions::simple_search();
+        let simple_coop = simple_opts.to_cooperative_config(0);
+        let simple_plan = simple_coop.resolve_slots();
+        assert_eq!(simple_coop.engine_mode, EngineMode::HeuristicOnly);
+        assert_eq!(simple_coop.exact_backend, ExactBackend::Highs);
+        assert_eq!(simple_plan, simple_opts.resolve_slots(host_cpus));
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Running,
-                IrSolveStopMode::Continuous,
-                Some(SolverPhase::Lns),
-                elapsed
-            ),
-            "Amélioration locale (LNS) · 00:00:05"
+            simple_plan,
+            EngineSlotPlan {
+                heuristic_workers: 1,
+                run_exact: false,
+                exact_threads: 0,
+            }
         );
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Finished(SolveStatus::Optimal),
-                IrSolveStopMode::Continuous,
-                Some(SolverPhase::Lns),
-                elapsed
+            format_engine_mode_summary(
+                simple_coop.engine_mode,
+                simple_coop.exact_backend,
+                simple_plan
             ),
-            "Solution optimale prouvée · 00:00:05"
+            "Heuristique"
+        );
+
+        // 3. Explicit manual multicore hybrid (2 heuristic + 4 HiGHS).
+        let manual_opts = IrSolveOptions {
+            thread_allocation: ThreadAllocation::Manual {
+                heuristic_threads: 2,
+                highs_threads: 4,
+            },
+            stop_mode: IrSolveStopMode::Continuous,
+            time_limit_secs: None,
+            fixed_seed: None,
+        };
+        let manual_coop = manual_opts.to_cooperative_config(0);
+        let manual_plan = manual_coop.resolve_slots();
+        assert_eq!(manual_coop.engine_mode, EngineMode::HybridCooperative);
+        assert_eq!(manual_coop.exact_backend, ExactBackend::Highs);
+        assert_eq!(manual_plan, manual_opts.resolve_slots(host_cpus));
+        assert_eq!(
+            manual_plan,
+            EngineSlotPlan {
+                heuristic_workers: 2,
+                run_exact: true,
+                exact_threads: 4,
+            }
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                manual_coop.engine_mode,
+                manual_coop.exact_backend,
+                manual_plan
+            ),
+            "Hybride (2 IR + 4 HiGHS)"
+        );
+        assert_eq!(
+            ExactUiLabels::format_detail_header(
+                manual_coop.exact_backend,
+                manual_plan.exact_threads
+            ),
+            "Solveur exact HiGHS (intégré · 4 fils)"
+        );
+        assert_eq!(
+            ExactUiLabels::format_card_title(manual_coop.exact_backend, manual_plan.exact_threads),
+            "HiGHS (4 fils)"
         );
     }
 
@@ -3708,12 +3764,11 @@ mod tests {
         assert!(outcome.best_solution.is_some());
 
         // Dynamic UI labels and summaries for HiGHS must contain "HiGHS" and zero "CoinCBC" leaks.
-        let slot_plan = options.resolve_slots(8);
-        let mode_summary = format_engine_mode_summary(
-            options.resolved_engine_mode(),
-            ExactBackend::Highs,
-            slot_plan,
-        );
+        let coop_cfg = options.to_cooperative_config(0);
+        let slot_plan = coop_cfg.resolve_slots();
+        assert_eq!(slot_plan, options.resolve_slots(8));
+        let mode_summary =
+            format_engine_mode_summary(coop_cfg.engine_mode, coop_cfg.exact_backend, slot_plan);
         assert_eq!(mode_summary, "Hybride (1 IR + HiGHS)");
         assert!(!mode_summary.contains("CoinCBC"));
 
@@ -3722,6 +3777,23 @@ mod tests {
         assert_eq!(labels.card_title, "HiGHS");
         assert!(!labels.detail_header_title.contains("CoinCBC"));
         assert!(!labels.console_caption.contains("CoinCBC"));
+
+        assert_eq!(
+            ExactUiLabels::format_detail_header(coop_cfg.exact_backend, slot_plan.exact_threads),
+            "Solveur exact HiGHS (intégré)"
+        );
+        assert_eq!(
+            ExactUiLabels::format_card_title(coop_cfg.exact_backend, slot_plan.exact_threads),
+            "HiGHS"
+        );
+        assert_eq!(
+            ExactUiLabels::format_detail_header(ExactBackend::Highs, 4),
+            "Solveur exact HiGHS (intégré · 4 fils)"
+        );
+        assert_eq!(
+            ExactUiLabels::format_card_title(ExactBackend::Highs, 4),
+            "HiGHS (4 fils)"
+        );
 
         let highs_origin = CandidateOrigin::from_incumbent_source(
             IncumbentSource::ExternalExact,
