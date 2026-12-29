@@ -4,8 +4,6 @@ use std::collections::VecDeque;
 
 use collomatique_ir_solver::IrSolverEvent;
 
-use crate::config::ExactBackend;
-
 /// Maximum number of normalized exact-solver log lines buffered in [`BoundedLogQueue`] before
 /// oldest lines are dropped to keep memory bounded and never stall log producer threads.
 pub const MAX_PENDING_LOG_LINES: usize = 2_048;
@@ -50,8 +48,6 @@ pub enum ExactPhase {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct ExactTelemetry {
-    /// Exact ILP solver backend producing this telemetry snapshot.
-    pub backend: ExactBackend,
     pub phase: ExactPhase,
     /// Number of ILP columns (`problem_desc.variables.len()`), once lowering finishes.
     pub ilp_cols: Option<usize>,
@@ -64,15 +60,12 @@ pub struct ExactTelemetry {
     /// Number of strictly better hub incumbents injected live into the running exact solver.
     pub live_injections_sent: u64,
     /// Number of feasible incumbents received from the exact solver and validated by `CompiledEvaluator`.
-    #[cfg_attr(feature = "serde", serde(alias = "cbc_incumbents_received"))]
     pub exact_incumbents_received: u64,
     /// Number of validated exact-solver incumbents that strictly improved the global hub incumbent.
-    #[cfg_attr(feature = "serde", serde(alias = "cbc_incumbents_accepted"))]
     pub exact_incumbents_accepted: u64,
     /// Monotone best valid dual (lower) bound reported by the exact solver (`|b| < 1e30` and finite).
     pub dual_bound: Option<f64>,
     /// Best verified primal objective reported by the exact solver (or raw finite `best_obj`).
-    #[cfg_attr(feature = "serde", serde(alias = "cbc_best_objective"))]
     pub exact_best_objective: Option<f64>,
     /// Number of branch-and-bound nodes explored by the exact solver.
     pub nodes: u64,
@@ -80,16 +73,6 @@ pub struct ExactTelemetry {
     pub elapsed_ms: u64,
     /// Optional human-readable detail (e.g. terminal proof, skip reason, or error message).
     pub status_detail: Option<String>,
-}
-
-impl ExactTelemetry {
-    /// Create a fresh telemetry snapshot for the given exact backend.
-    pub fn new(backend: ExactBackend) -> Self {
-        Self {
-            backend,
-            ..Self::default()
-        }
-    }
 }
 
 /// Unified cooperative telemetry stream combining `ir-solver` events and exact-solver events.
@@ -100,11 +83,9 @@ pub enum CooperativeEvent {
     /// Standard IR solver event (`Snapshot`, `Incumbent`, `Finished`).
     Solver(IrSolverEvent),
     /// Updated exact-solver lifecycle state and cooperation metrics.
-    #[cfg_attr(feature = "serde", serde(alias = "CbcStatus"))]
     ExactStatus(ExactTelemetry),
     /// Batched, normalized console log lines from the exact solver
     /// (emitted only when `CooperativeConfig::exact_disable_logging == false`).
-    #[cfg_attr(feature = "serde", serde(alias = "CbcLogLines"))]
     ExactLogLines(Vec<String>),
 }
 
@@ -238,8 +219,8 @@ mod tests {
     fn normalize_exact_log_line_handles_crlf_cr_ansi_and_utf8() {
         // Plain CRLF / LF trimming.
         assert_eq!(
-            normalize_exact_log_line("Cbc0012I Integer solution of 42 found\r\n"),
-            "Cbc0012I Integer solution of 42 found"
+            normalize_exact_log_line("Running HiGHS 1.12.0: solution of 42 found\r\n"),
+            "Running HiGHS 1.12.0: solution of 42 found"
         );
         assert_eq!(normalize_exact_log_line("line\n"), "line");
         assert_eq!(normalize_exact_log_line("\r\n"), "");
@@ -350,22 +331,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn exact_telemetry_new_sets_backend() {
-        let cbc = ExactTelemetry::new(ExactBackend::CoinCbc);
-        assert_eq!(cbc.backend, ExactBackend::CoinCbc);
-        assert_eq!(cbc.phase, ExactPhase::WaitingWarmStart);
-
-        let highs = ExactTelemetry::new(ExactBackend::Highs);
-        assert_eq!(highs.backend, ExactBackend::Highs);
-        assert_eq!(highs.phase, ExactPhase::WaitingWarmStart);
-    }
-
     #[cfg(feature = "serde")]
     #[test]
-    fn serde_round_trip_default_compat_and_legacy_aliases() {
+    fn serde_round_trip_and_default_compat() {
         let tel = ExactTelemetry {
-            backend: ExactBackend::Highs,
             phase: ExactPhase::Running,
             ilp_cols: Some(1_200),
             ilp_rows: Some(3_400),
@@ -390,58 +359,15 @@ mod tests {
         let from_empty: ExactTelemetry =
             serde_json::from_str("{}").expect("deserialize default ExactTelemetry");
         assert_eq!(from_empty, ExactTelemetry::default());
-        assert_eq!(from_empty.backend, ExactBackend::Highs);
         assert_eq!(from_empty.phase, ExactPhase::WaitingWarmStart);
 
         // Partial JSON preserves defaults for omitted fields.
         let from_partial: ExactTelemetry = serde_json::from_str(r#"{"phase":"Done","nodes":12}"#)
             .expect("deserialize partial ExactTelemetry");
-        assert_eq!(from_partial.backend, ExactBackend::Highs);
         assert_eq!(from_partial.phase, ExactPhase::Done);
         assert_eq!(from_partial.nodes, 12);
         assert_eq!(from_partial.ilp_cols, None);
         assert!(!from_partial.warm_start_sent);
-
-        // Explicit `"backend": "CoinCbc"` deserializes cleanly.
-        let explicit_cbc: ExactTelemetry =
-            serde_json::from_str(r#"{"backend":"CoinCbc","phase":"Running","nodes":7}"#)
-                .expect("deserialize explicit CoinCbc ExactTelemetry");
-        assert_eq!(explicit_cbc.backend, ExactBackend::CoinCbc);
-        assert_eq!(explicit_cbc.phase, ExactPhase::Running);
-        assert_eq!(explicit_cbc.nodes, 7);
-
-        // Legacy CBC JSON field names & event variants remain backward-compatible
-        // (omitted `backend` defaults to `ExactBackend::Highs`).
-        let legacy_status_json = r#"{
-            "CbcStatus": {
-                "phase": "Running",
-                "cbc_incumbents_received": 7,
-                "cbc_incumbents_accepted": 3,
-                "cbc_best_objective": 12.5,
-                "nodes": 44
-            }
-        }"#;
-        let legacy_status: CooperativeEvent =
-            serde_json::from_str(legacy_status_json).expect("deserialize legacy CbcStatus");
-        match legacy_status {
-            CooperativeEvent::ExactStatus(decoded) => {
-                assert_eq!(decoded.backend, ExactBackend::Highs);
-                assert_eq!(decoded.phase, ExactPhase::Running);
-                assert_eq!(decoded.exact_incumbents_received, 7);
-                assert_eq!(decoded.exact_incumbents_accepted, 3);
-                assert_eq!(decoded.exact_best_objective, Some(12.5));
-                assert_eq!(decoded.nodes, 44);
-            }
-            other => panic!("expected ExactStatus, got {other:?}"),
-        }
-
-        let legacy_logs_json = r#"{"CbcLogLines":["line A","line B"]}"#;
-        let legacy_logs: CooperativeEvent =
-            serde_json::from_str(legacy_logs_json).expect("deserialize legacy CbcLogLines");
-        assert_eq!(
-            legacy_logs,
-            CooperativeEvent::ExactLogLines(vec!["line A".to_string(), "line B".to_string()])
-        );
 
         // CooperativeEvent round-trip for ExactStatus and ExactLogLines.
         let ev_status = CooperativeEvent::ExactStatus(tel);
@@ -452,7 +378,7 @@ mod tests {
         assert_eq!(ev_status_dec, ev_status);
 
         let ev_logs = CooperativeEvent::ExactLogLines(vec![
-            "Cbc0001I Search started".to_string(),
+            "Running HiGHS 1.12.0".to_string(),
             "Optimal".to_string(),
         ]);
         let ev_logs_json =

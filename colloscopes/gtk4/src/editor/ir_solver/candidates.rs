@@ -4,7 +4,6 @@
 //! solver event stream so Plan 8's multi-criteria Pareto archive only needs to populate
 //! additional entries and add a selector UI without restructuring `Dialog`.
 
-use collomatique_constraints_colloscopes::ExactBackend;
 use collomatique_ir_solver::{IncumbentSolution, IncumbentSource};
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
@@ -17,18 +16,17 @@ pub const GLOBAL_BEST_LABEL: &str = "Meilleure solution";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CandidateOrigin {
     HeuristicWorker(usize),
-    Exact(ExactBackend),
+    Exact,
     #[default]
     Unknown,
 }
 
 impl CandidateOrigin {
-    /// Convert an [`IncumbentSource`] into a [`CandidateOrigin`], attributing exact
-    /// incumbents to the active [`ExactBackend`].
-    pub fn from_incumbent_source(source: IncumbentSource, exact_backend: ExactBackend) -> Self {
+    /// Convert an [`IncumbentSource`] into a [`CandidateOrigin`].
+    pub fn from_incumbent_source(source: IncumbentSource) -> Self {
         match source {
             IncumbentSource::HeuristicWorker(id) => Self::HeuristicWorker(id),
-            IncumbentSource::ExternalExact => Self::Exact(exact_backend),
+            IncumbentSource::ExternalExact => Self::Exact,
             IncumbentSource::Unknown => Self::Unknown,
         }
     }
@@ -37,7 +35,7 @@ impl CandidateOrigin {
     pub fn short_label(self) -> String {
         match self {
             Self::HeuristicWorker(id) => format!("Heuristique {}", id + 1),
-            Self::Exact(backend) => backend.display_name().to_string(),
+            Self::Exact => "HiGHS".to_string(),
             Self::Unknown => "Solveur".to_string(),
         }
     }
@@ -227,35 +225,19 @@ mod tests {
     fn origin_from_incumbent_source_and_short_label() {
         assert_eq!(CandidateOrigin::default(), CandidateOrigin::Unknown);
 
-        let w0 = CandidateOrigin::from_incumbent_source(
-            IncumbentSource::HeuristicWorker(0),
-            ExactBackend::CoinCbc,
-        );
-        let w2 = CandidateOrigin::from_incumbent_source(
-            IncumbentSource::HeuristicWorker(2),
-            ExactBackend::Highs,
-        );
-        let cbc = CandidateOrigin::from_incumbent_source(
-            IncumbentSource::ExternalExact,
-            ExactBackend::CoinCbc,
-        );
-        let highs = CandidateOrigin::from_incumbent_source(
-            IncumbentSource::ExternalExact,
-            ExactBackend::Highs,
-        );
-        let unknown =
-            CandidateOrigin::from_incumbent_source(IncumbentSource::Unknown, ExactBackend::Highs);
+        let w0 = CandidateOrigin::from_incumbent_source(IncumbentSource::HeuristicWorker(0));
+        let w2 = CandidateOrigin::from_incumbent_source(IncumbentSource::HeuristicWorker(2));
+        let exact = CandidateOrigin::from_incumbent_source(IncumbentSource::ExternalExact);
+        let unknown = CandidateOrigin::from_incumbent_source(IncumbentSource::Unknown);
 
         assert_eq!(w0, CandidateOrigin::HeuristicWorker(0));
         assert_eq!(w2, CandidateOrigin::HeuristicWorker(2));
-        assert_eq!(cbc, CandidateOrigin::Exact(ExactBackend::CoinCbc));
-        assert_eq!(highs, CandidateOrigin::Exact(ExactBackend::Highs));
+        assert_eq!(exact, CandidateOrigin::Exact);
         assert_eq!(unknown, CandidateOrigin::Unknown);
 
         assert_eq!(w0.short_label(), "Heuristique 1");
         assert_eq!(w2.short_label(), "Heuristique 3");
-        assert_eq!(cbc.short_label(), "CoinCBC");
-        assert_eq!(highs.short_label(), "HiGHS");
+        assert_eq!(exact.short_label(), "HiGHS");
         assert_eq!(unknown.short_label(), "Solveur");
     }
 
@@ -298,13 +280,13 @@ mod tests {
                     items: Vec::new(),
                 },
                 900,
-                CandidateOrigin::Exact(ExactBackend::Highs),
+                CandidateOrigin::Exact,
             );
             assert_eq!(cand.label, GLOBAL_BEST_LABEL);
             assert_eq!(cand.objective(), 850.0);
             assert_eq!(cand.base_values(), &[0, 1, 1]);
             assert_eq!(cand.found_at_ms, 900);
-            assert_eq!(cand.origin, CandidateOrigin::Exact(ExactBackend::Highs));
+            assert_eq!(cand.origin, CandidateOrigin::Exact);
             cand.id
         };
 
@@ -342,7 +324,7 @@ mod tests {
             Colloscope::default(),
             ScoreBreakdown::default(),
             800,
-            CandidateOrigin::Exact(ExactBackend::CoinCbc),
+            CandidateOrigin::Exact,
         );
 
         assert_eq!(idx1, 1);
@@ -372,7 +354,7 @@ mod tests {
                 Colloscope::default(),
                 ScoreBreakdown::default(),
                 1_200,
-                CandidateOrigin::Exact(ExactBackend::Highs),
+                CandidateOrigin::Exact,
             )
             .id;
         assert_eq!(store.len(), 3);

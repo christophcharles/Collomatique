@@ -1,10 +1,10 @@
-//! Bounded exact-solver (CoinCBC / HiGHS) console ring buffer and GTK4 scrollable log viewer (Plans 6–6b).
+//! Bounded exact-solver (HiGHS) console ring buffer and GTK4 scrollable log viewer (Plans 6–6b).
 //!
 //! Architecture:
 //! - [`ConsoleRingBuffer`]: pure, headless-testable ring buffer capped at
-//!   [`MAX_CBC_CONSOLE_LINES`], tracking total received/dropped lines and providing
+//!   [`MAX_EXACT_CONSOLE_LINES`], tracking total received/dropped lines and providing
 //!   the live tail slice for the dashboard exact-solver summary card.
-//! - [`CbcConsoleView`]: read-only monospace GTK4 `TextView` inside a
+//! - [`ExactConsoleView`]: read-only monospace GTK4 `TextView` inside a
 //!   `ScrolledWindow` with single-batch insertion, bounded `TextBuffer` trimming,
 //!   and smart auto-scroll that respects manual user scrolling.
 
@@ -14,8 +14,8 @@ use gtk::glib;
 use gtk::prelude::{AdjustmentExt, ObjectExt, TextBufferExt, TextViewExt, WidgetExt};
 use relm4::gtk;
 
-/// Maximum number of lines retained in both [`ConsoleRingBuffer`] and [`CbcConsoleView`].
-pub const MAX_CBC_CONSOLE_LINES: usize = 3_000;
+/// Maximum number of lines retained in both [`ConsoleRingBuffer`] and [`ExactConsoleView`].
+pub const MAX_EXACT_CONSOLE_LINES: usize = 3_000;
 
 /// Distance from the bottom of the scrolled console (in logical pixels) within which
 /// incoming batches keep auto-scrolling to the newest line.
@@ -25,7 +25,7 @@ pub const AUTO_SCROLL_TOLERANCE_PX: f64 = 24.0;
 // Pure headless-testable ring buffer
 // ---------------------------------------------------------------------------
 
-/// Bounded FIFO ring buffer of normalized exact-solver (CoinCBC / HiGHS) console lines.
+/// Bounded FIFO ring buffer of normalized exact-solver (HiGHS) console lines.
 #[derive(Debug, Clone)]
 pub struct ConsoleRingBuffer {
     lines: VecDeque<String>,
@@ -36,7 +36,7 @@ pub struct ConsoleRingBuffer {
 
 impl Default for ConsoleRingBuffer {
     fn default() -> Self {
-        Self::new(MAX_CBC_CONSOLE_LINES)
+        Self::new(MAX_EXACT_CONSOLE_LINES)
     }
 }
 
@@ -117,12 +117,12 @@ impl ConsoleRingBuffer {
 }
 
 // ---------------------------------------------------------------------------
-// GTK4 scrollable console widget (`CbcConsoleView`)
+// GTK4 scrollable console widget (`ExactConsoleView`)
 // ---------------------------------------------------------------------------
 
 /// Read-only monospace GTK4 console view with bounded buffer trimming and smart
 /// auto-scroll. Always visible inside the exact-solver detail tab (no toggle button).
-pub struct CbcConsoleView {
+pub struct ExactConsoleView {
     scrolled: gtk::ScrolledWindow,
     #[allow(dead_code)] // Kept alive as child of `scrolled` and available for future inspection.
     text_view: gtk::TextView,
@@ -130,13 +130,13 @@ pub struct CbcConsoleView {
     max_lines: usize,
 }
 
-impl CbcConsoleView {
-    /// Create a new [`CbcConsoleView`] capped at [`MAX_CBC_CONSOLE_LINES`].
+impl ExactConsoleView {
+    /// Create a new [`ExactConsoleView`] capped at [`MAX_EXACT_CONSOLE_LINES`].
     pub fn new() -> Self {
-        Self::with_max_lines(MAX_CBC_CONSOLE_LINES)
+        Self::with_max_lines(MAX_EXACT_CONSOLE_LINES)
     }
 
-    /// Create a new [`CbcConsoleView`] capped at `max_lines.max(1)`.
+    /// Create a new [`ExactConsoleView`] capped at `max_lines.max(1)`.
     pub fn with_max_lines(max_lines: usize) -> Self {
         let buffer = gtk::TextBuffer::new(None);
         let text_view = gtk::TextView::with_buffer(&buffer);
@@ -288,14 +288,17 @@ mod tests {
         assert!(buf.tail(4).is_empty());
 
         let total = 5_000usize;
-        let added = buf.push_batch((0..total).map(|i| format!("Cbc line {i}")));
+        let added = buf.push_batch((0..total).map(|i| format!("HiGHS line {i}")));
         assert_eq!(added, total);
         assert!(!buf.is_empty());
-        assert_eq!(buf.len(), MAX_CBC_CONSOLE_LINES);
+        assert_eq!(buf.len(), MAX_EXACT_CONSOLE_LINES);
         assert_eq!(buf.total_received(), total as u64);
-        assert_eq!(buf.total_dropped(), (total - MAX_CBC_CONSOLE_LINES) as u64);
+        assert_eq!(
+            buf.total_dropped(),
+            (total - MAX_EXACT_CONSOLE_LINES) as u64
+        );
 
-        let expected_first = format!("Cbc line {}", total - MAX_CBC_CONSOLE_LINES);
+        let expected_first = format!("HiGHS line {}", total - MAX_EXACT_CONSOLE_LINES);
         assert_eq!(
             buf.iter().next().map(String::as_str),
             Some(expected_first.as_str())
@@ -303,10 +306,10 @@ mod tests {
         assert_eq!(
             buf.tail(4),
             vec![
-                "Cbc line 4996",
-                "Cbc line 4997",
-                "Cbc line 4998",
-                "Cbc line 4999",
+                "HiGHS line 4996",
+                "HiGHS line 4997",
+                "HiGHS line 4998",
+                "HiGHS line 4999",
             ]
         );
     }

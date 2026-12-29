@@ -14,9 +14,9 @@ pub use builder::{fixed_all_group_lists, fixed_group_lists_subset};
 #[cfg(not(target_arch = "wasm32"))]
 pub use collomatique_ir_coop::{
     CooperativeConfig, CooperativeEvent, CooperativeSolveError, DEFAULT_HEURISTIC_AFFINITY,
-    DEFAULT_HIGHS_AFFINITY, EngineExe, EngineMode, EngineSlotPlan, ExactBackend, ExactPhase,
-    ExactTelemetry, TaskAffinity, allocate_threads_by_affinity, available_cpus,
-    resolve_auto_total_slots, resolve_engine_slots, resolve_exact_disable_heuristics,
+    DEFAULT_HIGHS_AFFINITY, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry, TaskAffinity,
+    allocate_threads_by_affinity, available_cpus, resolve_auto_total_slots, resolve_engine_slots,
+    resolve_exact_disable_heuristics,
 };
 pub use config::{
     ConfiguredConstraintDesc, ConfiguredExtra, ConfiguredObjectiveTag, GroupListRecompute,

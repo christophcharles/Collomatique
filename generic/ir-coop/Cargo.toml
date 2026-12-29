@@ -13,16 +13,8 @@ collo-highs = { path = "../collo-highs" }
 collomatique-model-ir = { path = "../model-ir" }
 collomatique-ir-solver = { path = "../ir-solver" }
 collomatique-ilp = { path = "../ilp", default-features = false }
-collomatique-subprocesses = { path = "../subprocesses" }
-collomatique-time = { path = "../time" }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]
-collomatique-rpc-engine = { path = "../rpc-engine" }
-collomatique-rpc = { path = "../rpc" }
 serde_json.workspace = true
-
-[[test]]
-name = "subprocess_coop"
-harness = false

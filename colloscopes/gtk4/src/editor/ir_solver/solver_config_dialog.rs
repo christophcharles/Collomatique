@@ -1056,7 +1056,6 @@ mod tests {
             cont,
             "Répartition recommandée pour cet ordinateur : 2 fils heuristiques + 4 fils HiGHS (6 sur 12 fils logiques)"
         );
-        assert!(!cont.contains("CoinCBC"));
 
         let first = format_parallelism_description(IrSolveStopMode::FirstSolution, 12);
         assert_eq!(

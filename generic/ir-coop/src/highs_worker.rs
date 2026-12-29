@@ -22,7 +22,7 @@ use collomatique_ilp::{ObjectiveSense, ProblemDesc};
 use collomatique_ir_solver::{CancelToken, CooperativeHub};
 use collomatique_model_ir::{CompiledEvaluator, IrModel};
 
-use crate::config::{CooperativeConfig, ExactBackend};
+use crate::config::CooperativeConfig;
 use crate::error::CooperativeSolveError;
 use crate::exact_common::{
     BoundedLogQueue, ExactOutcomeStatus, ExactProgressUpdate, ExactResult, LOG_BATCH_LIMIT,
@@ -288,7 +288,7 @@ where
     O: Sync,
 {
     let time_limit_ms = config.heuristic.time_limit_ms;
-    let mut telemetry = ExactTelemetry::new(ExactBackend::Highs);
+    let mut telemetry = ExactTelemetry::default();
 
     // -----------------------------------------------------------------------
     // Phase A — Warm-start grace window (HybridCooperative only)
@@ -307,7 +307,6 @@ where
         ilp_map,
         warm_start,
         disable_heuristics,
-        cbc_time_limit: _,
         highs_time_limit_secs,
         mut sync,
         mut scratch,
@@ -337,7 +336,6 @@ where
             emit_status(&mut telemetry, hub, on_telemetry);
             return handle_exact_failure(
                 config.engine_mode,
-                ExactBackend::Highs,
                 format!("failed to convert ProblemDesc to HiGHS CSR: {err}"),
             );
         }
@@ -353,7 +351,6 @@ where
             emit_status(&mut telemetry, hub, on_telemetry);
             return handle_exact_failure(
                 config.engine_mode,
-                ExactBackend::Highs,
                 format!("failed to load model into HiGHS: {err}"),
             );
         }
@@ -368,7 +365,6 @@ where
             emit_status(&mut telemetry, hub, on_telemetry);
             return handle_exact_failure(
                 config.engine_mode,
-                ExactBackend::Highs,
                 format!("failed to pass initial solution to HiGHS: {err}"),
             );
         }
@@ -515,11 +511,7 @@ where
             telemetry.phase = ExactPhase::Failed;
             telemetry.status_detail = Some(format!("Échec d'exécution HiGHS : {err}"));
             emit_status(&mut telemetry, hub, on_telemetry);
-            return handle_exact_failure(
-                config.engine_mode,
-                ExactBackend::Highs,
-                format!("HiGHS solve failed: {err}"),
-            );
+            return handle_exact_failure(config.engine_mode, format!("HiGHS solve failed: {err}"));
         }
     };
 
@@ -968,7 +960,6 @@ mod tests {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 2_000,
             ..Default::default()
@@ -988,7 +979,6 @@ mod tests {
             |hub, evaluator| {
                 let emit = |ev: CooperativeEvent| {
                     if let CooperativeEvent::ExactStatus(t) = ev {
-                        assert_eq!(t.backend, ExactBackend::Highs);
                         phases.lock().unwrap().push(t.phase);
                     }
                 };

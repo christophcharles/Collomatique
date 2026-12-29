@@ -35,7 +35,7 @@ use crate::types::{
 const EXTERNAL_SNAPSHOT_INTERVAL_MS: u64 = 100;
 
 /// Absolute magnitude threshold above which exact-solver dual bounds are treated as
-/// uninitialized sentinels (e.g. CoinCBC `±1e50`) and ignored.
+/// uninitialized sentinels (e.g. `±1e50`) and ignored.
 const DUAL_BOUND_SENTINEL_LIMIT: f64 = 1e30;
 
 /// Maximum per-slice sleep inside [`CooperativeHub::wait_for_first_incumbent`] so external
@@ -457,7 +457,7 @@ impl<'a> SharedEliteHub<'a> {
     }
 }
 
-/// Public thread-safe cooperative hub exposed to an external backend (e.g. CoinCBC)
+/// Public thread-safe cooperative hub exposed to an external exact backend (e.g. HiGHS)
 /// running alongside heuristic workers inside [`run_cooperative_portfolio`].
 ///
 /// Enforces strict lock ordering (`emitter -> state -> drop(state) -> notify_all -> on_event`)
@@ -1189,8 +1189,8 @@ where
 }
 
 /// Run a bidirectional cooperative solve combining `heuristic_workers` (0, 1, or more)
-/// native heuristic threads with an external solver closure `run_external` (e.g. a CoinCBC
-/// subprocess coordinator) sharing a single [`CooperativeHub`] and [`CompiledEvaluator`].
+/// native heuristic threads with an external solver closure `run_external` (e.g. an in-process
+/// HiGHS coordinator) sharing a single [`CooperativeHub`] and [`CompiledEvaluator`].
 ///
 /// - When `heuristic_workers == 0`, skips compiling [`crate::compile::CompiledProblem`] and
 ///   [`crate::objective::ObjectiveIndex`] altogether (building only [`CompiledEvaluator`]).
@@ -2628,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn cooperative_zero_heuristic_workers_cbc_only_mode() {
+    fn cooperative_zero_heuristic_workers_exact_only_mode() {
         let (model, plan) = build_multi_epoch_matching_model(4, 3);
         let cfg = HeuristicConfig {
             seed: 0x5400_0004,
@@ -3013,13 +3013,15 @@ mod tests {
             |_| {},
             |_hub, _eval| -> Result<(), &'static str> {
                 std::thread::sleep(Duration::from_millis(15));
-                Err("simulated subprocess failure")
+                Err("simulated exact-backend failure")
             },
         );
         assert!(t0.elapsed() < Duration::from_secs(5));
         assert_eq!(
             err_res,
-            Err(CooperativeError::External("simulated subprocess failure"))
+            Err(CooperativeError::External(
+                "simulated exact-backend failure"
+            ))
         );
 
         // Case B: external panic triggers CancelOnUnwind, cancels workers cleanly, and propagates panic.
@@ -3052,11 +3054,11 @@ mod tests {
             0,
             &CancelToken::new(),
             |_| {},
-            |_hub, _eval| -> Result<(), &'static str> { Err("cbc-only failure") },
+            |_hub, _eval| -> Result<(), &'static str> { Err("exact-only failure") },
         );
         assert_eq!(
             err_zero,
-            Err(CooperativeError::External("cbc-only failure"))
+            Err(CooperativeError::External("exact-only failure"))
         );
     }
 

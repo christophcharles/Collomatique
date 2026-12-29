@@ -1,29 +1,17 @@
 //! In-process HiGHS cooperative integration tests for `collomatique-ir-coop`.
-//!
-//! Every test deliberately passes a bogus nonexistent [`EngineExe`] to guarantee
-//! that selecting [`ExactBackend::Highs`] executes strictly in-process without
-//! ever inspecting or spawning an external subprocess.
 
-use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use collomatique_ir_coop::{
-    CooperativeConfig, CooperativeEvent, EngineExe, EngineMode, EngineSlotPlan, ExactBackend,
-    ExactPhase, ExactTelemetry, solve_ir_cooperative, solve_ir_cooperative_with_events,
-    solve_ir_cooperative_with_telemetry,
+    CooperativeConfig, CooperativeEvent, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry,
+    solve_ir_cooperative, solve_ir_cooperative_with_events, solve_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{CancelToken, Epoch, EpochPlan, IrSolverEvent, SolveStatus};
 use collomatique_model_ir::{
     BaseVarId, CompiledEvaluator, ExtraDef, IrBuilder, IrModel, LinPred, NodeId, ObjectiveWeight,
     VarKind,
 };
-
-fn bogus_engine_exe() -> EngineExe {
-    EngineExe::Explicit(PathBuf::from(
-        "/nonexistent/collomatique-engine-must-never-be-spawned-for-highs",
-    ))
-}
 
 /// 6-variable binary model with a `MaxZero` penalty extra and a nonzero objective constant (+17).
 fn build_max_zero_constant_model() -> IrModel<String, String, String, ()> {
@@ -288,9 +276,7 @@ fn dedup_phases(statuses: &[ExactTelemetry]) -> Vec<ExactPhase> {
 }
 
 #[test]
-fn highs_only_proves_optimal_and_infeasible_without_engine_exe() {
-    let bogus = bogus_engine_exe();
-
+fn highs_only_proves_optimal_and_infeasible() {
     // 1. Feasible model with MaxZero extra + nonzero objective constant (+17),
     //    exercising multi-threaded ExactOnly with HiGHS (2 threads).
     let model = build_max_zero_constant_model();
@@ -301,7 +287,6 @@ fn highs_only_proves_optimal_and_infeasible_without_engine_exe() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::ExactOnly,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(2),
         exact_disable_logging: true,
         ..Default::default()
@@ -310,10 +295,10 @@ fn highs_only_proves_optimal_and_infeasible_without_engine_exe() {
 
     let mut events = Vec::new();
     let outcome =
-        solve_ir_cooperative_with_events(&model, &plan, &bogus, &cfg, &CancelToken::new(), |ev| {
+        solve_ir_cooperative_with_events(&model, &plan, &cfg, &CancelToken::new(), |ev| {
             events.push(ev)
         })
-        .expect("ExactOnly HiGHS feasible solve must succeed without touching EngineExe");
+        .expect("ExactOnly HiGHS feasible solve must succeed");
 
     assert_eq!(outcome.status, SolveStatus::Optimal);
     let best = outcome
@@ -357,7 +342,6 @@ fn highs_only_proves_optimal_and_infeasible_without_engine_exe() {
     let infeas_outcome = solve_ir_cooperative_with_events(
         &infeas_model,
         &infeas_plan,
-        &bogus,
         &cfg,
         &CancelToken::new(),
         |ev| infeas_events.push(ev),
@@ -371,8 +355,6 @@ fn highs_only_proves_optimal_and_infeasible_without_engine_exe() {
 
 #[test]
 fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
-    let bogus = bogus_engine_exe();
-
     // 1. Feasible combinatorial assignment model: heuristic warm-starts + HiGHS proves Optimal.
     let (model, plan) = build_combinatorial_assignment_model();
     let evaluator = CompiledEvaluator::from_model(&model);
@@ -380,7 +362,6 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(3), // 2 heuristic workers + 1 HiGHS in-process thread
         exact_warm_start_wait_ms: 200,
         exact_live_injection: true,
@@ -390,15 +371,11 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
     cfg.heuristic.time_limit_ms = Some(20_000);
 
     let mut events = Vec::new();
-    let outcome = solve_ir_cooperative_with_telemetry(
-        &model,
-        &plan,
-        &bogus,
-        &cfg,
-        &CancelToken::new(),
-        |ev| events.push(ev),
-    )
-    .expect("HybridCooperative HiGHS combinatorial solve must succeed");
+    let outcome =
+        solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .expect("HybridCooperative HiGHS combinatorial solve must succeed");
 
     assert_eq!(outcome.status, SolveStatus::Optimal);
     assert!(
@@ -444,10 +421,6 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
             _ => None,
         })
         .collect();
-    assert!(
-        statuses.iter().all(|t| t.backend == ExactBackend::Highs),
-        "all ExactStatus events must report ExactBackend::Highs"
-    );
     let final_tel = statuses.last().expect("expected final ExactTelemetry");
     assert_eq!(final_tel.phase, ExactPhase::Done);
     assert!(
@@ -464,7 +437,6 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
     let infeas_plan = EpochPlan::single(&infeas_model);
     let mut infeas_cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(2),
         exact_warm_start_wait_ms: 100,
         exact_disable_logging: true,
@@ -475,7 +447,6 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
     let infeas_outcome = solve_ir_cooperative(
         &infeas_model,
         &infeas_plan,
-        &bogus,
         &infeas_cfg,
         &CancelToken::new(),
     )
@@ -486,13 +457,11 @@ fn hybrid_highs_exchanges_incumbents_streams_dual_bound_and_proves_optimal() {
 
 #[test]
 fn hybrid_highs_cancel_stops_promptly_and_emits_finished_last() {
-    let bogus = bogus_engine_exe();
     let model = build_hard_market_split_model();
     let plan = EpochPlan::single(&model);
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(2), // 1 heuristic + 1 HiGHS thread
         exact_warm_start_wait_ms: 50,
         exact_live_injection: true,
@@ -510,10 +479,9 @@ fn hybrid_highs_cancel_stops_promptly_and_emits_finished_last() {
 
     let started = Instant::now();
     let mut events = Vec::new();
-    let outcome = solve_ir_cooperative_with_telemetry(&model, &plan, &bogus, &cfg, &cancel, |ev| {
-        events.push(ev)
-    })
-    .expect("cancelled HybridCooperative HiGHS solve must terminate cleanly");
+    let outcome =
+        solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &cancel, |ev| events.push(ev))
+            .expect("cancelled HybridCooperative HiGHS solve must terminate cleanly");
     let elapsed = started.elapsed();
 
     canceller.join().expect("canceller thread joined");
@@ -545,7 +513,6 @@ fn hybrid_highs_cancel_stops_promptly_and_emits_finished_last() {
         _ => None,
     });
     let last_exact = last_exact.expect("expected ExactStatus telemetry during cancelled solve");
-    assert_eq!(last_exact.backend, ExactBackend::Highs);
     assert!(
         matches!(last_exact.phase, ExactPhase::Done | ExactPhase::Skipped),
         "expected terminal Done or Skipped phase after cancel, got {:?}",
@@ -555,7 +522,6 @@ fn hybrid_highs_cancel_stops_promptly_and_emits_finished_last() {
 
 #[test]
 fn hybrid_highs_first_solution_skips_highs_when_heuristic_is_fast() {
-    let bogus = bogus_engine_exe();
     let model = build_max_zero_constant_model();
     let plan = EpochPlan::single(&model);
     let evaluator = CompiledEvaluator::from_model(&model);
@@ -563,7 +529,6 @@ fn hybrid_highs_first_solution_skips_highs_when_heuristic_is_fast() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(2),
         exact_warm_start_wait_ms: 1_500,
         exact_disable_logging: false,
@@ -573,15 +538,11 @@ fn hybrid_highs_first_solution_skips_highs_when_heuristic_is_fast() {
 
     let started = Instant::now();
     let mut events = Vec::new();
-    let outcome = solve_ir_cooperative_with_telemetry(
-        &model,
-        &plan,
-        &bogus,
-        &cfg,
-        &CancelToken::new(),
-        |ev| events.push(ev),
-    )
-    .expect("fast FirstSolutionFound must skip HiGHS completely");
+    let outcome =
+        solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .expect("fast FirstSolutionFound must skip HiGHS completely");
     let elapsed = started.elapsed();
 
     assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
@@ -612,7 +573,6 @@ fn hybrid_highs_first_solution_skips_highs_when_heuristic_is_fast() {
             _ => None,
         })
         .collect();
-    assert!(statuses.iter().all(|t| t.backend == ExactBackend::Highs));
     assert_eq!(
         dedup_phases(&statuses),
         vec![ExactPhase::WaitingWarmStart, ExactPhase::Skipped]
@@ -627,15 +587,12 @@ fn hybrid_highs_first_solution_skips_highs_when_heuristic_is_fast() {
 
 #[test]
 fn hybrid_highs_telemetry_and_console_logs() {
-    let bogus = bogus_engine_exe();
-
     // 1. HybridCooperative with `exact_disable_logging: false`: verify full phase sequence,
     //    ILP dimensions, valid dual/primal bounds, normalized non-empty HiGHS log lines,
     //    and strictly-last Finished(Optimal).
     let (model, plan) = build_combinatorial_assignment_model();
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(3),
         exact_warm_start_wait_ms: 200,
         exact_live_injection: true,
@@ -645,15 +602,11 @@ fn hybrid_highs_telemetry_and_console_logs() {
     cfg.heuristic.time_limit_ms = Some(20_000);
 
     let mut events = Vec::new();
-    let outcome = solve_ir_cooperative_with_telemetry(
-        &model,
-        &plan,
-        &bogus,
-        &cfg,
-        &CancelToken::new(),
-        |ev| events.push(ev),
-    )
-    .expect("HybridCooperative HiGHS telemetry solve must succeed");
+    let outcome =
+        solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+            events.push(ev)
+        })
+        .expect("HybridCooperative HiGHS telemetry solve must succeed");
 
     assert_eq!(outcome.status, SolveStatus::Optimal);
     let best = outcome
@@ -686,7 +639,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
             _ => None,
         })
         .collect();
-    assert!(statuses.iter().all(|t| t.backend == ExactBackend::Highs));
     let phase_seq = dedup_phases(&statuses);
     assert_eq!(
         phase_seq,
@@ -701,7 +653,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
     );
 
     let final_tel = statuses.last().expect("expected final ExactTelemetry");
-    assert_eq!(final_tel.backend, ExactBackend::Highs);
     assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
     assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
     assert!(
@@ -762,7 +713,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
 
     let mut exact_cfg = CooperativeConfig {
         engine_mode: EngineMode::ExactOnly,
-        exact_backend: ExactBackend::Highs,
         exact_disable_logging: true,
         ..Default::default()
     };
@@ -772,7 +722,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
     let exact_outcome = solve_ir_cooperative_with_telemetry(
         &small_model,
         &small_plan,
-        &bogus,
         &exact_cfg,
         &CancelToken::new(),
         |ev| exact_events.push(ev),
@@ -811,11 +760,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
             _ => None,
         })
         .collect();
-    assert!(
-        exact_statuses
-            .iter()
-            .all(|t| t.backend == ExactBackend::Highs)
-    );
     assert_eq!(
         dedup_phases(&exact_statuses),
         vec![
@@ -828,7 +772,6 @@ fn hybrid_highs_telemetry_and_console_logs() {
     let exact_final = exact_statuses
         .last()
         .expect("expected final ExactOnly status");
-    assert_eq!(exact_final.backend, ExactBackend::Highs);
     assert!(exact_final.ilp_cols.is_some_and(|c| c > 0));
     assert!(exact_final.ilp_rows.is_some_and(|r| r > 0));
     assert!(!exact_final.warm_start_sent);
@@ -875,8 +818,6 @@ fn assert_normalized_non_empty_logs(label: &str, events: &[CooperativeEvent]) {
 
 #[test]
 fn hybrid_highs_multicore_with_live_injection_and_logs() {
-    let bogus = bogus_engine_exe();
-
     // Subcase 1: Combinatorial assignment model with 2 heuristic workers + 4 HiGHS threads,
     // live incumbent injection, and console logging enabled.
     {
@@ -886,7 +827,6 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             heuristic_workers_override: Some(2),
             exact_threads_override: Some(4),
             exact_live_injection: true,
@@ -906,15 +846,11 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
         );
 
         let mut events = Vec::new();
-        let outcome = solve_ir_cooperative_with_telemetry(
-            &model,
-            &plan,
-            &bogus,
-            &cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .expect("multi-core HybridCooperative HiGHS solve must succeed");
+        let outcome =
+            solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &CancelToken::new(), |ev| {
+                events.push(ev)
+            })
+            .expect("multi-core HybridCooperative HiGHS solve must succeed");
 
         assert_eq!(outcome.status, SolveStatus::Optimal);
         let best = outcome
@@ -967,10 +903,6 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
             })
             .collect();
         assert!(!statuses.is_empty());
-        assert!(
-            statuses.iter().all(|t| t.backend == ExactBackend::Highs),
-            "all ExactStatus events must report ExactBackend::Highs"
-        );
         let final_tel = statuses.last().expect("expected terminal ExactStatus");
         assert_eq!(final_tel.phase, ExactPhase::Done);
         let tel_bound = final_tel
@@ -990,7 +922,6 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
 
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             heuristic_workers_override: Some(2),
             exact_threads_override: Some(4),
             exact_live_injection: true,
@@ -1019,10 +950,8 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
         let started = Instant::now();
         let mut events = Vec::new();
         let outcome =
-            solve_ir_cooperative_with_telemetry(&model, &plan, &bogus, &cfg, &cancel, |ev| {
-                events.push(ev)
-            })
-            .expect("cancelled multi-core HiGHS solve must terminate cleanly");
+            solve_ir_cooperative_with_telemetry(&model, &plan, &cfg, &cancel, |ev| events.push(ev))
+                .expect("cancelled multi-core HiGHS solve must terminate cleanly");
         let elapsed = started.elapsed();
 
         canceller.join().expect("canceller thread joined");
@@ -1061,7 +990,6 @@ fn hybrid_highs_multicore_with_live_injection_and_logs() {
             })
             .collect();
         assert!(!statuses.is_empty());
-        assert!(statuses.iter().all(|t| t.backend == ExactBackend::Highs));
 
         let dual_bound = outcome
             .stats

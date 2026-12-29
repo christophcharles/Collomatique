@@ -117,7 +117,7 @@ pub enum IncumbentSource {
     Unknown,
     /// Heuristic/LNS worker thread `worker_id` (`0..heuristic_workers`).
     HeuristicWorker(usize),
-    /// Cooperative external exact backend (e.g. CoinCBC).
+    /// Cooperative external exact backend (e.g. HiGHS).
     ExternalExact,
 }
 
@@ -134,7 +134,7 @@ pub struct SolverStats {
     pub elapsed_ms: u64,
     pub current_objective: Option<f64>,
     pub best_objective: Option<f64>,
-    /// Best dual bound reported by a cooperative exact backend (e.g. CoinCBC), if any.
+    /// Best dual bound reported by a cooperative exact backend (e.g. HiGHS), if any.
     pub best_bound: Option<f64>,
     pub max_epoch_reached: usize,
     pub presolved_constraints: usize,
@@ -167,7 +167,7 @@ pub struct VisualSnapshot {
     /// Portfolio-wide aggregated statistics (equal to worker 0's local stats in single-thread mode).
     pub stats: SolverStats,
     /// Heuristic worker index (`0..heuristic_workers`) that produced this snapshot,
-    /// or `None` for synthesized hub snapshots (e.g. `CbcOnly` mode).
+    /// or `None` for synthesized hub snapshots (e.g. `ExactOnly` mode).
     #[cfg_attr(feature = "serde", serde(default))]
     pub worker_id: Option<usize>,
     /// Local statistics of `worker_id` when running in multi-worker portfolio mode
@@ -209,7 +209,7 @@ pub enum SolveStatus {
     Stopped,
     /// Full search tree exhausted with zero incomplete cuts/restarts and at least one valid solution found.
     Exhausted,
-    /// Global optimality proven by an exact cooperative backend (e.g. CoinCBC).
+    /// Global optimality proven by an exact cooperative backend (e.g. HiGHS).
     Optimal,
 }
 

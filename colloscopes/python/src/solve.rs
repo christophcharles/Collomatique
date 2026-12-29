@@ -17,7 +17,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use collomatique_constraints_colloscopes::{
-    CooperativeEvent, EngineExe, available_cpus, decode_ir_solution,
+    CooperativeEvent, available_cpus, decode_ir_solution,
     solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
@@ -421,12 +421,9 @@ impl SolveRun {
             .spawn(move || {
                 let mut last_incumbent: Option<IncumbentSolution> = None;
 
-                // `ExactBackend::Highs` runs 100% in-process and never inspects
-                // or spawns `EngineExe::Current`.
                 let res = solve_configured_ir_cooperative_with_telemetry(
                     &worker_snapshot.params,
                     &worker_snapshot.ir,
-                    &EngineExe::Current,
                     &coop_cfg,
                     &worker_cancel,
                     |ev| match ev {

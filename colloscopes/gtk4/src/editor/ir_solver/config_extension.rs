@@ -8,7 +8,7 @@ use relm4::{
 };
 
 use collomatique_constraints_colloscopes::{
-    CooperativeConfig, EngineMode, EngineSlotPlan, ExactBackend, resolve_engine_slots,
+    CooperativeConfig, EngineMode, EngineSlotPlan, resolve_engine_slots,
 };
 use collomatique_ir_solver::HeuristicConfig;
 
@@ -220,7 +220,6 @@ impl IrSolveOptions {
         let (heuristic_workers_override, exact_threads_override) = self.thread_overrides();
         resolve_engine_slots(
             engine_mode,
-            ExactBackend::Highs,
             None,
             heuristic_workers_override,
             exact_threads_override,
@@ -230,9 +229,9 @@ impl IrSolveOptions {
 
     /// Convert these UI options into a validated [`CooperativeConfig`].
     ///
-    /// Always selects [`ExactBackend::Highs`], enables live exact-solver console streaming
-    /// (`exact_disable_logging: false`), keeps `heuristic.epoch_backtrack_budget` at its
-    /// library default, and guarantees [`CooperativeConfig::validate`] succeeds.
+    /// Enables live exact-solver console streaming (`exact_disable_logging: false`), keeps
+    /// `heuristic.epoch_backtrack_budget` at its library default, and guarantees
+    /// [`CooperativeConfig::validate`] succeeds.
     pub fn to_cooperative_config(self, fallback_seed: u64) -> CooperativeConfig {
         let engine_mode = self.resolved_engine_mode();
         let (heuristic_workers_override, exact_threads_override) = self.thread_overrides();
@@ -245,7 +244,6 @@ impl IrSolveOptions {
         };
         CooperativeConfig {
             engine_mode,
-            exact_backend: ExactBackend::Highs,
             total_threads: None,
             heuristic_workers_override,
             exact_threads_override,
@@ -588,7 +586,6 @@ mod tests {
         for opts in cases {
             let cfg = opts.to_cooperative_config(987_654);
             assert!(cfg.validate().is_ok(), "invalid config for {opts:?}");
-            assert_eq!(cfg.exact_backend, ExactBackend::Highs);
             assert!(!cfg.exact_disable_logging);
             assert_eq!(cfg.total_threads, None);
             assert_eq!(cfg.heuristic.threads, None);
@@ -815,7 +812,6 @@ mod tests {
         let w = zero_zero.warnings(8);
         assert_eq!(w, vec![SolverConfigWarning::NoActiveThreads]);
         assert!(w[0].is_blocking());
-        assert!(!w[0].message().contains("CoinCBC"));
 
         // 0 + 0 with FirstSolution + fixed_seed emits NoActiveThreads and
         // SeedIgnoredWithoutHeuristic, but NOT FirstSolutionWithExactOnly.
@@ -859,7 +855,6 @@ mod tests {
         let msg = w[0].message();
         assert!(msg.contains("1 fil logique"), "unexpected message: {msg}");
         assert!(!msg.contains("fils logiques"), "unexpected plural: {msg}");
-        assert!(!msg.contains("CoinCBC"));
 
         // ExactOnly + FirstSolution + fixed_seed + CPU oversubscription emits all 3 non-blocking warnings.
         let exact_warn = IrSolveOptions {
@@ -887,7 +882,6 @@ mod tests {
             assert!(!warning.is_blocking());
             let msg = warning.message();
             assert!(!msg.is_empty());
-            assert!(!msg.contains("CoinCBC"));
         }
     }
 

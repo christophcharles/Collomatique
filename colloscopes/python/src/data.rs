@@ -20,8 +20,8 @@ use pyo3::pyclass::boolean_struct::True;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySet};
 
 use collomatique_constraints_colloscopes::{
-    CooperativeConfig, EngineMode, ExactBackend, GroupListRecompute, GroupListSolveData,
-    PeriodSolveData, SolveConfig, resolve_engine_slots,
+    CooperativeConfig, EngineMode, GroupListRecompute, GroupListSolveData, PeriodSolveData,
+    SolveConfig, resolve_engine_slots,
 };
 use collomatique_ir_solver::HeuristicConfig;
 use collomatique_ops::{ColloscopeContents, DisplayConfigContents};
@@ -3337,7 +3337,6 @@ impl ParsedSolverOptions {
         };
         CooperativeConfig {
             engine_mode,
-            exact_backend: ExactBackend::Highs,
             total_threads: None,
             heuristic_workers_override,
             exact_threads_override,
@@ -3354,7 +3353,6 @@ impl ParsedSolverOptions {
             self.resolve_mode_and_overrides();
         let slots = resolve_engine_slots(
             engine_mode,
-            ExactBackend::Highs,
             None,
             heuristic_workers_override,
             exact_threads_override,
@@ -3659,7 +3657,6 @@ mod tests {
                     cfg.validate()
                 );
                 assert_eq!(cfg.engine_mode, expected_mode);
-                assert_eq!(cfg.exact_backend, ExactBackend::Highs);
                 assert_eq!(cfg.total_threads, None);
                 assert_eq!(cfg.heuristic_workers_override, expected_h_ov);
                 assert_eq!(cfg.exact_threads_override, expected_e_ov);

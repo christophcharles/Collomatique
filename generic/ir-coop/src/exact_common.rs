@@ -1,11 +1,9 @@
-//! Backend-agnostic coordination helpers shared across exact ILP solver workers
-//! (CoinCBC subprocess in `cbc_worker.rs`, in-process HiGHS in `highs_worker.rs`).
+//! Coordination helpers for the exact ILP solver worker (`highs_worker.rs`).
 //!
-//! Strictly independent of both `collomatique-subprocesses` and `collo-highs`.
+//! Strictly independent of `collo-highs`.
 //!
 //! Provides:
-//! - [`ResidualBudget`] & [`compute_residual_time_limit`] (both whole-second `TimeLimit` for
-//!   CoinCBC and sub-second `f64` seconds for HiGHS);
+//! - [`ResidualBudget`] (sub-second `f64` seconds for HiGHS);
 //! - Phase A: [`run_warm_start_wait`] (warm-start grace window + fast `FirstSolution` skip);
 //! - Phase B: [`prepare_exact_problem`] (deferred ILP lowering, residual budget, MIP start
 //!   reconstruction, and `exact_disable_heuristics` resolution);
@@ -18,7 +16,6 @@
 
 use std::collections::VecDeque;
 use std::hash::Hash;
-use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,11 +25,8 @@ use collomatique_ir_solver::{CancelToken, CooperativeHub, ExactProof};
 use collomatique_model_ir::{
     CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel, lower_to_ilp_problem_with_desc,
 };
-use collomatique_time::TimeLimit;
 
-use crate::config::{
-    CooperativeConfig, EngineMode, ExactBackend, resolve_exact_disable_heuristics,
-};
+use crate::config::{CooperativeConfig, EngineMode, resolve_exact_disable_heuristics};
 use crate::error::CooperativeSolveError;
 use crate::telemetry::{CooperativeEvent, ExactPhase, ExactTelemetry};
 
@@ -101,40 +95,6 @@ impl ResidualBudget {
             Self::RemainingMs(ms) => Some(ms as f64 / 1_000.0),
         }
     }
-
-    /// Convert to a whole-second [`TimeLimit`] (rounded up) for CoinCBC:
-    ///
-    /// - `Unlimited` → `Some(TimeLimit::none())`.
-    /// - `RemainingMs(0)` → `None` (budget exhausted; caller must not start the solver).
-    /// - `RemainingMs(ms >= 1)` → `Some(TimeLimit::seconds(ceil(ms / 1000)))` saturated at `u32::MAX`.
-    pub(crate) fn to_cbc_time_limit(self) -> Option<TimeLimit> {
-        match self {
-            Self::Unlimited => Some(TimeLimit::none()),
-            Self::RemainingMs(0) => None,
-            Self::RemainingMs(remaining_ms) => {
-                let ceil_secs = remaining_ms.div_ceil(1_000);
-                let clamped = u32::try_from(ceil_secs).unwrap_or(u32::MAX);
-                let nz =
-                    NonZeroU32::new(clamped).expect("remaining_ms >= 1 implies ceil_secs >= 1");
-                Some(TimeLimit::seconds(nz))
-            }
-        }
-    }
-}
-
-/// Compute the residual [`TimeLimit`] (in whole seconds, rounded up) for CoinCBC given
-/// an optional total wall-clock `time_limit_ms` and already `elapsed_ms`.
-///
-/// - `time_limit_ms == None` → `Some(TimeLimit::none())` (unlimited).
-/// - `remaining == 0` → `None` (budget exhausted; caller must not spawn the solver).
-/// - `remaining >= 1` → `Some(TimeLimit::seconds(ceil(remaining / 1000)))` saturated at `u32::MAX`.
-#[inline]
-#[allow(dead_code)] // Convenience helper exercised by unit tests and CoinCBC callers.
-pub(crate) fn compute_residual_time_limit(
-    time_limit_ms: Option<u64>,
-    elapsed_ms: u64,
-) -> Option<TimeLimit> {
-    ResidualBudget::compute(time_limit_ms, elapsed_ms).to_cbc_time_limit()
 }
 
 /// Outcome of an exact-solver preparation phase (Phase A or Phase B).
@@ -154,7 +114,6 @@ pub(crate) struct PreparedExactProblem {
     pub(crate) ilp_map: IlpColumnMap,
     pub(crate) warm_start: Option<Vec<f64>>,
     pub(crate) disable_heuristics: bool,
-    pub(crate) cbc_time_limit: TimeLimit,
     pub(crate) highs_time_limit_secs: Option<f64>,
     pub(crate) sync: ExactSyncState,
     pub(crate) scratch: EvalScratch,
@@ -521,12 +480,12 @@ where
     }
 
     let budget = ResidualBudget::compute(time_limit_ms, hub.elapsed_ms());
-    let Some(cbc_time_limit) = budget.to_cbc_time_limit() else {
+    if budget.is_exhausted() {
         telemetry.phase = ExactPhase::Skipped;
         telemetry.status_detail = Some("Budget temps épuisé".to_string());
         emit_status(telemetry, hub, on_telemetry);
         return Ok(PhaseOutcome::EarlyExit);
-    };
+    }
     let highs_time_limit_secs = budget.to_secs_f64();
 
     let mut sync = ExactSyncState::new();
@@ -565,7 +524,6 @@ where
         ilp_map,
         warm_start,
         disable_heuristics,
-        cbc_time_limit,
         highs_time_limit_secs,
         sync,
         scratch,
@@ -696,14 +654,13 @@ where
     significant
 }
 
-/// Handle a runtime failure from an exact solver backend according to [`EngineMode`].
+/// Handle a runtime failure from the exact solver (HiGHS) according to [`EngineMode`].
 ///
 /// - [`EngineMode::ExactOnly`]: fatal → returns `Err(CooperativeSolveError::ExactSolverFailed(_))`.
 /// - [`EngineMode::HybridCooperative`] (or `HeuristicOnly`): logs a warning to `stderr` and
 ///   returns `Ok(())` so heuristic workers can complete the solve gracefully.
 pub(crate) fn handle_exact_failure(
     mode: EngineMode,
-    backend: ExactBackend,
     reason: impl Into<String>,
 ) -> Result<(), CooperativeSolveError> {
     let reason = reason.into();
@@ -711,15 +668,14 @@ pub(crate) fn handle_exact_failure(
         EngineMode::ExactOnly => Err(CooperativeSolveError::ExactSolverFailed(reason)),
         EngineMode::HybridCooperative | EngineMode::HeuristicOnly => {
             eprintln!(
-                "Warning: {} exact solver failed in cooperative mode (heuristic workers continue): {reason}",
-                backend.display_name()
+                "Warning: HiGHS exact solver failed in cooperative mode (heuristic workers continue): {reason}"
             );
             Ok(())
         }
     }
 }
 
-/// Phase D — Validate and apply the terminal [`ExactResult`] from any exact backend to `hub`
+/// Phase D — Validate and apply the terminal [`ExactResult`] from HiGHS to `hub`
 /// and emit the terminal [`CooperativeEvent::ExactStatus`] snapshot.
 ///
 /// Soundness invariant: [`ExactProof::Optimal`] is reported ONLY when `result.solution` is
@@ -745,9 +701,6 @@ where
     B: Hash + Eq,
     E: Hash + Eq,
 {
-    let backend = telemetry.backend;
-    let backend_name = backend.display_name();
-
     let Some(result) = final_result else {
         if stop_expected {
             telemetry.phase = ExactPhase::Done;
@@ -756,13 +709,9 @@ where
             return Ok(());
         }
         telemetry.phase = ExactPhase::Failed;
-        telemetry.status_detail = Some(format!("Solveur {backend_name} déconnecté avant résultat"));
+        telemetry.status_detail = Some("Solveur HiGHS déconnecté avant résultat".to_string());
         emit_status(telemetry, hub, on_telemetry);
-        return handle_exact_failure(
-            mode,
-            backend,
-            format!("{backend_name} disconnected before returning a result"),
-        );
+        return handle_exact_failure(mode, "HiGHS disconnected before returning a result");
     };
 
     let acc = result
@@ -838,9 +787,9 @@ where
                 Ok(())
             } else {
                 telemetry.phase = ExactPhase::Failed;
-                telemetry.status_detail = Some(format!("Erreur interne {backend_name}"));
+                telemetry.status_detail = Some("Erreur interne HiGHS".to_string());
                 emit_status(telemetry, hub, on_telemetry);
-                handle_exact_failure(mode, backend, err_msg)
+                handle_exact_failure(mode, err_msg)
             }
         }
     }
@@ -896,13 +845,11 @@ mod tests {
         assert!(!unlimited.is_exhausted());
         assert_eq!(unlimited.remaining_ms(), None);
         assert_eq!(unlimited.to_secs_f64(), None);
-        assert_eq!(unlimited.to_cbc_time_limit(), Some(TimeLimit::none()));
 
         let unlimited_later = ResidualBudget::compute(None, 123_456);
         assert_eq!(unlimited_later, ResidualBudget::Unlimited);
         assert!(!unlimited_later.is_exhausted());
         assert_eq!(unlimited_later.to_secs_f64(), None);
-        assert_eq!(unlimited_later.to_cbc_time_limit(), Some(TimeLimit::none()));
 
         for (lim, elapsed) in [(0, 0), (500, 500), (500, 900)] {
             let exhausted = ResidualBudget::compute(Some(lim), elapsed);
@@ -910,44 +857,16 @@ mod tests {
             assert!(exhausted.is_exhausted());
             assert_eq!(exhausted.remaining_ms(), Some(0));
             assert_eq!(exhausted.to_secs_f64(), Some(0.0));
-            assert_eq!(exhausted.to_cbc_time_limit(), None);
-            assert_eq!(compute_residual_time_limit(Some(lim), elapsed), None);
         }
 
         let subsec = ResidualBudget::compute(Some(250), 0);
         assert!(!subsec.is_exhausted());
         assert_eq!(subsec.remaining_ms(), Some(250));
         assert_eq!(subsec.to_secs_f64(), Some(0.25));
-        assert_eq!(
-            subsec.to_cbc_time_limit(),
-            Some(TimeLimit::seconds(NonZeroU32::new(1).unwrap()))
-        );
-
-        assert_eq!(
-            compute_residual_time_limit(Some(1), 0),
-            Some(TimeLimit::seconds(NonZeroU32::new(1).unwrap()))
-        );
-        assert_eq!(
-            compute_residual_time_limit(Some(1_000), 0),
-            Some(TimeLimit::seconds(NonZeroU32::new(1).unwrap()))
-        );
-        assert_eq!(
-            compute_residual_time_limit(Some(1_001), 0),
-            Some(TimeLimit::seconds(NonZeroU32::new(2).unwrap()))
-        );
 
         let partial = ResidualBudget::compute(Some(5_000), 1_500);
         assert_eq!(partial.remaining_ms(), Some(3_500));
         assert_eq!(partial.to_secs_f64(), Some(3.5));
-        assert_eq!(
-            partial.to_cbc_time_limit(),
-            Some(TimeLimit::seconds(NonZeroU32::new(4).unwrap()))
-        );
-
-        assert_eq!(
-            compute_residual_time_limit(Some(u64::MAX), 0),
-            Some(TimeLimit::seconds(NonZeroU32::new(u32::MAX).unwrap()))
-        );
     }
 
     #[test]
@@ -1110,20 +1029,15 @@ mod tests {
 
     #[test]
     fn handle_exact_failure_depends_on_engine_mode() {
-        for backend in [ExactBackend::CoinCbc, ExactBackend::Highs] {
-            let err = handle_exact_failure(EngineMode::ExactOnly, backend, "boom")
-                .expect_err("ExactOnly must propagate exact solver failure");
-            assert!(
-                matches!(err, CooperativeSolveError::ExactSolverFailed(ref msg) if msg == "boom"),
-                "unexpected error for {backend:?}: {err:?}"
-            );
+        let err = handle_exact_failure(EngineMode::ExactOnly, "boom")
+            .expect_err("ExactOnly must propagate exact solver failure");
+        assert!(
+            matches!(err, CooperativeSolveError::ExactSolverFailed(ref msg) if msg == "boom"),
+            "unexpected error: {err:?}"
+        );
 
-            assert!(
-                handle_exact_failure(EngineMode::HybridCooperative, backend, "transient crash")
-                    .is_ok()
-            );
-            assert!(handle_exact_failure(EngineMode::HeuristicOnly, backend, "unused").is_ok());
-        }
+        assert!(handle_exact_failure(EngineMode::HybridCooperative, "transient crash").is_ok());
+        assert!(handle_exact_failure(EngineMode::HeuristicOnly, "unused").is_ok());
     }
 
     #[test]
@@ -1345,8 +1259,10 @@ mod tests {
             |hub, evaluator| -> Result<(), ()> {
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
-                let mut telemetry = ExactTelemetry::new(ExactBackend::Highs);
-                telemetry.phase = ExactPhase::Running;
+                let mut telemetry = ExactTelemetry {
+                    phase: ExactPhase::Running,
+                    ..Default::default()
+                };
 
                 // 1. Progress without fresh incumbent: updates dual bound, raw obj, and nodes,
                 //    ignoring sentinels and returning `significant == false`.
@@ -1479,7 +1395,7 @@ mod tests {
                 assert!(hub.submit_external_incumbent(&[1, 0, 0], 8.0));
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
-                let mut telemetry = ExactTelemetry::new(ExactBackend::CoinCbc);
+                let mut telemetry = ExactTelemetry::default();
                 let emit = |ev: CooperativeEvent| tel_events_none.lock().unwrap().push(ev);
                 finalize_exact_result(
                     &model,
@@ -1532,7 +1448,7 @@ mod tests {
                 assert!(hub.submit_external_incumbent(&[1, 0, 0], 8.0));
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
-                let mut telemetry = ExactTelemetry::new(ExactBackend::Highs);
+                let mut telemetry = ExactTelemetry::default();
                 let emit = |_: CooperativeEvent| {};
                 finalize_exact_result(
                     &model,
@@ -1590,7 +1506,7 @@ mod tests {
                 let tied_ilp_sol = ilp_map
                     .reconstruct_ilp_values(&model, evaluator, &[0, 0, 1], &mut scratch)
                     .expect("reconstruct optimal ILP vector");
-                let mut telemetry = ExactTelemetry::new(ExactBackend::CoinCbc);
+                let mut telemetry = ExactTelemetry::default();
                 let emit = |_: CooperativeEvent| {};
 
                 finalize_exact_result(
@@ -1663,7 +1579,6 @@ mod tests {
                 assert!(acc.improved_global);
 
                 let mut telemetry = ExactTelemetry {
-                    backend: ExactBackend::CoinCbc,
                     phase: ExactPhase::Running,
                     exact_incumbents_received: 1,
                     exact_incumbents_accepted: 1,
@@ -1744,7 +1659,6 @@ mod tests {
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
                 let mut telemetry = ExactTelemetry {
-                    backend: ExactBackend::CoinCbc,
                     phase: ExactPhase::Running,
                     ..Default::default()
                 };
@@ -1797,7 +1711,6 @@ mod tests {
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
                 let mut telemetry = ExactTelemetry {
-                    backend: ExactBackend::CoinCbc,
                     phase: ExactPhase::Running,
                     ..Default::default()
                 };
@@ -1849,7 +1762,6 @@ mod tests {
                 let mut sync = ExactSyncState::new();
                 let mut scratch = evaluator.new_scratch();
                 let mut telemetry = ExactTelemetry {
-                    backend: ExactBackend::CoinCbc,
                     phase: ExactPhase::Running,
                     ..Default::default()
                 };

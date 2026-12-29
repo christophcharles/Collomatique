@@ -41,7 +41,7 @@ pub const MAX_POINTS_PER_SERIES: usize = 2_048;
 /// Number of most recent points preserved verbatim during pairwise compaction.
 pub const RECENT_TAIL_PRESERVE: usize = 256;
 
-/// Absolute magnitude threshold above which exact-solver bounds (CoinCBC / HiGHS) are treated as sentinels (`±1e50`).
+/// Absolute magnitude threshold above which exact-solver (HiGHS) bounds are treated as sentinels (`±1e50`).
 pub const DUAL_BOUND_SENTINEL_LIMIT: f64 = 1e30;
 
 /// Minimum strict objective/bound improvement required to record a new step point.
@@ -112,7 +112,7 @@ pub struct ChartSample {
 pub struct ConvergenceSeries {
     /// Monotone non-increasing best primal objective step points.
     pub primal: Vec<TimePoint>,
-    /// Monotone non-decreasing exact-solver (CoinCBC / HiGHS) dual lower bound step points.
+    /// Monotone non-decreasing exact-solver (HiGHS) dual lower bound step points.
     pub dual: Vec<TimePoint>,
     /// Elapsed solve wall-clock time in milliseconds (`>= max(t_ms)` of all points).
     pub elapsed_ms: u64,
@@ -194,7 +194,7 @@ impl ConvergenceSeries {
         }
     }
 
-    /// Record a new exact-solver (CoinCBC / HiGHS) dual lower bound at `t_ms`.
+    /// Record a new exact-solver (HiGHS) dual lower bound at `t_ms`.
     ///
     /// Rejects non-finite values and sentinel bounds (`|bound| >= DUAL_BOUND_SENTINEL_LIMIT`),
     /// sanitizes `-0.0`, clamps out-of-order timestamps, coalesces same-timestamp updates
@@ -1245,7 +1245,7 @@ mod imp {
 
 glib::wrapper! {
     /// Lightweight vector convergence chart widget showing primal objective and
-    /// Exact-solver (CoinCBC / HiGHS) dual lower bound over elapsed solve time.
+    /// Exact-solver (HiGHS) dual lower bound over elapsed solve time.
     pub struct ConvergenceChart(ObjectSubclass<imp::ConvergenceChart>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -2197,8 +2197,8 @@ mod tests {
     }
 
     #[test]
-    fn cbc_only_dual_without_primal_and_non_positive_scores() {
-        // Case 1: CbcOnly before first primal solution (only dual points present).
+    fn exact_only_dual_without_primal_and_non_positive_scores() {
+        // Case 1: ExactOnly before first primal solution (only dual points present).
         let mut s_dual = ConvergenceSeries::new();
         s_dual.push_dual(400, 1_200.0);
         s_dual.push_dual(1_500, 1_450.0);

@@ -1,38 +1,27 @@
-//! Real-subprocess (CoinCBC) and in-process (HiGHS) domain integration tests and
-//! comparative benchmarks for `collomatique_constraints_colloscopes::solve_configured_ir_cooperative*`
-//! (`harness = false`, using `&EngineExe::Current` for CoinCBC and a bogus nonexistent
-//! `EngineExe` for HiGHS).
-//!
-//! When invoked with `--rpc-engine`, this binary acts as the CoinCBC RPC engine child
-//! process via `collomatique_rpc_engine::run_engine`.
+//! In-process HiGHS domain integration tests and comparative benchmarks for
+//! `collomatique_constraints_colloscopes::solve_configured_ir_cooperative*`.
 //!
 //! Run default functional tests:
 //! ```bash
 //! cargo test -p collomatique-constraints-colloscopes --test ir_coop_real -- --nocapture
 //! ```
 //!
-//! Run reproducible A/B benchmarks (CoinCBC vs HiGHS):
-//! ```bash
-//! cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real bench_highs_vs_cbc -- --ignored --nocapture
-//! ```
-//!
 //! Run side-by-side comparative benchmarks (`HeuristicOnly` vs `ExactOnly` vs `HybridCooperative`):
 //! ```bash
-//! cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real -- --bench
+//! cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real bench_highs_cooperative -- --ignored --nocapture
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, CompiledEvaluator, ConfiguredColloscopeEvaluator,
     ConfiguredIrModel, CooperativeConfig, CooperativeEvent, DEFAULT_HEURISTIC_AFFINITY,
-    DEFAULT_HIGHS_AFFINITY, EngineExe, EngineMode, EngineSlotPlan, ExactBackend, ExactPhase,
-    ExactTelemetry, GroupListRecompute, SolveConfig, allocate_threads_by_affinity, available_cpus,
+    DEFAULT_HIGHS_AFFINITY, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry,
+    GroupListRecompute, SolveConfig, allocate_threads_by_affinity, available_cpus,
     build_ir_epoch_plan, decode_ir_solution, resolve_auto_total_slots,
     solve_configured_ir_cooperative, solve_configured_ir_cooperative_with_events,
     solve_configured_ir_cooperative_with_telemetry,
@@ -63,275 +52,6 @@ use collomatique_state_colloscopes::{
 use collomatique_storage::deserialize_data;
 use collomatique_time::{NonZeroMinutes, SlotStart, SlotWithDuration, Weekday, WholeMinuteTime};
 
-type TestFn = fn();
-
-struct TestCase {
-    name: &'static str,
-    ignored: bool,
-    run: TestFn,
-}
-
-const TESTS: &[TestCase] = &[
-    TestCase {
-        name: "hogwarts_fixed_hybrid_and_cbc_only",
-        ignored: false,
-        run: hogwarts_fixed_hybrid_and_cbc_only,
-    },
-    TestCase {
-        name: "fixtures_optimal_and_infeasible_proofs",
-        ignored: false,
-        run: fixtures_optimal_and_infeasible_proofs,
-    },
-    TestCase {
-        name: "synthetics_48s_and_tight_33s_hybrid_cooperation",
-        ignored: false,
-        run: synthetics_48s_and_tight_33s_hybrid_cooperation,
-    },
-    TestCase {
-        name: "telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture",
-        ignored: false,
-        run: telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture,
-    },
-    TestCase {
-        name: "highs_fixtures_optimal_and_infeasible_proofs",
-        ignored: false,
-        run: highs_fixtures_optimal_and_infeasible_proofs,
-    },
-    TestCase {
-        name: "highs_hogwarts_fixed_hybrid_telemetry_and_logs",
-        ignored: false,
-        run: highs_hogwarts_fixed_hybrid_telemetry_and_logs,
-    },
-    TestCase {
-        name: "highs_tight_coupled_33s_hybrid_proves_optimal",
-        ignored: false,
-        run: highs_tight_coupled_33s_hybrid_proves_optimal,
-    },
-    TestCase {
-        name: "highs_default_auto_multicore_preset",
-        ignored: false,
-        run: highs_default_auto_multicore_preset,
-    },
-    TestCase {
-        name: "bench_highs_vs_cbc",
-        ignored: true,
-        run: bench_highs_vs_cbc,
-    },
-];
-
-#[derive(Default)]
-struct CliOptions {
-    bench: bool,
-    list: bool,
-    ignored_only: bool,
-    include_ignored: bool,
-    exact: bool,
-    quiet: bool,
-    filters: Vec<String>,
-    skips: Vec<String>,
-}
-
-fn parse_cli_args(args: &[String]) -> Result<CliOptions, String> {
-    let mut opts = CliOptions::default();
-    let mut i = 0;
-    let mut after_double_dash = false;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if after_double_dash {
-            opts.filters.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        match arg.as_str() {
-            "--" => {
-                after_double_dash = true;
-                i += 1;
-            }
-            "--bench" => {
-                opts.bench = true;
-                i += 1;
-            }
-            "--list" => {
-                opts.list = true;
-                i += 1;
-            }
-            "--ignored" => {
-                opts.ignored_only = true;
-                i += 1;
-            }
-            "--include-ignored" => {
-                opts.include_ignored = true;
-                i += 1;
-            }
-            "--exact" => {
-                opts.exact = true;
-                i += 1;
-            }
-            "-q" | "--quiet" => {
-                opts.quiet = true;
-                i += 1;
-            }
-            "--nocapture" | "--show-output" => {
-                i += 1;
-            }
-            "--test-threads" | "--format" | "--color" | "--logfile" => {
-                if i + 1 >= args.len() {
-                    return Err(format!("missing value for option {arg}"));
-                }
-                i += 2;
-            }
-            "--skip" => {
-                if i + 1 >= args.len() {
-                    return Err("missing value for option --skip".to_string());
-                }
-                opts.skips.push(args[i + 1].clone());
-                i += 2;
-            }
-            s if s.starts_with("--test-threads=")
-                || s.starts_with("--format=")
-                || s.starts_with("--color=")
-                || s.starts_with("--logfile=") =>
-            {
-                i += 1;
-            }
-            s if let Some(pat) = s.strip_prefix("--skip=") => {
-                opts.skips.push(pat.to_string());
-                i += 1;
-            }
-            s if s.starts_with('-') => {
-                // Ignore any other benign libtest flags cleanly so Cargo invocations never fail.
-                i += 1;
-            }
-            positional => {
-                opts.filters.push(positional.to_string());
-                i += 1;
-            }
-        }
-    }
-
-    Ok(opts)
-}
-
-fn matches_name_filters(name: &str, opts: &CliOptions) -> bool {
-    if opts.skips.iter().any(|s| {
-        if opts.exact {
-            name == s
-        } else {
-            name.contains(s.as_str())
-        }
-    }) {
-        return false;
-    }
-    if opts.filters.is_empty() {
-        return true;
-    }
-    opts.filters.iter().any(|f| {
-        if opts.exact {
-            name == f
-        } else {
-            name.contains(f.as_str())
-        }
-    })
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    if args.iter().any(|a| a == "--rpc-engine") {
-        return match collomatique_rpc_engine::run_engine::<collomatique_rpc::NoApp, _>(
-            |m| match m {},
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("rpc-engine error: {err:#}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    let opts = match parse_cli_args(&args) {
-        Ok(o) => o,
-        Err(msg) => {
-            eprintln!("ir_coop_real argument error: {msg}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if opts.bench && !opts.list && !opts.ignored_only {
-        return match std::panic::catch_unwind(|| run_comparative_benchmarks(&opts)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
-    }
-
-    let selected: Vec<&TestCase> = TESTS
-        .iter()
-        .filter(|tc| {
-            if !matches_name_filters(tc.name, &opts) {
-                return false;
-            }
-            if opts.ignored_only && !opts.include_ignored {
-                tc.ignored
-            } else {
-                true
-            }
-        })
-        .collect();
-
-    if opts.list {
-        for tc in &selected {
-            println!("{}: test", tc.name);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if !opts.quiet {
-        println!("\nrunning {} tests", selected.len());
-    }
-
-    let mut passed = 0usize;
-    let mut ignored_count = 0usize;
-    let mut failed = Vec::new();
-    for tc in &selected {
-        if tc.ignored && !opts.ignored_only && !opts.include_ignored {
-            ignored_count += 1;
-            if !opts.quiet {
-                println!("test {} ... ignored", tc.name);
-            }
-            continue;
-        }
-        let res = std::panic::catch_unwind(tc.run);
-        match res {
-            Ok(()) => {
-                passed += 1;
-                if !opts.quiet {
-                    println!("test {} ... ok", tc.name);
-                }
-            }
-            Err(_) => {
-                failed.push(tc.name);
-                println!("test {} ... FAILED", tc.name);
-            }
-        }
-    }
-
-    let status_word = if failed.is_empty() { "ok" } else { "FAILED" };
-    if !opts.quiet || !failed.is_empty() {
-        println!(
-            "\ntest result: {status_word}. {passed} passed; {} failed; {ignored_count} ignored; 0 measured; {} filtered out",
-            failed.len(),
-            TESTS.len().saturating_sub(selected.len()),
-        );
-    }
-
-    if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Document loaders & synthetic class builders
 // ---------------------------------------------------------------------------
@@ -357,12 +77,6 @@ fn nz(n: u32) -> NonZeroU32 {
 
 fn ner(range: RangeInclusive<NonZeroU32>) -> NonEmptyRangeInclusive<NonZeroU32> {
     NonEmptyRangeInclusive::try_from(range).unwrap()
-}
-
-fn bogus_highs_engine_exe() -> EngineExe {
-    EngineExe::Explicit(PathBuf::from(
-        "/nonexistent/collomatique-engine-must-never-be-spawned-for-highs",
-    ))
 }
 
 fn hard<T>(value: T) -> SoftParam<T> {
@@ -1372,436 +1086,6 @@ fn assert_event_stream_invariants(label: &str, events: &[IrSolverEvent], outcome
     }
 }
 
-// ---------------------------------------------------------------------------
-// Default functional integration tests (run by `cargo test --workspace`)
-// ---------------------------------------------------------------------------
-
-fn hogwarts_fixed_hybrid_and_cbc_only() {
-    let inner = load_hogwarts();
-    let params = &inner.params;
-    let solve_cfg = SolveConfig::default().sanitize(params);
-    let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-    let ir = solve_cfg
-        .build_ir(&inner, &mut |_| {})
-        .expect("Hogwarts fixed build_ir succeeds");
-
-    // 1. HybridCooperative first-solution.
-    {
-        let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(2),
-            exact_warm_start_wait_ms: 1_500,
-            ..Default::default()
-        };
-        cfg.heuristic.stop_on_first_solution = true;
-        cfg.heuristic.time_limit_ms = Some(15_000);
-
-        let outcome = solve_configured_ir_cooperative(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cfg,
-            &CancelToken::new(),
-        )
-        .expect("Hogwarts HybridCooperative first-solution must succeed");
-
-        assert!(
-            matches!(
-                outcome.status,
-                SolveStatus::FirstSolutionFound | SolveStatus::Optimal
-            ),
-            "unexpected status for Hogwarts hybrid first-solution: {:?}",
-            outcome.status
-        );
-        let sol = outcome
-            .best_solution
-            .as_ref()
-            .expect("Hogwarts hybrid first-solution must produce a solution");
-        verify_colloscope_solution(
-            "hogwarts_fixed hybrid first",
-            params,
-            &ir,
-            &fixed_groups,
-            &sol.base_values,
-            sol.objective,
-            outcome.stats.best_bound,
-        );
-    }
-
-    // 2. HybridCooperative 3s anytime with live event stream.
-    {
-        let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(3),
-            exact_warm_start_wait_ms: 500,
-            exact_live_injection: true,
-            ..Default::default()
-        };
-        cfg.heuristic.stop_on_first_solution = false;
-        cfg.heuristic.time_limit_ms = Some(3_000);
-
-        let mut events = Vec::new();
-        let outcome = solve_configured_ir_cooperative_with_events(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .expect("Hogwarts HybridCooperative 3s anytime must succeed");
-
-        assert_event_stream_invariants("hogwarts_fixed hybrid 3s", &events, &outcome);
-        let sol = outcome
-            .best_solution
-            .as_ref()
-            .expect("Hogwarts hybrid 3s anytime must find a verified solution");
-        verify_colloscope_solution(
-            "hogwarts_fixed hybrid 3s",
-            params,
-            &ir,
-            &fixed_groups,
-            &sol.base_values,
-            sol.objective,
-            outcome.stats.best_bound,
-        );
-        println!(
-            "  [hogwarts_fixed hybrid 3s] status={:?} obj={:.1} bound={:?} ir_nodes={} cbc_nodes={}",
-            outcome.status,
-            sol.objective,
-            outcome.stats.best_bound,
-            outcome.stats.nodes,
-            outcome.stats.exact_nodes,
-        );
-    }
-
-    // 3. CbcOnly 3s short run.
-    {
-        let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::ExactOnly,
-            exact_backend: ExactBackend::CoinCbc,
-            ..Default::default()
-        };
-        cfg.heuristic.stop_on_first_solution = false;
-        cfg.heuristic.time_limit_ms = Some(3_000);
-
-        let mut events = Vec::new();
-        let outcome = solve_configured_ir_cooperative_with_events(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .expect("Hogwarts CbcOnly 3s run must complete cleanly");
-
-        assert_event_stream_invariants("hogwarts_fixed cbc_only 3s", &events, &outcome);
-        assert_eq!(
-            outcome.stats.nodes, 0,
-            "CbcOnly must execute 0 heuristic IR nodes"
-        );
-        if let Some(sol) = outcome.best_solution.as_ref() {
-            verify_colloscope_solution(
-                "hogwarts_fixed cbc_only 3s",
-                params,
-                &ir,
-                &fixed_groups,
-                &sol.base_values,
-                sol.objective,
-                outcome.stats.best_bound,
-            );
-        } else if let Some(bound) = outcome.stats.best_bound {
-            assert!(
-                bound.is_finite(),
-                "CbcOnly reported non-finite dual bound: {bound}"
-            );
-        }
-        println!(
-            "  [hogwarts_fixed cbc_only 3s] status={:?} obj={:?} bound={:?} cbc_nodes={}",
-            outcome.status,
-            outcome.best_solution.as_ref().map(|s| s.objective),
-            outcome.stats.best_bound,
-            outcome.stats.exact_nodes,
-        );
-    }
-}
-
-fn fixtures_optimal_and_infeasible_proofs() {
-    let feasible_fixtures = [
-        "single_teacher_single_slot.collomatique",
-        "consecutive_teachers_recursive.collomatique",
-        "override_disable.collomatique",
-        "override_disable_balancing.collomatique",
-    ];
-
-    for fixture_name in feasible_fixtures {
-        let inner = attach_default_group_list_if_empty(load_fixture(fixture_name));
-        let params = &inner.params;
-        let solve_cfg = SolveConfig::default().sanitize(params);
-        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .unwrap_or_else(|e| panic!("{fixture_name}: build_ir failed: {e}"));
-
-        // CbcOnly exact solve.
-        let mut cbc_cfg = CooperativeConfig {
-            engine_mode: EngineMode::ExactOnly,
-            exact_backend: ExactBackend::CoinCbc,
-            ..Default::default()
-        };
-        cbc_cfg.heuristic.time_limit_ms = Some(15_000);
-        let cbc_out = solve_configured_ir_cooperative(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cbc_cfg,
-            &CancelToken::new(),
-        )
-        .unwrap_or_else(|e| panic!("{fixture_name} CbcOnly failed: {e}"));
-        assert_eq!(
-            cbc_out.status,
-            SolveStatus::Optimal,
-            "{fixture_name}: CbcOnly expected Optimal, got {:?}",
-            cbc_out.status
-        );
-        let cbc_sol = cbc_out
-            .best_solution
-            .as_ref()
-            .unwrap_or_else(|| panic!("{fixture_name}: CbcOnly Optimal must carry best_solution"));
-        let cbc_bound = cbc_out
-            .stats
-            .best_bound
-            .unwrap_or_else(|| panic!("{fixture_name}: CbcOnly Optimal must carry best_bound"));
-        assert!(
-            (cbc_bound - cbc_sol.objective).abs() < 1e-4,
-            "{fixture_name}: CbcOnly tight bound mismatch ({cbc_bound} vs {})",
-            cbc_sol.objective
-        );
-        verify_colloscope_solution(
-            &format!("{fixture_name} CbcOnly"),
-            params,
-            &ir,
-            &fixed_groups,
-            &cbc_sol.base_values,
-            cbc_sol.objective,
-            cbc_out.stats.best_bound,
-        );
-
-        // HybridCooperative exact solve: proves Optimal via CBC, or Exhausted when a tiny
-        // fixture's search tree is exhaustively closed by the heuristic before CBC spawns.
-        let mut hybrid_cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(2),
-            exact_warm_start_wait_ms: 100,
-            ..Default::default()
-        };
-        hybrid_cfg.heuristic.time_limit_ms = Some(15_000);
-        let hybrid_out = solve_configured_ir_cooperative(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &hybrid_cfg,
-            &CancelToken::new(),
-        )
-        .unwrap_or_else(|e| panic!("{fixture_name} HybridCooperative failed: {e}"));
-        assert!(
-            matches!(
-                hybrid_out.status,
-                SolveStatus::Optimal | SolveStatus::Exhausted
-            ),
-            "{fixture_name}: HybridCooperative expected Optimal or Exhausted, got {:?}",
-            hybrid_out.status
-        );
-        let hybrid_sol = hybrid_out
-            .best_solution
-            .as_ref()
-            .unwrap_or_else(|| panic!("{fixture_name}: Hybrid must carry best_solution"));
-        if hybrid_out.status == SolveStatus::Optimal {
-            let hybrid_bound = hybrid_out
-                .stats
-                .best_bound
-                .unwrap_or_else(|| panic!("{fixture_name}: Hybrid Optimal must carry best_bound"));
-            assert!(
-                (hybrid_bound - hybrid_sol.objective).abs() < 1e-4,
-                "{fixture_name}: Hybrid tight bound mismatch ({hybrid_bound} vs {})",
-                hybrid_sol.objective
-            );
-        }
-        verify_colloscope_solution(
-            &format!("{fixture_name} Hybrid"),
-            params,
-            &ir,
-            &fixed_groups,
-            &hybrid_sol.base_values,
-            hybrid_sol.objective,
-            hybrid_out.stats.best_bound,
-        );
-
-        assert!(
-            (cbc_sol.objective - hybrid_sol.objective).abs() < 1e-4,
-            "{fixture_name}: CbcOnly optimal ({}) != Hybrid optimal ({})",
-            cbc_sol.objective,
-            hybrid_sol.objective
-        );
-        println!(
-            "  [fixture {fixture_name}] CbcOnly={:?} obj={:.1} bound={cbc_bound:.1} | Hybrid={:?} obj={:.1} bound={:?}",
-            cbc_out.status,
-            cbc_sol.objective,
-            hybrid_out.status,
-            hybrid_sol.objective,
-            hybrid_out.stats.best_bound,
-        );
-    }
-
-    // Mutated infeasible `single_teacher_single_slot` -> proved Infeasible by both CbcOnly and HybridCooperative.
-    {
-        let inner = build_infeasible_single_slot_fixture();
-
-        let solve_cfg = SolveConfig::default().sanitize(&inner.params);
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .expect("infeasible build_ir succeeds");
-
-        for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
-            let mut cfg = CooperativeConfig {
-                engine_mode: mode,
-                exact_backend: ExactBackend::CoinCbc,
-                total_threads: Some(2),
-                exact_warm_start_wait_ms: 100,
-                ..Default::default()
-            };
-            cfg.heuristic.time_limit_ms = Some(10_000);
-            let outcome = solve_configured_ir_cooperative(
-                &inner.params,
-                &ir,
-                &EngineExe::Current,
-                &cfg,
-                &CancelToken::new(),
-            )
-            .unwrap_or_else(|e| panic!("infeasible fixture {mode:?} failed: {e}"));
-            assert_eq!(
-                outcome.status,
-                SolveStatus::Infeasible,
-                "infeasible fixture {mode:?}: expected Infeasible, got {:?}",
-                outcome.status
-            );
-            assert!(
-                outcome.best_solution.is_none(),
-                "infeasible fixture {mode:?}: best_solution must be None"
-            );
-        }
-    }
-}
-
-fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
-    let scenarios: [(&str, InnerData); 2] = [
-        ("synthetic_48s", build_large_synthetic_class()),
-        (
-            "tight_coupled_synthetic_33s",
-            build_tight_coupled_synthetic_class(),
-        ),
-    ];
-
-    for (name, inner) in scenarios {
-        let params = &inner.params;
-        let solve_cfg = SolveConfig::default().sanitize(params);
-        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .unwrap_or_else(|e| panic!("{name}: build_ir failed: {e}"));
-
-        // 1. First-solution HybridCooperative.
-        let mut first_cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(2),
-            exact_warm_start_wait_ms: 1_500,
-            ..Default::default()
-        };
-        first_cfg.heuristic.stop_on_first_solution = true;
-        first_cfg.heuristic.time_limit_ms = Some(15_000);
-
-        let first_out = solve_configured_ir_cooperative(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &first_cfg,
-            &CancelToken::new(),
-        )
-        .unwrap_or_else(|e| panic!("{name} first-solution failed: {e}"));
-        assert!(
-            matches!(
-                first_out.status,
-                SolveStatus::FirstSolutionFound | SolveStatus::Optimal
-            ),
-            "{name}: expected FirstSolutionFound/Optimal, got {:?}",
-            first_out.status
-        );
-        let first_sol = first_out
-            .best_solution
-            .as_ref()
-            .unwrap_or_else(|| panic!("{name}: first-solution must return a solution"));
-        verify_colloscope_solution(
-            &format!("{name} hybrid first"),
-            params,
-            &ir,
-            &fixed_groups,
-            &first_sol.base_values,
-            first_sol.objective,
-            first_out.stats.best_bound,
-        );
-
-        // 2. 2s anytime HybridCooperative.
-        let mut any_cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(3),
-            exact_warm_start_wait_ms: 500,
-            exact_live_injection: true,
-            ..Default::default()
-        };
-        any_cfg.heuristic.stop_on_first_solution = false;
-        any_cfg.heuristic.time_limit_ms = Some(2_000);
-
-        let mut events = Vec::new();
-        let any_out = solve_configured_ir_cooperative_with_events(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &any_cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .unwrap_or_else(|e| panic!("{name} 2s anytime failed: {e}"));
-        assert_event_stream_invariants(&format!("{name} hybrid 2s"), &events, &any_out);
-        let any_sol = any_out
-            .best_solution
-            .as_ref()
-            .unwrap_or_else(|| panic!("{name}: 2s anytime must return a solution"));
-        verify_colloscope_solution(
-            &format!("{name} hybrid 2s"),
-            params,
-            &ir,
-            &fixed_groups,
-            &any_sol.base_values,
-            any_sol.objective,
-            any_out.stats.best_bound,
-        );
-        println!(
-            "  [{name} hybrid 2s] status={:?} obj={:.1} bound={:?} ir_nodes={} cbc_nodes={}",
-            any_out.status,
-            any_sol.objective,
-            any_out.stats.best_bound,
-            any_out.stats.nodes,
-            any_out.stats.exact_nodes,
-        );
-    }
-}
-
 fn dedup_phases(statuses: &[ExactTelemetry]) -> Vec<ExactPhase> {
     let mut seq = Vec::new();
     for st in statuses {
@@ -1842,356 +1126,6 @@ fn assert_normalized_non_empty_exact_logs(label: &str, events: &[CooperativeEven
     log_lines.len()
 }
 
-fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
-    // Subcase 1: Optimal fixture in CbcOnly with live CoinCBC logging enabled.
-    {
-        let fixture_name = "consecutive_teachers_recursive.collomatique";
-        let inner = attach_default_group_list_if_empty(load_fixture(fixture_name));
-        let params = &inner.params;
-        let solve_cfg = SolveConfig::default().sanitize(params);
-        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .unwrap_or_else(|e| panic!("{fixture_name}: build_ir failed: {e}"));
-
-        let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::ExactOnly,
-            exact_backend: ExactBackend::CoinCbc,
-            exact_disable_logging: false,
-            ..Default::default()
-        };
-        cfg.heuristic.time_limit_ms = Some(15_000);
-
-        let mut events = Vec::new();
-        let outcome = solve_configured_ir_cooperative_with_telemetry(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .unwrap_or_else(|e| panic!("{fixture_name} CbcOnly telemetry solve failed: {e}"));
-
-        assert_eq!(
-            outcome.status,
-            SolveStatus::Optimal,
-            "{fixture_name}: expected Optimal, got {:?}",
-            outcome.status
-        );
-        assert!(
-            outcome.stats.first_solution_ms.is_some(),
-            "{fixture_name}: expected first_solution_ms to be recorded"
-        );
-        assert!(
-            matches!(
-                events.last(),
-                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
-                    if out.status == SolveStatus::Optimal
-            ),
-            "{fixture_name}: Finished(Optimal) must be strictly the last event"
-        );
-
-        let solver_events: Vec<IrSolverEvent> = events
-            .iter()
-            .filter_map(|ev| match ev {
-                CooperativeEvent::Solver(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_event_stream_invariants(
-            "telemetry_optimal_fixture CbcOnly",
-            &solver_events,
-            &outcome,
-        );
-
-        let sol = outcome
-            .best_solution
-            .as_ref()
-            .expect("CbcOnly Optimal must carry best_solution");
-        assert_eq!(
-            sol.source,
-            IncumbentSource::ExternalExact,
-            "{fixture_name}: CbcOnly incumbent source must be ExternalExact"
-        );
-        for ev in &solver_events {
-            if let IrSolverEvent::Incumbent(inc) = ev {
-                assert_eq!(
-                    inc.source,
-                    IncumbentSource::ExternalExact,
-                    "{fixture_name}: every CbcOnly incumbent event must carry ExternalExact"
-                );
-            }
-        }
-
-        let statuses: Vec<ExactTelemetry> = events
-            .iter()
-            .filter_map(|ev| match ev {
-                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        let phases = dedup_phases(&statuses);
-        assert_eq!(
-            phases,
-            vec![
-                ExactPhase::LoweringIlp,
-                ExactPhase::Starting,
-                ExactPhase::Running,
-                ExactPhase::Done,
-            ],
-            "{fixture_name}: unexpected CbcOnly phase sequence: {phases:?}"
-        );
-
-        let final_tel = statuses
-            .last()
-            .expect("CbcOnly must emit terminal ExactStatus");
-        assert_eq!(final_tel.backend, ExactBackend::CoinCbc);
-        assert!(
-            final_tel.ilp_cols.is_some_and(|c| c > 0),
-            "{fixture_name}: expected positive ilp_cols, got {:?}",
-            final_tel.ilp_cols
-        );
-        assert!(
-            final_tel.ilp_rows.is_some_and(|r| r > 0),
-            "{fixture_name}: expected positive ilp_rows, got {:?}",
-            final_tel.ilp_rows
-        );
-        assert!(
-            final_tel.exact_incumbents_received >= 1,
-            "{fixture_name}: expected exact_incumbents_received >= 1, got {}",
-            final_tel.exact_incumbents_received
-        );
-        assert!(
-            final_tel.exact_incumbents_accepted >= 1,
-            "{fixture_name}: expected exact_incumbents_accepted >= 1, got {}",
-            final_tel.exact_incumbents_accepted
-        );
-        let dual_bound = final_tel
-            .dual_bound
-            .expect("CbcOnly Optimal must report dual_bound");
-        assert!(dual_bound.is_finite() && dual_bound.abs() < 1e30);
-        assert!(
-            (dual_bound - sol.objective).abs() < 1e-4,
-            "{fixture_name}: dual_bound ({dual_bound}) != optimal objective ({})",
-            sol.objective
-        );
-
-        let num_logs = assert_normalized_non_empty_exact_logs(fixture_name, &events);
-
-        verify_colloscope_solution(
-            "telemetry_optimal_fixture CbcOnly",
-            params,
-            &ir,
-            &fixed_groups,
-            &sol.base_values,
-            sol.objective,
-            outcome.stats.best_bound,
-        );
-
-        let compiled = CompiledEvaluator::from_model(&ir);
-        let mut scratch = compiled.new_scratch();
-        let by_tag = compiled
-            .eval_objective_by_tag(&sol.base_values, &mut scratch)
-            .expect("eval_objective_by_tag must succeed on optimal fixture");
-        let tag_sum: f64 = by_tag.values().sum();
-        assert!(
-            (tag_sum - sol.objective).abs() < 1e-6,
-            "{fixture_name}: eval_objective_by_tag sum ({tag_sum}) != objective ({})",
-            sol.objective
-        );
-
-        println!(
-            "  [telemetry fixture {fixture_name}] status={:?} obj={:.1} dual={dual_bound:.1} ilp={}x{} logs={num_logs}",
-            outcome.status,
-            sol.objective,
-            final_tel.ilp_cols.unwrap(),
-            final_tel.ilp_rows.unwrap(),
-        );
-    }
-
-    // Subcase 2: Hogwarts in HybridCooperative (3 threads = 2 heuristic + 1 CBC) with live logs.
-    {
-        let inner = load_hogwarts();
-        let params = &inner.params;
-        let solve_cfg = SolveConfig::default().sanitize(params);
-        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .expect("Hogwarts build_ir succeeds");
-
-        let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::CoinCbc,
-            total_threads: Some(3),
-            exact_warm_start_wait_ms: 1_500,
-            exact_live_injection: true,
-            exact_disable_logging: false,
-            ..Default::default()
-        };
-        cfg.heuristic.stop_on_first_solution = false;
-        cfg.heuristic.time_limit_ms = Some(5_000);
-
-        let mut events = Vec::new();
-        let outcome = solve_configured_ir_cooperative_with_telemetry(
-            params,
-            &ir,
-            &EngineExe::Current,
-            &cfg,
-            &CancelToken::new(),
-            |ev| events.push(ev),
-        )
-        .expect("Hogwarts HybridCooperative telemetry solve must succeed");
-
-        assert!(
-            matches!(outcome.status, SolveStatus::Stopped | SolveStatus::Optimal),
-            "Hogwarts hybrid expected Stopped or Optimal, got {:?}",
-            outcome.status
-        );
-        assert!(
-            outcome.stats.first_solution_ms.is_some(),
-            "Hogwarts hybrid must record first_solution_ms"
-        );
-        assert!(
-            matches!(
-                events.last(),
-                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
-            ),
-            "Hogwarts hybrid: Finished must be strictly the last event"
-        );
-
-        let solver_events: Vec<IrSolverEvent> = events
-            .iter()
-            .filter_map(|ev| match ev {
-                CooperativeEvent::Solver(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_event_stream_invariants("telemetry_hogwarts hybrid 5s", &solver_events, &outcome);
-
-        let mut snapshot_workers_with_stats = HashSet::new();
-        for ev in &solver_events {
-            if let IrSolverEvent::Snapshot(snap) = ev {
-                let wid = snap
-                    .worker_id
-                    .expect("Hogwarts 2-worker hybrid snapshot must carry worker_id");
-                assert!(wid < 2, "unexpected heuristic worker_id {wid}");
-                assert!(
-                    snap.worker_stats.is_some(),
-                    "Hogwarts 2-worker hybrid snapshot must carry worker_stats"
-                );
-                assert!(snap.stats.nodes >= snap.local_stats().nodes);
-                snapshot_workers_with_stats.insert(wid);
-            }
-        }
-        assert!(
-            snapshot_workers_with_stats.contains(&0) && snapshot_workers_with_stats.contains(&1),
-            "expected snapshots with worker_stats from both workers 0 and 1, got {snapshot_workers_with_stats:?}"
-        );
-
-        let statuses: Vec<ExactTelemetry> = events
-            .iter()
-            .filter_map(|ev| match ev {
-                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
-                _ => None,
-            })
-            .collect();
-        let phases = dedup_phases(&statuses);
-        assert_eq!(
-            phases,
-            vec![
-                ExactPhase::WaitingWarmStart,
-                ExactPhase::LoweringIlp,
-                ExactPhase::Starting,
-                ExactPhase::Running,
-                ExactPhase::Done,
-            ],
-            "Hogwarts hybrid: unexpected CBC phase sequence: {phases:?}"
-        );
-
-        let final_tel = statuses
-            .last()
-            .expect("Hogwarts hybrid must emit terminal ExactStatus");
-        assert_eq!(final_tel.backend, ExactBackend::CoinCbc);
-        assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
-        assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
-        assert!(
-            final_tel.warm_start_sent,
-            "Hogwarts hybrid expected warm_start_sent == true, got {final_tel:?}"
-        );
-
-        let sol = outcome
-            .best_solution
-            .as_ref()
-            .expect("Hogwarts hybrid must carry best_solution");
-        // Verify every reported CoinCBC dual bound is finite, non-sentinel, and a valid lower bound.
-        // In unoptimized debug builds CoinCBC may still be in presolve/root LP at t = 5s (`None`),
-        // whereas if Optimal is proven or a bound is published it must satisfy `dual_bound <= obj`.
-        for st in &statuses {
-            if let Some(b) = st.dual_bound {
-                assert!(
-                    b.is_finite() && b.abs() < 1e30,
-                    "Hogwarts hybrid dual_bound must be finite and non-sentinel, got {b}"
-                );
-                assert!(
-                    b <= sol.objective + 1e-6,
-                    "Hogwarts hybrid dual_bound ({b}) > best objective ({})",
-                    sol.objective
-                );
-            }
-        }
-        if outcome.status == SolveStatus::Optimal {
-            let b = final_tel
-                .dual_bound
-                .expect("Hogwarts hybrid Optimal must report a valid CoinCBC dual_bound");
-            assert!(
-                (b - sol.objective).abs() < 1e-4,
-                "Hogwarts hybrid Optimal dual_bound ({b}) != objective ({})",
-                sol.objective
-            );
-        }
-
-        let num_logs = assert_normalized_non_empty_exact_logs("hogwarts hybrid 5s", &events);
-
-        verify_colloscope_solution(
-            "telemetry_hogwarts hybrid 5s",
-            params,
-            &ir,
-            &fixed_groups,
-            &sol.base_values,
-            sol.objective,
-            outcome.stats.best_bound,
-        );
-
-        let compiled = CompiledEvaluator::from_model(&ir);
-        let mut scratch = compiled.new_scratch();
-        let by_tag = compiled
-            .eval_objective_by_tag(&sol.base_values, &mut scratch)
-            .expect("eval_objective_by_tag must succeed on hogwarts");
-        assert!(
-            !by_tag.is_empty(),
-            "Hogwarts eval_objective_by_tag must be non-empty"
-        );
-        let tag_sum: f64 = by_tag.values().sum();
-        assert!(
-            (tag_sum - sol.objective).abs() < 1e-6,
-            "Hogwarts eval_objective_by_tag sum ({tag_sum}) != objective ({})",
-            sol.objective
-        );
-
-        println!(
-            "  [telemetry hogwarts hybrid 5s] status={:?} obj={:.1} dual={:?} t_1st={:?}ms warm_start={} ilp={}x{} logs={num_logs}",
-            outcome.status,
-            sol.objective,
-            final_tel.dual_bound,
-            outcome.stats.first_solution_ms,
-            final_tel.warm_start_sent,
-            final_tel.ilp_cols.unwrap(),
-            final_tel.ilp_rows.unwrap(),
-        );
-    }
-}
-
 fn assert_eval_objective_by_tag_matches(
     label: &str,
     ir: &ConfiguredIrModel,
@@ -2217,8 +1151,12 @@ fn assert_eval_objective_by_tag_matches(
     );
 }
 
+// ---------------------------------------------------------------------------
+// Default functional integration tests (run by `cargo test --workspace`)
+// ---------------------------------------------------------------------------
+
+#[test]
 fn highs_fixtures_optimal_and_infeasible_proofs() {
-    let bogus_exe = bogus_highs_engine_exe();
     let feasible_fixtures = [
         "single_teacher_single_slot.collomatique",
         "consecutive_teachers_recursive.collomatique",
@@ -2235,10 +1173,9 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
             .build_ir(&inner, &mut |_| {})
             .unwrap_or_else(|e| panic!("{fixture_name}: build_ir failed: {e}"));
 
-        // 1. ExactOnly + HiGHS (in-process, bogus EngineExe never touched).
+        // 1. ExactOnly + HiGHS.
         let mut exact_cfg = CooperativeConfig {
             engine_mode: EngineMode::ExactOnly,
-            exact_backend: ExactBackend::Highs,
             exact_disable_logging: false,
             ..Default::default()
         };
@@ -2248,7 +1185,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
         let exact_out = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &exact_cfg,
             &CancelToken::new(),
             |ev| exact_events.push(ev),
@@ -2303,12 +1239,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
                 _ => None,
             })
             .collect();
-        assert!(
-            exact_statuses
-                .iter()
-                .all(|st| st.backend == ExactBackend::Highs),
-            "{fixture_name}: all ExactOnly ExactStatus must report ExactBackend::Highs"
-        );
         assert_eq!(
             dedup_phases(&exact_statuses),
             vec![
@@ -2322,7 +1252,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
         let exact_final_tel = exact_statuses
             .last()
             .expect("HiGHS ExactOnly must emit terminal ExactStatus");
-        assert_eq!(exact_final_tel.backend, ExactBackend::Highs);
         assert!(exact_final_tel.ilp_cols.is_some_and(|c| c > 0));
         assert!(exact_final_tel.ilp_rows.is_some_and(|r| r > 0));
         let exact_logs = assert_normalized_non_empty_exact_logs(
@@ -2350,7 +1279,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
         // 2. HybridCooperative + HiGHS.
         let mut hybrid_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 100,
             exact_disable_logging: false,
@@ -2362,7 +1290,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
         let hybrid_out = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &hybrid_cfg,
             &CancelToken::new(),
             |ev| hybrid_events.push(ev),
@@ -2403,12 +1330,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
                 _ => None,
             })
             .collect();
-        assert!(
-            hybrid_statuses
-                .iter()
-                .all(|st| st.backend == ExactBackend::Highs),
-            "{fixture_name}: all Hybrid ExactStatus must report ExactBackend::Highs"
-        );
 
         let hybrid_sol = hybrid_out
             .best_solution
@@ -2477,7 +1398,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
         for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
             let mut cfg = CooperativeConfig {
                 engine_mode: mode,
-                exact_backend: ExactBackend::Highs,
                 total_threads: Some(2),
                 exact_warm_start_wait_ms: 100,
                 exact_disable_logging: false,
@@ -2489,7 +1409,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
             let outcome = solve_configured_ir_cooperative_with_telemetry(
                 &inner.params,
                 &ir,
-                &bogus_exe,
                 &cfg,
                 &CancelToken::new(),
                 |ev| events.push(ev),
@@ -2521,10 +1440,6 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
                     _ => None,
                 })
                 .collect();
-            assert!(
-                statuses.iter().all(|st| st.backend == ExactBackend::Highs),
-                "infeasible fixture HiGHS {mode:?}: every ExactStatus must carry ExactBackend::Highs"
-            );
             if mode == EngineMode::ExactOnly {
                 assert_eq!(
                     dedup_phases(&statuses),
@@ -2545,8 +1460,8 @@ fn highs_fixtures_optimal_and_infeasible_proofs() {
     }
 }
 
+#[test]
 fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
-    let bogus_exe = bogus_highs_engine_exe();
     let inner = load_hogwarts();
     let params = &inner.params;
     let solve_cfg = SolveConfig::default().sanitize(params);
@@ -2559,7 +1474,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
     {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             total_threads: Some(3),
             exact_warm_start_wait_ms: 1_500,
             exact_live_injection: true,
@@ -2573,7 +1487,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
         let outcome = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &cfg,
             &CancelToken::new(),
             |ev| events.push(ev),
@@ -2633,10 +1546,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
                 _ => None,
             })
             .collect();
-        assert!(
-            statuses.iter().all(|st| st.backend == ExactBackend::Highs),
-            "Hogwarts HiGHS hybrid: every ExactStatus must carry ExactBackend::Highs"
-        );
         let phases = dedup_phases(&statuses);
         assert_eq!(
             phases,
@@ -2653,7 +1562,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
         let final_tel = statuses
             .last()
             .expect("Hogwarts HiGHS hybrid must emit terminal ExactStatus");
-        assert_eq!(final_tel.backend, ExactBackend::Highs);
         assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
         assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
         assert!(
@@ -2724,7 +1632,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
     {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
             total_threads: Some(2),
             exact_warm_start_wait_ms: 1_500,
             exact_disable_logging: true,
@@ -2737,7 +1644,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
         let outcome = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &cfg,
             &CancelToken::new(),
             |ev| events.push(ev),
@@ -2767,11 +1673,6 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
             })
             .collect();
         assert_event_stream_invariants("highs_hogwarts hybrid first", &solver_events, &outcome);
-        for ev in &events {
-            if let CooperativeEvent::ExactStatus(st) = ev {
-                assert_eq!(st.backend, ExactBackend::Highs);
-            }
-        }
         let sol = outcome
             .best_solution
             .as_ref()
@@ -2795,8 +1696,8 @@ fn highs_hogwarts_fixed_hybrid_telemetry_and_logs() {
     }
 }
 
+#[test]
 fn highs_tight_coupled_33s_hybrid_proves_optimal() {
-    let bogus_exe = bogus_highs_engine_exe();
     let inner = build_tight_coupled_synthetic_class();
     let params = &inner.params;
     let solve_cfg = SolveConfig::default().sanitize(params);
@@ -2807,7 +1708,6 @@ fn highs_tight_coupled_33s_hybrid_proves_optimal() {
 
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
-        exact_backend: ExactBackend::Highs,
         total_threads: Some(3),
         exact_warm_start_wait_ms: 1_500,
         exact_live_injection: true,
@@ -2821,7 +1721,6 @@ fn highs_tight_coupled_33s_hybrid_proves_optimal() {
     let outcome = solve_configured_ir_cooperative_with_telemetry(
         params,
         &ir,
-        &bogus_exe,
         &cfg,
         &CancelToken::new(),
         |ev| events.push(ev),
@@ -2868,10 +1767,6 @@ fn highs_tight_coupled_33s_hybrid_proves_optimal() {
             _ => None,
         })
         .collect();
-    assert!(
-        statuses.iter().all(|st| st.backend == ExactBackend::Highs),
-        "tight_coupled_33s: every ExactStatus must carry ExactBackend::Highs"
-    );
     let final_tel = statuses
         .last()
         .expect("tight_coupled_33s must emit terminal ExactStatus");
@@ -2918,9 +1813,96 @@ fn highs_tight_coupled_33s_hybrid_proves_optimal() {
     );
 }
 
-fn highs_default_auto_multicore_preset() {
-    let bogus_exe = bogus_highs_engine_exe();
+#[test]
+fn highs_synthetic_48s_hybrid_cooperation() {
+    let inner = build_large_synthetic_class();
+    let params = &inner.params;
+    let solve_cfg = SolveConfig::default().sanitize(params);
+    let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+    let ir = solve_cfg
+        .build_ir(&inner, &mut |_| {})
+        .expect("synthetic_48s build_ir succeeds");
 
+    // 1. First-solution HybridCooperative.
+    let mut first_cfg = CooperativeConfig {
+        engine_mode: EngineMode::HybridCooperative,
+        total_threads: Some(2),
+        exact_warm_start_wait_ms: 1_500,
+        ..Default::default()
+    };
+    first_cfg.heuristic.stop_on_first_solution = true;
+    first_cfg.heuristic.time_limit_ms = Some(15_000);
+
+    let first_out = solve_configured_ir_cooperative(params, &ir, &first_cfg, &CancelToken::new())
+        .expect("synthetic_48s first-solution failed");
+    assert!(
+        matches!(
+            first_out.status,
+            SolveStatus::FirstSolutionFound | SolveStatus::Optimal
+        ),
+        "synthetic_48s: expected FirstSolutionFound/Optimal, got {:?}",
+        first_out.status
+    );
+    let first_sol = first_out
+        .best_solution
+        .as_ref()
+        .expect("synthetic_48s: first-solution must return a solution");
+    verify_colloscope_solution(
+        "synthetic_48s hybrid first",
+        params,
+        &ir,
+        &fixed_groups,
+        &first_sol.base_values,
+        first_sol.objective,
+        first_out.stats.best_bound,
+    );
+
+    // 2. 2s anytime HybridCooperative with HiGHS.
+    let mut any_cfg = CooperativeConfig {
+        engine_mode: EngineMode::HybridCooperative,
+        total_threads: Some(3),
+        exact_warm_start_wait_ms: 500,
+        exact_live_injection: true,
+        ..Default::default()
+    };
+    any_cfg.heuristic.stop_on_first_solution = false;
+    any_cfg.heuristic.time_limit_ms = Some(2_000);
+
+    let mut events = Vec::new();
+    let any_out = solve_configured_ir_cooperative_with_events(
+        params,
+        &ir,
+        &any_cfg,
+        &CancelToken::new(),
+        |ev| events.push(ev),
+    )
+    .expect("synthetic_48s 2s anytime failed");
+    assert_event_stream_invariants("synthetic_48s hybrid 2s", &events, &any_out);
+    let any_sol = any_out
+        .best_solution
+        .as_ref()
+        .expect("synthetic_48s: 2s anytime must return a solution");
+    verify_colloscope_solution(
+        "synthetic_48s hybrid 2s",
+        params,
+        &ir,
+        &fixed_groups,
+        &any_sol.base_values,
+        any_sol.objective,
+        any_out.stats.best_bound,
+    );
+    println!(
+        "  [synthetic_48s hybrid 2s] status={:?} obj={:.1} bound={:?} ir_nodes={} highs_nodes={}",
+        any_out.status,
+        any_sol.objective,
+        any_out.stats.best_bound,
+        any_out.stats.nodes,
+        any_out.stats.exact_nodes,
+    );
+}
+
+#[test]
+fn highs_default_auto_multicore_preset() {
     // Subcase 1: untouched CooperativeConfig::default() (auto affinity + HiGHS) on hogwarts_fixed.
     {
         let inner = load_hogwarts();
@@ -2933,7 +1915,6 @@ fn highs_default_auto_multicore_preset() {
 
         let mut cfg = CooperativeConfig::default();
         assert_eq!(cfg.engine_mode, EngineMode::HybridCooperative);
-        assert_eq!(cfg.exact_backend, ExactBackend::Highs);
         assert_eq!(cfg.total_threads, None);
         assert_eq!(cfg.heuristic_workers_override, None);
         assert_eq!(cfg.exact_threads_override, None);
@@ -2970,7 +1951,6 @@ fn highs_default_auto_multicore_preset() {
         let outcome = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &cfg,
             &CancelToken::new(),
             |ev| events.push(ev),
@@ -3040,10 +2020,6 @@ fn highs_default_auto_multicore_preset() {
                 _ => None,
             })
             .collect();
-        assert!(
-            statuses.iter().all(|st| st.backend == ExactBackend::Highs),
-            "default auto HiGHS preset: every ExactStatus must carry ExactBackend::Highs"
-        );
         let phases = dedup_phases(&statuses);
         assert_eq!(
             phases,
@@ -3060,7 +2036,6 @@ fn highs_default_auto_multicore_preset() {
         let final_tel = statuses
             .last()
             .expect("default auto HiGHS preset must emit terminal ExactStatus");
-        assert_eq!(final_tel.backend, ExactBackend::Highs);
         assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
         assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
         assert!(
@@ -3161,7 +2136,6 @@ fn highs_default_auto_multicore_preset() {
         let outcome = solve_configured_ir_cooperative_with_telemetry(
             params,
             &ir,
-            &bogus_exe,
             &cfg,
             &CancelToken::new(),
             |ev| events.push(ev),
@@ -3221,10 +2195,6 @@ fn highs_default_auto_multicore_preset() {
                 _ => None,
             })
             .collect();
-        assert!(
-            statuses.iter().all(|st| st.backend == ExactBackend::Highs),
-            "2h+4e HiGHS soft_4w_2s: every ExactStatus must carry ExactBackend::Highs"
-        );
 
         let sol = outcome
             .best_solution
@@ -3289,381 +2259,13 @@ fn highs_default_auto_multicore_preset() {
 }
 
 // ---------------------------------------------------------------------------
-// Reproducible A/B benchmark (`bench_highs_vs_cbc`, ignored by default)
+// Comparative HiGHS benchmark (`bench_highs_cooperative`, ignored by default)
 // ---------------------------------------------------------------------------
 
-const AB_BENCH_SEED: u64 = 0xC011_07A7_1C0E_0001;
-
-struct AbBenchConfigSpec {
-    label: &'static str,
-    mode: EngineMode,
-    backend: ExactBackend,
-    total_threads: Option<usize>,
-    heuristic_workers_override: Option<usize>,
-    exact_threads_override: Option<usize>,
-    disable_heuristics: bool,
-}
-
-struct AbBenchRow {
-    label: &'static str,
-    slots: EngineSlotPlan,
-    t_dual_ms: Option<u64>,
-    dual_bound: Option<f64>,
-    primal_obj: Option<f64>,
-    nodes: u64,
-    live_injections_sent: u64,
-    exact_incumbents_accepted: u64,
-    status: SolveStatus,
-    elapsed: Duration,
-    ilp_cols: Option<usize>,
-    ilp_rows: Option<usize>,
-}
+const BENCH_SEED: u64 = 0xC011_07A7_1C0E_0001;
 
 fn fmt_slots(slots: EngineSlotPlan) -> String {
     format!("{}h+{}e", slots.heuristic_workers, slots.exact_threads)
-}
-
-fn fmt_ab_status(status: SolveStatus) -> &'static str {
-    match status {
-        SolveStatus::Optimal => "Optimal",
-        SolveStatus::Stopped => "Stopped",
-        SolveStatus::Infeasible => "Infeasible",
-        SolveStatus::FirstSolutionFound => "FirstSol",
-        SolveStatus::Exhausted => "Exhausted",
-    }
-}
-
-fn run_ab_bench_config(
-    fixture_name: &str,
-    params: &Parameters,
-    ir: &ConfiguredIrModel,
-    fixed_groups: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
-    budget_ms: u64,
-    spec: &AbBenchConfigSpec,
-) -> AbBenchRow {
-    let mut cfg = CooperativeConfig {
-        engine_mode: spec.mode,
-        exact_backend: spec.backend,
-        total_threads: spec.total_threads,
-        heuristic_workers_override: spec.heuristic_workers_override,
-        exact_threads_override: spec.exact_threads_override,
-        exact_warm_start_wait_ms: 1_500,
-        exact_live_injection: true,
-        exact_disable_logging: true,
-        exact_disable_heuristics: Some(spec.disable_heuristics),
-        ..Default::default()
-    };
-    cfg.heuristic.seed = AB_BENCH_SEED;
-    cfg.heuristic.stop_on_first_solution = false;
-    cfg.heuristic.time_limit_ms = Some(budget_ms);
-    cfg.validate().unwrap();
-    let slots = cfg.resolve_slots();
-
-    let engine = match spec.backend {
-        ExactBackend::CoinCbc => EngineExe::Current,
-        ExactBackend::Highs => bogus_highs_engine_exe(),
-    };
-
-    let mut t_dual_ms: Option<u64> = None;
-    let mut last_tel: Option<ExactTelemetry> = None;
-
-    let started = Instant::now();
-    let outcome = solve_configured_ir_cooperative_with_telemetry(
-        params,
-        ir,
-        &engine,
-        &cfg,
-        &CancelToken::new(),
-        |ev| {
-            if let CooperativeEvent::ExactStatus(tel) = ev {
-                assert_eq!(
-                    tel.backend, spec.backend,
-                    "{fixture_name} [{}]: telemetry backend mismatch",
-                    spec.label
-                );
-                if t_dual_ms.is_none()
-                    && let Some(b) = tel.dual_bound
-                    && b.is_finite()
-                    && b.abs() < 1e30
-                {
-                    t_dual_ms = Some(started.elapsed().as_millis() as u64);
-                }
-                last_tel = Some(tel);
-            }
-        },
-    )
-    .unwrap_or_else(|e| panic!("{fixture_name} [{}] A/B bench failed: {e}", spec.label));
-    let elapsed = started.elapsed();
-
-    if let Some(sol) = outcome.best_solution.as_ref() {
-        verify_colloscope_solution(
-            &format!("{fixture_name} [{}]", spec.label),
-            params,
-            ir,
-            fixed_groups,
-            &sol.base_values,
-            sol.objective,
-            outcome.stats.best_bound,
-        );
-    }
-
-    let dual_bound = outcome
-        .stats
-        .best_bound
-        .or_else(|| last_tel.as_ref().and_then(|t| t.dual_bound));
-    if t_dual_ms.is_none()
-        && let Some(b) = dual_bound
-        && b.is_finite()
-        && b.abs() < 1e30
-    {
-        t_dual_ms = Some(elapsed.as_millis() as u64);
-    }
-
-    let nodes = outcome
-        .stats
-        .exact_nodes
-        .max(last_tel.as_ref().map_or(0, |t| t.nodes));
-
-    AbBenchRow {
-        label: spec.label,
-        slots,
-        t_dual_ms,
-        dual_bound,
-        primal_obj: outcome.best_solution.as_ref().map(|s| s.objective),
-        nodes,
-        live_injections_sent: last_tel.as_ref().map_or(0, |t| t.live_injections_sent),
-        exact_incumbents_accepted: last_tel.as_ref().map_or(0, |t| t.exact_incumbents_accepted),
-        status: outcome.status,
-        elapsed,
-        ilp_cols: last_tel.as_ref().and_then(|t| t.ilp_cols),
-        ilp_rows: last_tel.as_ref().and_then(|t| t.ilp_rows),
-    }
-}
-
-fn bench_highs_vs_cbc() {
-    let configs: [AbBenchConfigSpec; 8] = [
-        AbBenchConfigSpec {
-            label: "Hybrid+CBC(clean)",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::CoinCbc,
-            total_threads: Some(4),
-            heuristic_workers_override: Some(2),
-            exact_threads_override: None,
-            disable_heuristics: true,
-        },
-        AbBenchConfigSpec {
-            label: "Hybrid+HiGHS(1e)",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::Highs,
-            total_threads: Some(3),
-            heuristic_workers_override: Some(2),
-            exact_threads_override: Some(1),
-            disable_heuristics: true,
-        },
-        AbBenchConfigSpec {
-            label: "Hybrid+HiGHS(2h+4e)",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::Highs,
-            total_threads: Some(6),
-            heuristic_workers_override: Some(2),
-            exact_threads_override: Some(4),
-            disable_heuristics: true,
-        },
-        AbBenchConfigSpec {
-            label: "Hybrid+HiGHS(auto)",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::Highs,
-            total_threads: None,
-            heuristic_workers_override: None,
-            exact_threads_override: None,
-            disable_heuristics: true,
-        },
-        AbBenchConfigSpec {
-            label: "Hybrid+HiGHS(def)",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::Highs,
-            total_threads: Some(3),
-            heuristic_workers_override: Some(2),
-            exact_threads_override: Some(1),
-            disable_heuristics: false,
-        },
-        AbBenchConfigSpec {
-            label: "ExactOnly+CBC(1t)",
-            mode: EngineMode::ExactOnly,
-            backend: ExactBackend::CoinCbc,
-            total_threads: Some(1),
-            heuristic_workers_override: None,
-            exact_threads_override: None,
-            disable_heuristics: false,
-        },
-        AbBenchConfigSpec {
-            label: "ExactOnly+HiGHS(1t)",
-            mode: EngineMode::ExactOnly,
-            backend: ExactBackend::Highs,
-            total_threads: Some(1),
-            heuristic_workers_override: None,
-            exact_threads_override: Some(1),
-            disable_heuristics: false,
-        },
-        AbBenchConfigSpec {
-            label: "ExactOnly+HiGHS(4t)",
-            mode: EngineMode::ExactOnly,
-            backend: ExactBackend::Highs,
-            total_threads: Some(4),
-            heuristic_workers_override: None,
-            exact_threads_override: Some(4),
-            disable_heuristics: false,
-        },
-    ];
-
-    let fixtures: [(&str, InnerData, u64, bool); 4] = [
-        (
-            "soft_4w_2s",
-            build_soft_synthetic_class(4, 2, 6, 4),
-            5_000,
-            true,
-        ),
-        (
-            "soft_8w_3s",
-            build_soft_synthetic_class(8, 3, 8, 5),
-            10_000,
-            true,
-        ),
-        (
-            "tight_coupled_33s",
-            build_tight_coupled_synthetic_class(),
-            8_000,
-            false,
-        ),
-        ("hogwarts_fixed", load_hogwarts(), 10_000, false),
-    ];
-
-    let host_cpus = available_cpus();
-    let auto_budget = resolve_auto_total_slots(host_cpus);
-    let auto_slots = CooperativeConfig::default().resolve_slots();
-
-    println!(
-        "\n################################################################################################################"
-    );
-    println!("A/B BENCHMARK: CoinCBC vs HiGHS (seed=0x{AB_BENCH_SEED:016X})");
-    println!(
-        "  Host: {} logical CPUs | auto budget={} -> default Hybrid+HiGHS slots={}",
-        host_cpus,
-        auto_budget,
-        fmt_slots(auto_slots),
-    );
-    println!(
-        "################################################################################################################"
-    );
-
-    for (name, inner, budget_ms, require_positive_soft) in fixtures {
-        let params = &inner.params;
-        let solve_cfg = SolveConfig::default().sanitize(params);
-        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
-        let t_ir = Instant::now();
-        let ir = solve_cfg
-            .build_ir(&inner, &mut |_| {})
-            .unwrap_or_else(|e| panic!("{name}: build_ir failed: {e}"));
-        let dt_ir = t_ir.elapsed();
-        let ir_stats = ir.stats();
-        let plan = build_ir_epoch_plan(params, &ir);
-
-        if require_positive_soft {
-            assert!(
-                ir_stats.num_objectives > 0,
-                "{name}: soft synthetic fixture must have num_objectives > 0"
-            );
-        }
-
-        let rows: Vec<AbBenchRow> = configs
-            .iter()
-            .map(|spec| run_ab_bench_config(name, params, &ir, &fixed_groups, budget_ms, spec))
-            .collect();
-
-        if require_positive_soft {
-            let best_primal = rows
-                .iter()
-                .filter_map(|r| r.primal_obj)
-                .fold(f64::INFINITY, f64::min);
-            assert!(
-                best_primal.is_finite() && best_primal > 0.0,
-                "{name}: soft synthetic fixture must have positive optimal/best objective, got {best_primal}"
-            );
-        }
-
-        let ilp_dims = rows
-            .iter()
-            .find_map(|r| Some((r.ilp_cols?, r.ilp_rows?)))
-            .map(|(c, r)| format!("{c} cols x {r} rows"))
-            .unwrap_or_else(|| "n/a".to_string());
-
-        println!(
-            "\n================================================================================================================"
-        );
-        println!("FIXTURE: {name}  (budget={}s)", budget_ms / 1_000);
-        println!(
-            "  IR ({} ms): base={} extras={} constraints={} objectives={} epochs={} | ILP: {ilp_dims}",
-            dt_ir.as_millis(),
-            ir_stats.num_base_vars,
-            ir_stats.num_extras,
-            ir_stats.num_constraints,
-            ir_stats.num_objectives,
-            plan.epochs.len(),
-        );
-        println!(
-            "================================================================================================================"
-        );
-        println!(
-            "{:<21} | {:>6} | {:>7} | {:>9} | {:>9} | {:>10} | {:>8} | {:>4} | {:>9} | {:<10} | {:>7}",
-            "Config",
-            "Slots",
-            "t_dual",
-            "dual",
-            "primal",
-            "gap%",
-            "nodes",
-            "inj",
-            "exact_acc",
-            "status",
-            "t_tot"
-        );
-        println!(
-            "----------------------+--------+---------+-----------+-----------+------------+----------+------+-----------+------------+--------"
-        );
-        for row in &rows {
-            println!(
-                "{:<21} | {:>6} | {:>7} | {:>9} | {:>9} | {:>10} | {:>8} | {:>4} | {:>9} | {:<10} | {:>6.2}s",
-                row.label,
-                fmt_slots(row.slots),
-                fmt_opt_ms(row.t_dual_ms),
-                fmt_opt_f64(row.dual_bound),
-                fmt_opt_f64(row.primal_obj),
-                fmt_gap(row.primal_obj, row.dual_bound, row.status),
-                row.nodes,
-                row.live_injections_sent,
-                row.exact_incumbents_accepted,
-                fmt_ab_status(row.status),
-                row.elapsed.as_secs_f64(),
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Comparative `--bench` mode (HeuristicOnly vs ExactOnly vs HybridCooperative)
-// ---------------------------------------------------------------------------
-
-struct BenchRow {
-    mode_label: &'static str,
-    status: SolveStatus,
-    time_to_first_ms: Option<u64>,
-    obj_first: Option<f64>,
-    checkpoint_objs: Vec<Option<f64>>,
-    final_obj: Option<f64>,
-    best_bound: Option<f64>,
-    ir_nodes: u64,
-    exact_nodes: u64,
-    elapsed: Duration,
 }
 
 fn fmt_opt_ms(ms: Option<u64>) -> String {
@@ -3702,6 +2304,20 @@ fn fmt_gap(obj: Option<f64>, bound: Option<f64>, status: SolveStatus) -> String 
     }
 }
 
+struct BenchRow {
+    mode_label: &'static str,
+    slots: EngineSlotPlan,
+    status: SolveStatus,
+    time_to_first_ms: Option<u64>,
+    obj_first: Option<f64>,
+    checkpoint_objs: Vec<Option<f64>>,
+    final_obj: Option<f64>,
+    best_bound: Option<f64>,
+    ir_nodes: u64,
+    exact_nodes: u64,
+    elapsed: Duration,
+}
+
 struct BenchScenarioCtx<'a> {
     name: &'a str,
     params: &'a Parameters,
@@ -3714,7 +2330,6 @@ struct BenchScenarioCtx<'a> {
 struct BenchModeSpec {
     label: &'static str,
     mode: EngineMode,
-    backend: ExactBackend,
     total_threads: Option<usize>,
     heuristic_workers_override: Option<usize>,
     exact_threads_override: Option<usize>,
@@ -3730,7 +2345,6 @@ fn run_bench_mode(ctx: &BenchScenarioCtx<'_>, spec: &BenchModeSpec) -> BenchRow 
     let mode_label = spec.label;
     let mut cfg = CooperativeConfig {
         engine_mode: spec.mode,
-        exact_backend: spec.backend,
         total_threads: spec.total_threads,
         heuristic_workers_override: spec.heuristic_workers_override,
         exact_threads_override: spec.exact_threads_override,
@@ -3739,14 +2353,11 @@ fn run_bench_mode(ctx: &BenchScenarioCtx<'_>, spec: &BenchModeSpec) -> BenchRow 
         exact_disable_logging: true,
         ..Default::default()
     };
+    cfg.heuristic.seed = BENCH_SEED;
     cfg.heuristic.stop_on_first_solution = false;
     cfg.heuristic.time_limit_ms = Some(budget_ms);
     cfg.validate().unwrap();
-
-    let engine = match spec.backend {
-        ExactBackend::CoinCbc => EngineExe::Current,
-        ExactBackend::Highs => bogus_highs_engine_exe(),
-    };
+    let slots = cfg.resolve_slots();
 
     let mut time_to_first_ms: Option<u64> = None;
     let mut obj_first: Option<f64> = None;
@@ -3754,13 +2365,8 @@ fn run_bench_mode(ctx: &BenchScenarioCtx<'_>, spec: &BenchModeSpec) -> BenchRow 
     let mut prev_obj: Option<f64> = None;
 
     let started = Instant::now();
-    let outcome = solve_configured_ir_cooperative_with_events(
-        params,
-        ir,
-        &engine,
-        &cfg,
-        &CancelToken::new(),
-        |ev| {
+    let outcome =
+        solve_configured_ir_cooperative_with_events(params, ir, &cfg, &CancelToken::new(), |ev| {
             if let IrSolverEvent::Incumbent(inc) = ev {
                 let wall_ms = started.elapsed().as_millis() as u64;
                 if let Some(prev) = prev_obj {
@@ -3782,9 +2388,8 @@ fn run_bench_mode(ctx: &BenchScenarioCtx<'_>, spec: &BenchModeSpec) -> BenchRow 
                     }
                 }
             }
-        },
-    )
-    .unwrap_or_else(|e| panic!("{scenario_name} [{mode_label}] bench failed: {e}"));
+        })
+        .unwrap_or_else(|e| panic!("{scenario_name} [{mode_label}] bench failed: {e}"));
     let elapsed = started.elapsed();
 
     let final_obj = outcome.best_solution.as_ref().map(|s| s.objective);
@@ -3820,6 +2425,7 @@ fn run_bench_mode(ctx: &BenchScenarioCtx<'_>, spec: &BenchModeSpec) -> BenchRow 
 
     BenchRow {
         mode_label,
+        slots,
         status: outcome.status,
         time_to_first_ms,
         obj_first,
@@ -3849,7 +2455,9 @@ fn bench_scenario(
     let ir_stats = ir.stats();
     let plan = build_ir_epoch_plan(params, &ir);
 
-    println!("\n================================================================================");
+    println!(
+        "\n========================================================================================"
+    );
     println!("BENCHMARK: {name}  (budget={}s)", budget_ms / 1_000);
     println!(
         "  IR build: {} ms | base={} extras={} constraints={} objectives={} epochs={}",
@@ -3860,37 +2468,35 @@ fn bench_scenario(
         ir_stats.num_objectives,
         plan.epochs.len(),
     );
-    println!("================================================================================");
+    println!(
+        "========================================================================================"
+    );
 
     let modes: [BenchModeSpec; 4] = [
         BenchModeSpec {
             label: "HeuristicOnly",
             mode: EngineMode::HeuristicOnly,
-            backend: ExactBackend::Highs,
             total_threads: Some(4),
             heuristic_workers_override: None,
             exact_threads_override: None,
         },
         BenchModeSpec {
-            label: "CbcOnly",
+            label: "ExactOnly(4t)",
             mode: EngineMode::ExactOnly,
-            backend: ExactBackend::CoinCbc,
             total_threads: Some(4),
+            heuristic_workers_override: None,
+            exact_threads_override: Some(4),
+        },
+        BenchModeSpec {
+            label: "Hybrid(auto)",
+            mode: EngineMode::HybridCooperative,
+            total_threads: None,
             heuristic_workers_override: None,
             exact_threads_override: None,
         },
         BenchModeSpec {
-            label: "HybridCoop",
+            label: "Hybrid(2h+4e)",
             mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::CoinCbc,
-            total_threads: Some(4),
-            heuristic_workers_override: None,
-            exact_threads_override: None,
-        },
-        BenchModeSpec {
-            label: "HybridHiGHS",
-            mode: EngineMode::HybridCooperative,
-            backend: ExactBackend::Highs,
             total_threads: Some(6),
             heuristic_workers_override: Some(2),
             exact_threads_override: Some(4),
@@ -3911,10 +2517,9 @@ fn bench_scenario(
         .map(|spec| run_bench_mode(&ctx, spec))
         .collect();
 
-    // Header
     print!(
-        "{:<14} {:<10} {:>8} {:>9}",
-        "Mode", "Status", "t_1st", "1st_obj"
+        "{:<15} {:>6} {:<10} {:>8} {:>9}",
+        "Mode", "Slots", "Status", "t_1st", "1st_obj"
     );
     for &cp_ms in checkpoints_ms {
         print!(" {:>9}", format!("@{}s", cp_ms / 1_000));
@@ -3923,12 +2528,13 @@ fn bench_scenario(
         " {:>9} {:>11} {:>10} {:>9} {:>7}",
         "Bound", "Gap", "IR_nodes", "Exact_nds", "Wall"
     );
-    println!("{}", "-".repeat(92 + checkpoints_ms.len() * 10));
+    println!("{}", "-".repeat(100 + checkpoints_ms.len() * 10));
 
     for row in &rows {
         print!(
-            "{:<14} {:<10} {:>8} {:>9}",
+            "{:<15} {:>6} {:<10} {:>8} {:>9}",
             row.mode_label,
+            fmt_slots(row.slots),
             format!("{:?}", row.status),
             fmt_opt_ms(row.time_to_first_ms),
             fmt_opt_f64(row.obj_first),
@@ -3947,9 +2553,30 @@ fn bench_scenario(
     }
 }
 
-fn run_comparative_benchmarks(opts: &CliOptions) {
-    let hogwarts = load_hogwarts();
+#[test]
+#[ignore]
+fn bench_highs_cooperative() {
+    let host_cpus = available_cpus();
+    let auto_budget = resolve_auto_total_slots(host_cpus);
+    let auto_slots = CooperativeConfig::default().resolve_slots();
 
+    println!(
+        "\n########################################################################################"
+    );
+    println!(
+        "COMPARATIVE BENCHMARK: HeuristicOnly vs ExactOnly vs HybridCooperative (HiGHS, seed=0x{BENCH_SEED:016X})"
+    );
+    println!(
+        "  Host: {} logical CPUs | auto budget={} -> default Hybrid slots={}",
+        host_cpus,
+        auto_budget,
+        fmt_slots(auto_slots),
+    );
+    println!(
+        "########################################################################################"
+    );
+
+    let hogwarts = load_hogwarts();
     let fixed_cfg = SolveConfig::default().sanitize(&hogwarts.params);
     let mut free_anchored_cfg = SolveConfig::default().sanitize(&hogwarts.params);
     for gd in free_anchored_cfg.group_lists.values_mut() {
@@ -3964,20 +2591,30 @@ fn run_comparative_benchmarks(opts: &CliOptions) {
     let tight_33s = build_tight_coupled_synthetic_class();
     let tight_33s_cfg = SolveConfig::default().sanitize(&tight_33s.params);
 
-    let scenarios: [(&str, &InnerData, SolveConfig, u64, &[u64]); 4] = [
+    let soft_4w_2s = build_soft_synthetic_class(4, 2, 6, 4);
+    let soft_4w_2s_cfg = SolveConfig::default().sanitize(&soft_4w_2s.params);
+
+    let scenarios: [(&str, &InnerData, SolveConfig, u64, &[u64]); 5] = [
+        (
+            "soft_4w_2s",
+            &soft_4w_2s,
+            soft_4w_2s_cfg,
+            5_000,
+            &[2_000, 5_000],
+        ),
         (
             "hogwarts_fixed",
             &hogwarts,
             fixed_cfg,
-            30_000,
-            &[2_000, 10_000, 30_000],
+            10_000,
+            &[2_000, 10_000],
         ),
         (
             "hogwarts_free",
             &hogwarts,
             free_anchored_cfg,
-            30_000,
-            &[2_000, 10_000, 30_000],
+            10_000,
+            &[2_000, 10_000],
         ),
         (
             "synthetic_48s",
@@ -3990,15 +2627,12 @@ fn run_comparative_benchmarks(opts: &CliOptions) {
             "tight_coupled_synthetic_33s",
             &tight_33s,
             tight_33s_cfg,
-            10_000,
-            &[2_000, 10_000],
+            8_000,
+            &[2_000, 8_000],
         ),
     ];
 
     for (name, inner, cfg, budget_ms, checkpoints) in scenarios {
-        if !matches_name_filters(name, opts) {
-            continue;
-        }
         bench_scenario(name, inner, cfg, budget_ms, checkpoints);
     }
 }

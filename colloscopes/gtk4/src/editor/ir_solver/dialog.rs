@@ -1,5 +1,5 @@
 //! Non-modal GTK4 window hosting the real-time cooperative IR + exact ILP solver
-//! (CoinCBC / HiGHS) dashboard, vector [`ConvergenceChart`], GPU-rendered
+//! (HiGHS) dashboard, vector [`ConvergenceChart`], GPU-rendered
 //! [`ColloscopeMinimap`], per-worker detail tabs, and permanently integrated exact-solver
 //! console (Plans 6–6b).
 
@@ -17,9 +17,8 @@ use gtk::prelude::{
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    CompiledEvaluator, CooperativeEvent, EngineExe, EngineMode, EngineSlotPlan, ExactBackend,
-    ExactPhase, ExactTelemetry, SolveConfig, decode_ir_solution,
-    solve_configured_ir_cooperative_with_telemetry,
+    CompiledEvaluator, CooperativeEvent, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry,
+    SolveConfig, decode_ir_solution, solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverStats,
@@ -31,18 +30,19 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
 use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
-use crate::editor::ir_solver::cbc_console::ConsoleRingBuffer;
 use crate::editor::ir_solver::convergence_chart::{
     ConvergenceChart, ConvergenceSeries, ScaleMode, format_time_label,
 };
+use crate::editor::ir_solver::exact_console::ConsoleRingBuffer;
 use crate::editor::ir_solver::minimap::{
     ColloscopeMinimap, MinimapFrame, MinimapLayout, extract_root_fixed_mask,
 };
 use crate::editor::ir_solver::score_breakdown::{ScoreBreakdown, compute_score_breakdown};
 use crate::editor::ir_solver::worker_views::{
-    CbcWorkerUi, DASHBOARD_TAB, DashboardCardWidgets, EXACT_TAB, HeuristicWorkerState,
-    HeuristicWorkerUi, ensure_solver_tabs_css, format_cbc_card_preview, format_cbc_metrics,
-    format_count, format_dashboard_card_subtitle, format_gap, format_objective, valid_dual_bound,
+    DASHBOARD_TAB, DashboardCardWidgets, EXACT_TAB, ExactWorkerUi, HeuristicWorkerState,
+    HeuristicWorkerUi, ensure_solver_tabs_css, format_count, format_dashboard_card_subtitle,
+    format_exact_card_preview, format_exact_metrics, format_gap, format_objective,
+    valid_dual_bound,
 };
 use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
@@ -51,12 +51,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Bounded worker-to-UI channel capacity: snapshots and console log batches use
 /// `try_send` and drop silently on backpressure while `Ready`, `Incumbent`,
-/// phase-transition `CbcStatus`, `Finished`, and `Failed` use `blocking_send`
+/// phase-transition `ExactStatus`, `Finished`, and `Failed` use `blocking_send`
 /// and are never lost.
 const WORKER_CHANNEL_CAPACITY: usize = 64;
 
 /// Number of live console lines shown on the dashboard exact-solver summary card.
-const CBC_CARD_PREVIEW_LINES: usize = 4;
+const EXACT_CARD_PREVIEW_LINES: usize = 4;
 
 /// Fixed width (px) of the right-hand score-breakdown column when the convergence
 /// chart is hidden (first-solution search mode).
@@ -86,8 +86,8 @@ pub(crate) enum WorkerMsg {
         origin: CandidateOrigin,
         found_at_ms: u64,
     },
-    CbcStatus(Box<ExactTelemetry>),
-    CbcLogBatch(Vec<String>),
+    ExactStatus(Box<ExactTelemetry>),
+    ExactLogBatch(Vec<String>),
     Finished {
         outcome: Box<SolveOutcome>,
         final_snapshots: Vec<VisualSnapshot>,
@@ -96,18 +96,16 @@ pub(crate) enum WorkerMsg {
 }
 
 /// Execute IR construction, minimap layout precomputation, per-incumbent score
-/// breakdown evaluation, and cooperative IR + exact ILP (CoinCBC / HiGHS) solving
+/// breakdown evaluation, and cooperative IR + exact ILP (HiGHS) solving
 /// off the UI thread, streaming structured telemetry over `tx`.
 ///
 /// Purely headless (no GTK main loop required) so it can be exercised end-to-end
 /// in unit tests.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_worker(
     config: SolveConfig,
     options: IrSolveOptions,
     params: Parameters,
     colloscope: Colloscope,
-    engine: EngineExe,
     fallback_seed: u64,
     cancel: CancelToken,
     tx: tokio::sync::mpsc::Sender<WorkerMsg>,
@@ -152,14 +150,13 @@ pub(crate) fn run_worker(
 
     let coop_cfg = options.to_cooperative_config(fallback_seed);
     let mut last_worker_snapshots: BTreeMap<Option<usize>, VisualSnapshot> = BTreeMap::new();
-    let mut last_cbc_phase: Option<ExactPhase> = None;
+    let mut last_exact_phase: Option<ExactPhase> = None;
     let mut decode_error: Option<String> = None;
     let mut sent_finished = false;
 
     let solve_res = solve_configured_ir_cooperative_with_telemetry(
         &params,
         &ir,
-        &engine,
         &coop_cfg,
         &cancel,
         |ev| match ev {
@@ -177,10 +174,7 @@ pub(crate) fn run_worker(
                             sol.objective,
                             &mut breakdown_scratch,
                         );
-                        let origin = CandidateOrigin::from_incumbent_source(
-                            sol.source,
-                            coop_cfg.exact_backend,
-                        );
+                        let origin = CandidateOrigin::from_incumbent_source(sol.source);
                         let found_at_ms = sol.stats.elapsed_ms;
                         if tx
                             .blocking_send(WorkerMsg::Incumbent {
@@ -220,22 +214,22 @@ pub(crate) fn run_worker(
                 }
             }
             CooperativeEvent::ExactStatus(telemetry) => {
-                let phase_changed = last_cbc_phase != Some(telemetry.phase);
-                last_cbc_phase = Some(telemetry.phase);
+                let phase_changed = last_exact_phase != Some(telemetry.phase);
+                last_exact_phase = Some(telemetry.phase);
                 if phase_changed {
                     if tx
-                        .blocking_send(WorkerMsg::CbcStatus(Box::new(telemetry)))
+                        .blocking_send(WorkerMsg::ExactStatus(Box::new(telemetry)))
                         .is_err()
                     {
                         cancel.cancel();
                     }
                 } else {
-                    let _ = tx.try_send(WorkerMsg::CbcStatus(Box::new(telemetry)));
+                    let _ = tx.try_send(WorkerMsg::ExactStatus(Box::new(telemetry)));
                 }
             }
             CooperativeEvent::ExactLogLines(lines) => {
                 if !lines.is_empty() {
-                    let _ = tx.try_send(WorkerMsg::CbcLogBatch(lines));
+                    let _ = tx.try_send(WorkerMsg::ExactLogBatch(lines));
                 }
             }
         },
@@ -394,31 +388,23 @@ fn format_candidate_header(selected: Option<&CandidateSolution>, phase: &DialogP
     }
 }
 
-fn format_engine_mode_summary(
-    mode: EngineMode,
-    exact_backend: ExactBackend,
-    slot_plan: EngineSlotPlan,
-) -> String {
-    let backend_name = exact_backend.display_name();
+fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> String {
     match mode {
         EngineMode::HybridCooperative => {
             if slot_plan.exact_threads > 1 {
                 format!(
-                    "Hybride ({} IR + {} {backend_name})",
+                    "Hybride ({} IR + {} HiGHS)",
                     slot_plan.heuristic_workers, slot_plan.exact_threads
                 )
             } else {
-                format!(
-                    "Hybride ({} IR + {backend_name})",
-                    slot_plan.heuristic_workers
-                )
+                format!("Hybride ({} IR + HiGHS)", slot_plan.heuristic_workers)
             }
         }
         EngineMode::ExactOnly => {
             if slot_plan.exact_threads > 1 {
-                format!("{backend_name} ({} fils)", slot_plan.exact_threads)
+                format!("HiGHS ({} fils)", slot_plan.exact_threads)
             } else {
-                backend_name.to_string()
+                "HiGHS".to_string()
             }
         }
         EngineMode::HeuristicOnly => {
@@ -431,13 +417,12 @@ fn format_engine_mode_summary(
     }
 }
 
-fn finalize_pending_exact_detail(backend: ExactBackend, status: SolveStatus) -> String {
-    let name = backend.display_name();
+fn finalize_pending_exact_detail(status: SolveStatus) -> String {
     match status {
         SolveStatus::Infeasible => "Infaisabilité prouvée à la racine".to_string(),
         SolveStatus::FirstSolutionFound => "Première solution déjà trouvée".to_string(),
-        SolveStatus::Stopped => format!("Résolution arrêtée avant le lancement de {name}"),
-        _ => format!("Résolution terminée avant le lancement de {name}"),
+        SolveStatus::Stopped => "Résolution arrêtée avant le lancement de HiGHS".to_string(),
+        _ => "Résolution terminée avant le lancement de HiGHS".to_string(),
     }
 }
 
@@ -462,7 +447,6 @@ pub struct Dialog {
     phase: DialogPhase,
     stop_mode: IrSolveStopMode,
     engine_mode: EngineMode,
-    exact_backend: ExactBackend,
     slot_plan: EngineSlotPlan,
     pending_close: bool,
     close_confirm_open: bool,
@@ -497,10 +481,10 @@ pub struct Dialog {
     leader_worker_id: usize,
     worker_states: Vec<HeuristicWorkerState>,
     worker_uis: Vec<HeuristicWorkerUi>,
-    cbc_telemetry: Option<ExactTelemetry>,
-    cbc_console_buf: ConsoleRingBuffer,
-    cbc_console_synced: u64,
-    cbc_ui: Option<CbcWorkerUi>,
+    exact_telemetry: Option<ExactTelemetry>,
+    exact_console_buf: ConsoleRingBuffer,
+    exact_console_synced: u64,
+    exact_ui: Option<ExactWorkerUi>,
 
     run_gen: u64,
     run_start: Option<Instant>,
@@ -576,11 +560,11 @@ impl Dialog {
 
     fn effective_dual_bound(&self) -> Option<f64> {
         let stats_bound = valid_dual_bound(self.latest_stats.best_bound);
-        let cbc_bound = self
-            .cbc_telemetry
+        let exact_bound = self
+            .exact_telemetry
             .as_ref()
             .and_then(|t| valid_dual_bound(t.dual_bound));
-        match (stats_bound, cbc_bound) {
+        match (stats_bound, exact_bound) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         }
@@ -678,7 +662,7 @@ impl Dialog {
     }
 
     fn engines_kpi(&self) -> String {
-        format_engine_mode_summary(self.engine_mode, self.exact_backend, self.slot_plan)
+        format_engine_mode_summary(self.engine_mode, self.slot_plan)
     }
 
     fn candidate_header(&self) -> String {
@@ -814,43 +798,46 @@ impl Dialog {
         }
     }
 
-    fn sync_cbc_console_to_tab(&mut self) {
-        let Some(cbc_ui) = &self.cbc_ui else {
+    fn sync_exact_console_to_tab(&mut self) {
+        let Some(exact_ui) = &self.exact_ui else {
             return;
         };
-        let total = self.cbc_console_buf.total_received();
-        let missed = total.saturating_sub(self.cbc_console_synced);
+        let total = self.exact_console_buf.total_received();
+        let missed = total.saturating_sub(self.exact_console_synced);
         if missed == 0 {
             return;
         }
-        if missed <= self.cbc_console_buf.len() as u64 {
-            let delta = self.cbc_console_buf.tail(missed as usize);
-            cbc_ui.tab.console.append_lines(&delta);
+        if missed <= self.exact_console_buf.len() as u64 {
+            let delta = self.exact_console_buf.tail(missed as usize);
+            exact_ui.tab.console.append_lines(&delta);
         } else {
-            cbc_ui.tab.console.replace_from_ring(&self.cbc_console_buf);
+            exact_ui
+                .tab
+                .console
+                .replace_from_ring(&self.exact_console_buf);
         }
-        self.cbc_console_synced = total;
+        self.exact_console_synced = total;
     }
 
-    fn refresh_cbc_card(&self) {
-        let Some(cbc_ui) = &self.cbc_ui else {
+    fn refresh_exact_card(&self) {
+        let Some(exact_ui) = &self.exact_ui else {
             return;
         };
-        let metrics = format_cbc_metrics(self.cbc_telemetry.as_ref(), self.best_objective());
-        let preview = format_cbc_card_preview(
-            &self.cbc_console_buf,
-            self.cbc_telemetry.as_ref(),
-            CBC_CARD_PREVIEW_LINES,
+        let metrics = format_exact_metrics(self.exact_telemetry.as_ref(), self.best_objective());
+        let preview = format_exact_card_preview(
+            &self.exact_console_buf,
+            self.exact_telemetry.as_ref(),
+            EXACT_CARD_PREVIEW_LINES,
         );
-        cbc_ui.card.update(&metrics, &preview);
+        exact_ui.card.update(&metrics, &preview);
     }
 
-    fn refresh_cbc_tab(&mut self) {
-        let metrics = format_cbc_metrics(self.cbc_telemetry.as_ref(), self.best_objective());
-        if let Some(cbc_ui) = &self.cbc_ui {
-            cbc_ui.tab.update_metrics(&metrics);
+    fn refresh_exact_tab(&mut self) {
+        let metrics = format_exact_metrics(self.exact_telemetry.as_ref(), self.best_objective());
+        if let Some(exact_ui) = &self.exact_ui {
+            exact_ui.tab.update_metrics(&metrics);
         }
-        self.sync_cbc_console_to_tab();
+        self.sync_exact_console_to_tab();
     }
 
     fn refresh_active_tab(&mut self) {
@@ -861,10 +848,10 @@ impl Dialog {
         for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
             ui.update_card(state, layout);
         }
-        self.refresh_cbc_card();
+        self.refresh_exact_card();
 
         if self.active_tab == EXACT_TAB {
-            self.refresh_cbc_tab();
+            self.refresh_exact_tab();
         } else if self.active_tab != DASHBOARD_TAB {
             for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
                 if self.active_tab == ui.page_name {
@@ -875,9 +862,9 @@ impl Dialog {
         }
     }
 
-    fn finalize_pending_cbc_telemetry(&mut self, status: SolveStatus) {
+    fn finalize_pending_exact_telemetry(&mut self, status: SolveStatus) {
         if self.slot_plan.run_exact
-            && let Some(tel) = &mut self.cbc_telemetry
+            && let Some(tel) = &mut self.exact_telemetry
             && !matches!(
                 tel.phase,
                 ExactPhase::Done | ExactPhase::Skipped | ExactPhase::Failed
@@ -885,7 +872,7 @@ impl Dialog {
         {
             tel.phase = ExactPhase::Skipped;
             if tel.status_detail.is_none() {
-                tel.status_detail = Some(finalize_pending_exact_detail(tel.backend, status));
+                tel.status_detail = Some(finalize_pending_exact_detail(status));
             }
         }
     }
@@ -906,14 +893,14 @@ impl Dialog {
             self.view_stack.remove(&ui.tab.page_root);
             self.cards_strip_box.remove(&ui.card.card_button);
         }
-        if let Some(cbc_ui) = self.cbc_ui.take() {
+        if let Some(exact_ui) = self.exact_ui.take() {
             self.pane_header_size_group
-                .remove_widget(&cbc_ui.tab.left_header);
+                .remove_widget(&exact_ui.tab.left_header);
             self.pane_header_size_group
-                .remove_widget(&cbc_ui.tab.right_header);
-            cbc_ui.card.card_button.set_group(gtk::ToggleButton::NONE);
-            self.view_stack.remove(&cbc_ui.tab.page_root);
-            self.cards_strip_box.remove(&cbc_ui.card.card_button);
+                .remove_widget(&exact_ui.tab.right_header);
+            exact_ui.card.card_button.set_group(gtk::ToggleButton::NONE);
+            self.view_stack.remove(&exact_ui.tab.page_root);
+            self.cards_strip_box.remove(&exact_ui.card.card_button);
         }
 
         self.worker_states.clear();
@@ -942,8 +929,8 @@ impl Dialog {
             self.worker_uis.push(ui);
         }
 
-        self.cbc_console_buf.clear();
-        self.cbc_console_synced = 0;
+        self.exact_console_buf.clear();
+        self.exact_console_synced = 0;
 
         if self.slot_plan.run_exact {
             let initial_phase = if self.slot_plan.heuristic_workers == 0 {
@@ -952,13 +939,11 @@ impl Dialog {
                 ExactPhase::WaitingWarmStart
             };
             let initial_tel = ExactTelemetry {
-                backend: self.exact_backend,
                 phase: initial_phase,
                 ..Default::default()
             };
             let input_sender = sender.input_sender().clone();
-            let cbc_ui = CbcWorkerUi::new(
-                self.exact_backend,
+            let exact_ui = ExactWorkerUi::new(
                 self.slot_plan.exact_threads,
                 &self.dashboard_card.card_button,
                 move |tab_name| {
@@ -967,19 +952,19 @@ impl Dialog {
             );
 
             self.pane_header_size_group
-                .add_widget(&cbc_ui.tab.left_header);
+                .add_widget(&exact_ui.tab.left_header);
             self.pane_header_size_group
-                .add_widget(&cbc_ui.tab.right_header);
+                .add_widget(&exact_ui.tab.right_header);
             self.view_stack
-                .add_named(&cbc_ui.tab.page_root, Some(EXACT_TAB));
-            self.cards_strip_box.append(&cbc_ui.card.card_button);
+                .add_named(&exact_ui.tab.page_root, Some(EXACT_TAB));
+            self.cards_strip_box.append(&exact_ui.card.card_button);
 
-            self.cbc_telemetry = Some(initial_tel);
-            self.cbc_ui = Some(cbc_ui);
-            self.refresh_cbc_card();
+            self.exact_telemetry = Some(initial_tel);
+            self.exact_ui = Some(exact_ui);
+            self.refresh_exact_card();
         } else {
-            self.cbc_telemetry = None;
-            self.cbc_ui = None;
+            self.exact_telemetry = None;
+            self.exact_ui = None;
         }
     }
 
@@ -1594,7 +1579,6 @@ impl Component for Dialog {
         let default_opts = IrSolveOptions::default();
         let default_coop = default_opts.to_cooperative_config(0);
         let default_mode = default_coop.engine_mode;
-        let default_backend = default_coop.exact_backend;
         let default_plan = default_coop.resolve_slots();
 
         let model = Dialog {
@@ -1604,7 +1588,6 @@ impl Component for Dialog {
             phase: DialogPhase::Idle,
             stop_mode: default_opts.stop_mode,
             engine_mode: default_mode,
-            exact_backend: default_backend,
             slot_plan: default_plan,
             pending_close: false,
             close_confirm_open: false,
@@ -1635,10 +1618,10 @@ impl Component for Dialog {
             leader_worker_id: 0,
             worker_states: Vec::new(),
             worker_uis: Vec::new(),
-            cbc_telemetry: None,
-            cbc_console_buf: ConsoleRingBuffer::default(),
-            cbc_console_synced: 0,
-            cbc_ui: None,
+            exact_telemetry: None,
+            exact_console_buf: ConsoleRingBuffer::default(),
+            exact_console_synced: 0,
+            exact_ui: None,
             run_gen: 0,
             run_start: None,
             solve_start: None,
@@ -1706,7 +1689,6 @@ impl Component for Dialog {
                 let coop_cfg = options.to_cooperative_config(0);
                 self.stop_mode = options.stop_mode;
                 self.engine_mode = coop_cfg.engine_mode;
-                self.exact_backend = coop_cfg.exact_backend;
                 self.slot_plan = coop_cfg.resolve_slots();
                 self.sync_breakdown_placement();
                 self.dashboard_card
@@ -1755,7 +1737,6 @@ impl Component for Dialog {
                         options,
                         *params,
                         *colloscope,
-                        EngineExe::Current,
                         fallback_seed,
                         worker_cancel,
                         tx,
@@ -1928,7 +1909,7 @@ impl Component for Dialog {
                 self.run_end = Some(Instant::now());
                 if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                     self.phase = DialogPhase::Finished(SolveStatus::Stopped);
-                    self.finalize_pending_cbc_telemetry(SolveStatus::Stopped);
+                    self.finalize_pending_exact_telemetry(SolveStatus::Stopped);
                 } else {
                     self.phase = DialogPhase::Failed(
                         "Le thread du solveur s'est interrompu de façon inattendue.".to_string(),
@@ -2053,16 +2034,16 @@ impl Component for Dialog {
                         self.refresh_breakdown_grid();
                         self.refresh_dashboard_minimap();
                         self.refresh_dashboard_card_subtitle();
-                        self.refresh_cbc_card();
+                        self.refresh_exact_card();
                         if self.active_tab == EXACT_TAB {
-                            self.refresh_cbc_tab();
+                            self.refresh_exact_tab();
                         }
 
                         sender
                             .output(DialogOutput::NewIncumbent(colloscope))
                             .unwrap();
                     }
-                    WorkerMsg::CbcStatus(telemetry) => {
+                    WorkerMsg::ExactStatus(telemetry) => {
                         let telemetry = *telemetry;
                         if let Some(bound) = valid_dual_bound(telemetry.dual_bound) {
                             let prev = valid_dual_bound(self.latest_stats.best_bound);
@@ -2071,29 +2052,29 @@ impl Component for Dialog {
                             let t_ms = telemetry.elapsed_ms;
                             self.update_charts(|s| s.push_dual(t_ms, bound));
                         }
-                        self.cbc_telemetry = Some(telemetry);
+                        self.exact_telemetry = Some(telemetry);
 
                         self.refresh_dashboard_card_subtitle();
-                        self.refresh_cbc_card();
+                        self.refresh_exact_card();
                         if self.active_tab == EXACT_TAB {
-                            self.refresh_cbc_tab();
+                            self.refresh_exact_tab();
                         }
                     }
-                    WorkerMsg::CbcLogBatch(lines) => {
+                    WorkerMsg::ExactLogBatch(lines) => {
                         if lines.is_empty() {
                             return;
                         }
-                        self.cbc_console_buf.push_batch(lines.clone());
-                        if let Some(cbc_ui) = &self.cbc_ui {
-                            let preview = format_cbc_card_preview(
-                                &self.cbc_console_buf,
-                                self.cbc_telemetry.as_ref(),
-                                CBC_CARD_PREVIEW_LINES,
+                        self.exact_console_buf.push_batch(lines.clone());
+                        if let Some(exact_ui) = &self.exact_ui {
+                            let preview = format_exact_card_preview(
+                                &self.exact_console_buf,
+                                self.exact_telemetry.as_ref(),
+                                EXACT_CARD_PREVIEW_LINES,
                             );
-                            cbc_ui.card.update_preview(&preview);
+                            exact_ui.card.update_preview(&preview);
                             if self.active_tab == EXACT_TAB {
-                                cbc_ui.tab.console.append_owned_lines(&lines);
-                                self.cbc_console_synced = self.cbc_console_buf.total_received();
+                                exact_ui.tab.console.append_owned_lines(&lines);
+                                self.exact_console_synced = self.exact_console_buf.total_received();
                             }
                         }
                     }
@@ -2127,7 +2108,7 @@ impl Component for Dialog {
                             }
                         }
 
-                        self.finalize_pending_cbc_telemetry(status);
+                        self.finalize_pending_exact_telemetry(status);
 
                         let end_ms = self.latest_stats.elapsed_ms.max(self.solve_elapsed_ms());
                         let final_bound = self.effective_dual_bound();
@@ -2302,23 +2283,10 @@ mod tests {
         assert_eq!(format_solutions_kpi(142, 18), "142 (18 amél.)");
         assert_eq!(format_solutions_kpi(3, 5), "5 (5 amél.)");
 
-        // Engine mode summary across CoinCBC and HiGHS.
+        // Engine mode summary.
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::HybridCooperative,
-                ExactBackend::CoinCbc,
-                EngineSlotPlan {
-                    heuristic_workers: 3,
-                    run_exact: true,
-                    exact_threads: 1,
-                }
-            ),
-            "Hybride (3 IR + CoinCBC)"
-        );
-        assert_eq!(
-            format_engine_mode_summary(
-                EngineMode::HybridCooperative,
-                ExactBackend::Highs,
                 EngineSlotPlan {
                     heuristic_workers: 3,
                     run_exact: true,
@@ -2335,7 +2303,6 @@ mod tests {
             assert_eq!(
                 format_engine_mode_summary(
                     EngineMode::HybridCooperative,
-                    ExactBackend::Highs,
                     EngineSlotPlan {
                         heuristic_workers: 2,
                         run_exact: true,
@@ -2348,19 +2315,6 @@ mod tests {
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::ExactOnly,
-                ExactBackend::CoinCbc,
-                EngineSlotPlan {
-                    heuristic_workers: 0,
-                    run_exact: true,
-                    exact_threads: 1,
-                }
-            ),
-            "CoinCBC"
-        );
-        assert_eq!(
-            format_engine_mode_summary(
-                EngineMode::ExactOnly,
-                ExactBackend::Highs,
                 EngineSlotPlan {
                     heuristic_workers: 0,
                     run_exact: true,
@@ -2372,7 +2326,6 @@ mod tests {
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::ExactOnly,
-                ExactBackend::Highs,
                 EngineSlotPlan {
                     heuristic_workers: 0,
                     run_exact: true,
@@ -2384,7 +2337,6 @@ mod tests {
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::HeuristicOnly,
-                ExactBackend::Highs,
                 EngineSlotPlan {
                     heuristic_workers: 1,
                     run_exact: false,
@@ -2396,7 +2348,6 @@ mod tests {
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::HeuristicOnly,
-                ExactBackend::CoinCbc,
                 EngineSlotPlan {
                     heuristic_workers: 4,
                     run_exact: false,
@@ -2406,25 +2357,21 @@ mod tests {
             "Heuristique (4 fils)"
         );
 
-        // Finalize pending exact detail reflects backend dynamically.
+        // Finalize pending exact detail.
         assert_eq!(
-            finalize_pending_exact_detail(ExactBackend::CoinCbc, SolveStatus::Stopped),
-            "Résolution arrêtée avant le lancement de CoinCBC"
-        );
-        assert_eq!(
-            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::Stopped),
+            finalize_pending_exact_detail(SolveStatus::Stopped),
             "Résolution arrêtée avant le lancement de HiGHS"
         );
         assert_eq!(
-            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::Exhausted),
+            finalize_pending_exact_detail(SolveStatus::Exhausted),
             "Résolution terminée avant le lancement de HiGHS"
         );
         assert_eq!(
-            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::FirstSolutionFound),
+            finalize_pending_exact_detail(SolveStatus::FirstSolutionFound),
             "Première solution déjà trouvée"
         );
         assert_eq!(
-            finalize_pending_exact_detail(ExactBackend::CoinCbc, SolveStatus::Infeasible),
+            finalize_pending_exact_detail(SolveStatus::Infeasible),
             "Infaisabilité prouvée à la racine"
         );
     }
@@ -2438,13 +2385,8 @@ mod tests {
         let default_coop = default_opts.to_cooperative_config(0);
         let default_plan = default_coop.resolve_slots();
         assert_eq!(default_coop.engine_mode, EngineMode::HybridCooperative);
-        assert_eq!(default_coop.exact_backend, ExactBackend::Highs);
         assert_eq!(default_plan, default_opts.resolve_slots(host_cpus));
-        let default_summary = format_engine_mode_summary(
-            default_coop.engine_mode,
-            default_coop.exact_backend,
-            default_plan,
-        );
+        let default_summary = format_engine_mode_summary(default_coop.engine_mode, default_plan);
         if default_plan.exact_threads > 1 {
             assert_eq!(
                 default_summary,
@@ -2465,7 +2407,6 @@ mod tests {
         let simple_coop = simple_opts.to_cooperative_config(0);
         let simple_plan = simple_coop.resolve_slots();
         assert_eq!(simple_coop.engine_mode, EngineMode::HeuristicOnly);
-        assert_eq!(simple_coop.exact_backend, ExactBackend::Highs);
         assert_eq!(simple_plan, simple_opts.resolve_slots(host_cpus));
         assert_eq!(
             simple_plan,
@@ -2476,11 +2417,7 @@ mod tests {
             }
         );
         assert_eq!(
-            format_engine_mode_summary(
-                simple_coop.engine_mode,
-                simple_coop.exact_backend,
-                simple_plan
-            ),
+            format_engine_mode_summary(simple_coop.engine_mode, simple_plan),
             "Heuristique"
         );
 
@@ -2497,7 +2434,6 @@ mod tests {
         let manual_coop = manual_opts.to_cooperative_config(0);
         let manual_plan = manual_coop.resolve_slots();
         assert_eq!(manual_coop.engine_mode, EngineMode::HybridCooperative);
-        assert_eq!(manual_coop.exact_backend, ExactBackend::Highs);
         assert_eq!(manual_plan, manual_opts.resolve_slots(host_cpus));
         assert_eq!(
             manual_plan,
@@ -2508,22 +2444,15 @@ mod tests {
             }
         );
         assert_eq!(
-            format_engine_mode_summary(
-                manual_coop.engine_mode,
-                manual_coop.exact_backend,
-                manual_plan
-            ),
+            format_engine_mode_summary(manual_coop.engine_mode, manual_plan),
             "Hybride (2 IR + 4 HiGHS)"
         );
         assert_eq!(
-            ExactUiLabels::format_detail_header(
-                manual_coop.exact_backend,
-                manual_plan.exact_threads
-            ),
+            ExactUiLabels::format_detail_header(manual_plan.exact_threads),
             "Solveur exact HiGHS (intégré · 4 fils)"
         );
         assert_eq!(
-            ExactUiLabels::format_card_title(manual_coop.exact_backend, manual_plan.exact_threads),
+            ExactUiLabels::format_card_title(manual_plan.exact_threads),
             "HiGHS (4 fils)"
         );
     }
@@ -2595,12 +2524,12 @@ mod tests {
             Colloscope::default(),
             ScoreBreakdown::default(),
             450,
-            CandidateOrigin::Exact(ExactBackend::CoinCbc),
+            CandidateOrigin::Exact,
         );
         let selected = store.selected().unwrap();
         assert_eq!(
             format_candidate_header(Some(selected), &DialogPhase::Running),
-            "Meilleure solution · 123,0 · CoinCBC"
+            "Meilleure solution · 123,0 · HiGHS"
         );
         assert_eq!(
             format_candidate_header(None, &DialogPhase::Finished(SolveStatus::Infeasible)),
@@ -2653,16 +2582,7 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(
-                config,
-                options,
-                params,
-                colloscope,
-                EngineExe::Current,
-                1,
-                cancel,
-                tx,
-            );
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
         });
 
         let mut layout_opt: Option<Arc<MinimapLayout>> = None;
@@ -2672,7 +2592,7 @@ mod tests {
         let mut series = ConvergenceSeries::new();
         let mut worker_state = HeuristicWorkerState::new(0, true);
         let mut decoded_incumbents: Vec<(f64, ScoreBreakdown, CandidateOrigin)> = Vec::new();
-        let mut cbc_events = 0usize;
+        let mut exact_events = 0usize;
         let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
@@ -2731,8 +2651,8 @@ mod tests {
                         origin,
                     );
                 }
-                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {
-                    cbc_events += 1;
+                WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {
+                    exact_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
@@ -2764,7 +2684,7 @@ mod tests {
         handle.join().expect("worker thread should not panic");
 
         let layout = layout_opt.expect("expected Ready message");
-        assert_eq!(cbc_events, 0, "HeuristicOnly must emit 0 CBC events");
+        assert_eq!(exact_events, 0, "HeuristicOnly must emit 0 exact events");
         assert!(
             !decoded_incumbents.is_empty(),
             "expected at least one decoded incumbent colloscope"
@@ -2838,16 +2758,7 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(
-                config,
-                options,
-                params,
-                colloscope,
-                EngineExe::Current,
-                1,
-                cancel,
-                tx,
-            );
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
         });
 
         let mut msg_count = 0usize;
@@ -2864,8 +2775,8 @@ mod tests {
         let mut console_buf = ConsoleRingBuffer::default();
         let mut live_snapshot_workers: HashSet<usize> = HashSet::new();
         let mut incumbent_objs: Vec<f64> = Vec::new();
-        let mut cbc_status_events = 0usize;
-        let mut cbc_log_batches = 0usize;
+        let mut exact_status_events = 0usize;
+        let mut exact_log_batches = 0usize;
         let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
@@ -2952,11 +2863,11 @@ mod tests {
                         origin,
                     );
                 }
-                WorkerMsg::CbcStatus(_) => {
-                    cbc_status_events += 1;
+                WorkerMsg::ExactStatus(_) => {
+                    exact_status_events += 1;
                 }
-                WorkerMsg::CbcLogBatch(lines) => {
-                    cbc_log_batches += 1;
+                WorkerMsg::ExactLogBatch(lines) => {
+                    exact_log_batches += 1;
                     console_buf.push_batch(lines);
                 }
                 WorkerMsg::Finished {
@@ -2988,8 +2899,14 @@ mod tests {
         handle.join().expect("worker thread should not panic");
 
         let layout = layout_opt.expect("expected Ready message");
-        assert_eq!(cbc_status_events, 0, "HeuristicOnly must emit 0 CbcStatus");
-        assert_eq!(cbc_log_batches, 0, "HeuristicOnly must emit 0 CbcLogBatch");
+        assert_eq!(
+            exact_status_events, 0,
+            "HeuristicOnly must emit 0 ExactStatus"
+        );
+        assert_eq!(
+            exact_log_batches, 0,
+            "HeuristicOnly must emit 0 ExactLogBatch"
+        );
         assert!(console_buf.is_empty());
 
         assert!(
@@ -3160,18 +3077,22 @@ mod tests {
         };
 
         // --- Phase 1: Pre-solution WaitingWarmStart + Constructive snapshots ---
-        let mut cbc_telemetry = Some(ExactTelemetry {
+        let mut exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::WaitingWarmStart,
             elapsed_ms: 40,
             ..ExactTelemetry::default()
         });
-        let pre_cbc_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), None);
-        assert_eq!(pre_cbc_metrics.phase_label, "Attente warm-start");
-        assert_eq!(pre_cbc_metrics.ilp_dimensions, "-");
-        assert_eq!(pre_cbc_metrics.dual_bound, "-");
+        let pre_exact_metrics = format_exact_metrics(exact_telemetry.as_ref(), None);
+        assert_eq!(pre_exact_metrics.phase_label, "Attente warm-start");
+        assert_eq!(pre_exact_metrics.ilp_dimensions, "-");
+        assert_eq!(pre_exact_metrics.dual_bound, "-");
         assert!(
-            format_cbc_card_preview(&console_buf, cbc_telemetry.as_ref(), CBC_CARD_PREVIEW_LINES)
-                .contains("première solution")
+            format_exact_card_preview(
+                &console_buf,
+                exact_telemetry.as_ref(),
+                EXACT_CARD_PREVIEW_LINES
+            )
+            .contains("première solution")
         );
 
         let w0_constr = make_snapshot(
@@ -3253,7 +3174,7 @@ mod tests {
             },
             source: IncumbentSource::HeuristicWorker(1),
         };
-        let origin_1 = CandidateOrigin::from_incumbent_source(inc_1.source, ExactBackend::CoinCbc);
+        let origin_1 = CandidateOrigin::from_incumbent_source(inc_1.source);
         assert_eq!(origin_1, CandidateOrigin::HeuristicWorker(1));
         store.upsert_global_best(inc_1, Colloscope::default(), bd_1, 200, origin_1);
         first_solution_ms.get_or_insert(200);
@@ -3286,18 +3207,18 @@ mod tests {
             Some(MinimapCellState::FixedEmpty)
         );
 
-        // --- Phase 3: CoinCBC LoweringIlp -> Starting -> Running (-1e50 sentinel + valid dual + logs) ---
-        cbc_telemetry = Some(ExactTelemetry {
+        // --- Phase 3: HiGHS LoweringIlp -> Starting -> Running (-1e50 sentinel + valid dual + logs) ---
+        exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::LoweringIlp,
             elapsed_ms: 320,
             ..ExactTelemetry::default()
         });
         assert_eq!(
-            format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0)).phase_label,
+            format_exact_metrics(exact_telemetry.as_ref(), Some(35_000.0)).phase_label,
             "Traduction ILP"
         );
 
-        cbc_telemetry = Some(ExactTelemetry {
+        exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::Starting,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
@@ -3306,7 +3227,7 @@ mod tests {
             elapsed_ms: 500,
             ..ExactTelemetry::default()
         });
-        let starting_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0));
+        let starting_metrics = format_exact_metrics(exact_telemetry.as_ref(), Some(35_000.0));
         assert_eq!(starting_metrics.phase_label, "Démarrage");
         assert_eq!(
             starting_metrics.ilp_dimensions,
@@ -3315,7 +3236,7 @@ mod tests {
         assert_eq!(starting_metrics.warm_start, "Oui (35\u{202f}000,0)");
 
         // Running with -1e50 sentinel bound: must be rejected everywhere.
-        cbc_telemetry = Some(ExactTelemetry {
+        exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::Running,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
@@ -3336,32 +3257,34 @@ mod tests {
             format_bound_and_gap_kpi(&phase, Some(35_000.0), Some(-1e50)),
             "-"
         );
-        let sentinel_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0));
+        let sentinel_metrics = format_exact_metrics(exact_telemetry.as_ref(), Some(35_000.0));
         assert_eq!(sentinel_metrics.dual_bound, "-");
-        assert_eq!(sentinel_metrics.cbc_best_objective, "-");
+        assert_eq!(sentinel_metrics.exact_best_objective, "-");
 
         // Console log batches streamed into ConsoleRingBuffer.
         console_buf.push_batch([
-            "Welcome to the CBC MILP Solver".to_string(),
+            "Running HiGHS 1.12.0".to_string(),
             "Presolve 1200 (-1600) rows, 2100 (-2100) columns".to_string(),
         ]);
         console_buf.push_batch([
-            "Cbc0010I After 0 nodes, 1 on tree, 35000 best solution, best possible 3400"
+            "HiGHS: After 0 nodes, 1 on tree, 35000 best solution, best possible 3400".to_string(),
+            "HiGHS: After 200 nodes, 45 on tree, 4000 best solution, best possible 3520"
                 .to_string(),
-            "Cbc0010I After 200 nodes, 45 on tree, 4000 best solution, best possible 3520"
-                .to_string(),
-            "Cbc0010I After 400 nodes, 30 on tree, 3850 best solution, best possible 3620"
+            "HiGHS: After 400 nodes, 30 on tree, 3850 best solution, best possible 3620"
                 .to_string(),
         ]);
         assert_eq!(console_buf.len(), 5);
         assert_eq!(console_buf.total_received(), 5);
-        let preview =
-            format_cbc_card_preview(&console_buf, cbc_telemetry.as_ref(), CBC_CARD_PREVIEW_LINES);
-        assert_eq!(preview.lines().count(), CBC_CARD_PREVIEW_LINES);
+        let preview = format_exact_card_preview(
+            &console_buf,
+            exact_telemetry.as_ref(),
+            EXACT_CARD_PREVIEW_LINES,
+        );
+        assert_eq!(preview.lines().count(), EXACT_CARD_PREVIEW_LINES);
         assert!(preview.starts_with("Presolve 1200"));
         assert!(preview.contains("After 400 nodes"));
 
-        // Valid CoinCBC dual bounds arrive monotonically.
+        // Valid HiGHS dual bounds arrive monotonically.
         series.push_dual(1_200, 3_400.0);
         series.push_dual(3_000, 3_520.0);
         series.push_dual(5_000, 3_620.0);
@@ -3417,7 +3340,7 @@ mod tests {
                 },
                 source: IncumbentSource::HeuristicWorker(0),
             };
-            let origin = CandidateOrigin::from_incumbent_source(inc.source, ExactBackend::CoinCbc);
+            let origin = CandidateOrigin::from_incumbent_source(inc.source);
             store.upsert_global_best(inc, Colloscope::default(), bd, t_ms, origin);
             incumbent_count += 1;
             if leader_worker_id != 0 {
@@ -3433,9 +3356,9 @@ mod tests {
             CandidateOrigin::HeuristicWorker(0)
         );
 
-        // --- Phase 5: CoinCBC incumbent + Global vs Local scale clipping & tooltips ---
-        let bd_cbc = make_breakdown(1_900.0, 1_300.0, 500.0);
-        let inc_cbc = IncumbentSolution {
+        // --- Phase 5: HiGHS incumbent + Global vs Local scale clipping & tooltips ---
+        let bd_exact = make_breakdown(1_900.0, 1_300.0, 500.0);
+        let inc_exact = IncumbentSolution {
             base_values: make_base_values(),
             objective: 3_700.0,
             stats: SolverStats {
@@ -3448,22 +3371,18 @@ mod tests {
             source: IncumbentSource::ExternalExact,
         };
         store.upsert_global_best(
-            inc_cbc,
+            inc_exact,
             Colloscope::default(),
-            bd_cbc,
+            bd_exact,
             6_000,
-            CandidateOrigin::from_incumbent_source(
-                IncumbentSource::ExternalExact,
-                ExactBackend::CoinCbc,
-            ),
+            CandidateOrigin::from_incumbent_source(IncumbentSource::ExternalExact),
         );
         incumbent_count += 1;
         series.push_primal(6_000, 3_700.0);
         series.push_dual(6_000, 3_650.0);
         series.set_elapsed_ms(7_000);
 
-        cbc_telemetry = Some(ExactTelemetry {
-            backend: ExactBackend::CoinCbc,
+        exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::Running,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
@@ -3478,13 +3397,13 @@ mod tests {
             elapsed_ms: 6_000,
             status_detail: None,
         });
-        let running_cbc = format_cbc_metrics(cbc_telemetry.as_ref(), Some(3_700.0));
-        assert_eq!(running_cbc.live_injections, "2");
-        assert_eq!(running_cbc.cbc_solutions, "1 reçue / 1 retenue");
-        assert_eq!(running_cbc.dual_bound, "3\u{202f}650,0");
+        let running_exact = format_exact_metrics(exact_telemetry.as_ref(), Some(3_700.0));
+        assert_eq!(running_exact.live_injections, "2");
+        assert_eq!(running_exact.exact_solutions, "1 reçue / 1 retenue");
+        assert_eq!(running_exact.dual_bound, "3\u{202f}650,0");
         assert_eq!(
             format_candidate_header(store.selected(), &phase),
-            "Meilleure solution · 3\u{202f}700,0 · CoinCBC"
+            "Meilleure solution · 3\u{202f}700,0 · HiGHS"
         );
 
         let global_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Global)
@@ -3540,8 +3459,7 @@ mod tests {
         assert!(tip_running.contains("écart"));
 
         // --- Phase 6: Terminal Done + Optimal with 0,0 % gap ---
-        cbc_telemetry = Some(ExactTelemetry {
-            backend: ExactBackend::CoinCbc,
+        exact_telemetry = Some(ExactTelemetry {
             phase: ExactPhase::Done,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
@@ -3560,9 +3478,9 @@ mod tests {
         series.mark_optimal(8_000);
         series.set_finished(true);
 
-        let done_cbc = format_cbc_metrics(cbc_telemetry.as_ref(), Some(3_700.0));
-        assert_eq!(done_cbc.phase_label, "Terminé");
-        assert_eq!(done_cbc.gap, "0,0 %");
+        let done_exact = format_exact_metrics(exact_telemetry.as_ref(), Some(3_700.0));
+        assert_eq!(done_exact.phase_label, "Terminé");
+        assert_eq!(done_exact.gap, "0,0 %");
         assert_eq!(format_status_kpi(&phase, true), "Optimal prouvé");
         assert_eq!(status_icon(&phase, true), StatusIcon::Success);
         assert_eq!(
@@ -3594,7 +3512,7 @@ mod tests {
     }
 
     #[test]
-    fn run_worker_portfolio_on_hogwarts_emits_multi_worker_final_snapshots_and_zero_cbc() {
+    fn run_worker_portfolio_on_hogwarts_emits_multi_worker_final_snapshots_and_zero_exact() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
@@ -3612,21 +3530,12 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(
-                config,
-                options,
-                params,
-                colloscope,
-                EngineExe::Current,
-                1,
-                cancel,
-                tx,
-            );
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
         });
 
         let mut saw_ready = false;
         let mut decoded_incumbents = 0usize;
-        let mut cbc_events = 0usize;
+        let mut exact_events = 0usize;
         let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
@@ -3652,8 +3561,8 @@ mod tests {
                     assert!(matches!(origin, CandidateOrigin::HeuristicWorker(0 | 1)));
                     decoded_incumbents += 1;
                 }
-                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {
-                    cbc_events += 1;
+                WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {
+                    exact_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
@@ -3671,7 +3580,7 @@ mod tests {
         handle.join().expect("worker thread should not panic");
 
         assert!(saw_ready, "expected Ready message");
-        assert_eq!(cbc_events, 0, "HeuristicOnly must emit 0 CBC events");
+        assert_eq!(exact_events, 0, "HeuristicOnly must emit 0 exact events");
         assert!(decoded_incumbents >= 1);
         let (outcome, final_snapshots) = finished.expect("expected Finished message");
         assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
@@ -3699,7 +3608,6 @@ mod tests {
             options,
             inner.params,
             inner.colloscope,
-            EngineExe::Current,
             1,
             cancel,
             tx,
@@ -3731,16 +3639,7 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(
-                config,
-                options,
-                params,
-                colloscope,
-                EngineExe::Current,
-                1,
-                worker_cancel,
-                tx,
-            );
+            run_worker(config, options, params, colloscope, 1, worker_cancel, tx);
         });
 
         let mut cancelled = false;
@@ -3753,7 +3652,7 @@ mod tests {
                         cancelled = true;
                     }
                 }
-                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {}
+                WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {}
                 WorkerMsg::Finished { outcome, .. } => {
                     saw_finished = true;
                     assert_eq!(outcome.status, SolveStatus::Stopped);
@@ -3783,11 +3682,6 @@ mod tests {
             fixed_seed: Some(42),
         };
 
-        // Nonexistent EngineExe proves HiGHS runs strictly in-process without spawning a subprocess.
-        let bogus_engine = EngineExe::Explicit(PathBuf::from(
-            "/nonexistent/collomatique-engine-must-never-be-spawned-for-highs",
-        ));
-
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
@@ -3795,16 +3689,7 @@ mod tests {
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
         let handle = std::thread::spawn(move || {
-            run_worker(
-                config,
-                options,
-                params,
-                colloscope,
-                bogus_engine,
-                1,
-                worker_cancel,
-                tx,
-            );
+            run_worker(config, options, params, colloscope, 1, worker_cancel, tx);
         });
 
         let mut saw_ready = false;
@@ -3839,10 +3724,6 @@ mod tests {
                     found_at_ms,
                 } => {
                     assert!(saw_ready, "Incumbent must follow Ready");
-                    assert!(
-                        !matches!(origin, CandidateOrigin::Exact(ExactBackend::CoinCbc)),
-                        "HiGHS hybrid run must never attribute incumbents to CoinCBC"
-                    );
                     saw_incumbent = true;
                     store.upsert_global_best(
                         *solution,
@@ -3852,16 +3733,11 @@ mod tests {
                         origin,
                     );
                 }
-                WorkerMsg::CbcStatus(telemetry) => {
-                    assert_eq!(
-                        telemetry.backend,
-                        ExactBackend::Highs,
-                        "every ExactStatus in a HiGHS run must report ExactBackend::Highs"
-                    );
+                WorkerMsg::ExactStatus(telemetry) => {
                     exact_phases.push(telemetry.phase);
                     latest_exact_telemetry = Some(*telemetry);
                 }
-                WorkerMsg::CbcLogBatch(lines) => {
+                WorkerMsg::ExactLogBatch(lines) => {
                     console_buf.push_batch(lines);
                 }
                 WorkerMsg::Finished { outcome, .. } => {
@@ -3906,49 +3782,37 @@ mod tests {
         );
         assert!(outcome.best_solution.is_some());
 
-        // Dynamic UI labels and summaries for HiGHS must contain "HiGHS" and zero "CoinCBC" leaks.
+        // UI labels and summaries for HiGHS.
         let coop_cfg = options.to_cooperative_config(0);
         let slot_plan = coop_cfg.resolve_slots();
         assert_eq!(slot_plan, options.resolve_slots(8));
-        let mode_summary =
-            format_engine_mode_summary(coop_cfg.engine_mode, coop_cfg.exact_backend, slot_plan);
+        let mode_summary = format_engine_mode_summary(coop_cfg.engine_mode, slot_plan);
         assert_eq!(mode_summary, "Hybride (1 IR + HiGHS)");
-        assert!(!mode_summary.contains("CoinCBC"));
 
-        let labels = ExactUiLabels::for_backend(ExactBackend::Highs);
+        let labels = ExactUiLabels::HIGHS;
         assert_eq!(labels.tab_title, "HiGHS");
         assert_eq!(labels.card_title, "HiGHS");
-        assert!(!labels.detail_header_title.contains("CoinCBC"));
-        assert!(!labels.console_caption.contains("CoinCBC"));
 
         assert_eq!(
-            ExactUiLabels::format_detail_header(coop_cfg.exact_backend, slot_plan.exact_threads),
+            ExactUiLabels::format_detail_header(slot_plan.exact_threads),
             "Solveur exact HiGHS (intégré)"
         );
         assert_eq!(
-            ExactUiLabels::format_card_title(coop_cfg.exact_backend, slot_plan.exact_threads),
+            ExactUiLabels::format_card_title(slot_plan.exact_threads),
             "HiGHS"
         );
         assert_eq!(
-            ExactUiLabels::format_detail_header(ExactBackend::Highs, 4),
+            ExactUiLabels::format_detail_header(4),
             "Solveur exact HiGHS (intégré · 4 fils)"
         );
-        assert_eq!(
-            ExactUiLabels::format_card_title(ExactBackend::Highs, 4),
-            "HiGHS (4 fils)"
-        );
+        assert_eq!(ExactUiLabels::format_card_title(4), "HiGHS (4 fils)");
 
-        let highs_origin = CandidateOrigin::from_incumbent_source(
-            IncumbentSource::ExternalExact,
-            ExactBackend::Highs,
-        );
+        let highs_origin = CandidateOrigin::from_incumbent_source(IncumbentSource::ExternalExact);
         assert_eq!(highs_origin.short_label(), "HiGHS");
 
         let tel = latest_exact_telemetry.expect("expected ExactTelemetry from HiGHS");
-        assert_eq!(tel.backend, ExactBackend::Highs);
-        let preview = format_cbc_card_preview(&console_buf, Some(&tel), CBC_CARD_PREVIEW_LINES);
+        let preview = format_exact_card_preview(&console_buf, Some(&tel), EXACT_CARD_PREVIEW_LINES);
         assert!(!preview.is_empty());
-        assert!(!preview.contains("CoinCBC"));
         assert!(store.selected().is_some());
     }
 
