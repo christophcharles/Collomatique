@@ -26,7 +26,7 @@ pub use errors::{
     BaseVarError, BuildError, DescError, DuplicateExtra, EvalError, IlpLoweringError,
     InvalidObjectiveWeight, ObjectifyError, SpecializeError,
 };
-pub use eval::{CompiledEvaluator, EvalScratch};
+pub use eval::{CompiledEvaluator, EvalScratch, ObjectiveAxisMap};
 pub use ilp::{
     IlpColumnMap, IlpConstraintSource, IlpVar, lower_to_ilp_problem, lower_to_ilp_problem_with_desc,
 };

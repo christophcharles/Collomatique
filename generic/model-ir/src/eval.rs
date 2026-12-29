@@ -51,6 +51,95 @@ impl EvalScratch {
     }
 }
 
+/// Dense precompiled mapping from each [`ObjectiveTerm`] index of an [`IrModel`] /
+/// [`CompiledEvaluator`] to a compact macro-axis index `0..num_axes` (or `None` if
+/// ignored or zero-weighted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectiveAxisMap {
+    num_axes: usize,
+    /// Parallel to `objectives`: `Some(axis_idx)` with `axis_idx < num_axes`, or `None`.
+    term_axes: Vec<Option<usize>>,
+    /// `active_axes[a] == true` iff at least one non-zero-weight objective term maps to `a`.
+    active_axes: Vec<bool>,
+    num_active_axes: usize,
+}
+
+impl ObjectiveAxisMap {
+    /// Compile a dense axis mapping from a slice of objective terms.
+    ///
+    /// Terms whose weight is zero (`term.weight.is_zero()`) always map to `None` and
+    /// never activate an axis. Any axis index returned by `tag_to_axis` that is out of
+    /// bounds (`ax >= num_axes`) is cleanly treated as `None` without panicking.
+    pub fn from_objectives<O>(
+        objectives: &[ObjectiveTerm<O>],
+        num_axes: usize,
+        mut tag_to_axis: impl FnMut(&O) -> Option<usize>,
+    ) -> Self {
+        let mut term_axes = Vec::with_capacity(objectives.len());
+        let mut active_axes = vec![false; num_axes];
+        for term in objectives {
+            if term.weight.is_zero() {
+                term_axes.push(None);
+                continue;
+            }
+            match tag_to_axis(&term.tag) {
+                Some(ax) if ax < num_axes => {
+                    term_axes.push(Some(ax));
+                    active_axes[ax] = true;
+                }
+                _ => {
+                    term_axes.push(None);
+                }
+            }
+        }
+        let num_active_axes = active_axes.iter().filter(|&&a| a).count();
+        Self {
+            num_axes,
+            term_axes,
+            active_axes,
+            num_active_axes,
+        }
+    }
+
+    /// Total number of macro-axes in this map.
+    #[inline]
+    pub fn num_axes(&self) -> usize {
+        self.num_axes
+    }
+
+    /// Number of objective terms this map was compiled for.
+    #[inline]
+    pub fn num_objectives(&self) -> usize {
+        self.term_axes.len()
+    }
+
+    /// Slice of length [`Self::num_axes`] where `active_axes()[a]` is `true` iff at least
+    /// one non-zero-weight objective term maps to axis `a`.
+    #[inline]
+    pub fn active_axes(&self) -> &[bool] {
+        &self.active_axes
+    }
+
+    /// Count of active axes.
+    #[inline]
+    pub fn num_active_axes(&self) -> usize {
+        self.num_active_axes
+    }
+
+    /// Return `true` iff `axis < num_axes` and at least one non-zero-weight objective term
+    /// maps to `axis`.
+    #[inline]
+    pub fn is_axis_active(&self, axis: usize) -> bool {
+        self.active_axes.get(axis).copied().unwrap_or(false)
+    }
+
+    /// Dense slice parallel to `objectives` mapping each term index to `Some(axis_idx)` or `None`.
+    #[inline]
+    pub fn term_axes(&self) -> &[Option<usize>] {
+        &self.term_axes
+    }
+}
+
 /// Compiled programmatic evaluator for an [`IrModel`].
 ///
 /// Evaluates the extra DAG in topological order using exact integer arithmetic (`i128`
@@ -191,6 +280,16 @@ impl<B: Hash + Eq, C, O> CompiledEvaluator<B, C, O> {
     #[inline]
     pub fn objectives(&self) -> &[ObjectiveTerm<O>] {
         &self.objectives
+    }
+
+    /// Compile a dense [`ObjectiveAxisMap`] mapping each objective term's tag to an axis
+    /// index in `0..num_axes`.
+    pub fn compile_axis_map(
+        &self,
+        num_axes: usize,
+        tag_to_axis: impl FnMut(&O) -> Option<usize>,
+    ) -> ObjectiveAxisMap {
+        ObjectiveAxisMap::from_objectives(&self.objectives, num_axes, tag_to_axis)
     }
 
     // -----------------------------------------------------------------------
@@ -349,13 +448,89 @@ impl<B: Hash + Eq, C, O> CompiledEvaluator<B, C, O> {
             return Ok(0.0);
         }
         self.eval_extras_unchecked(base_values, scratch);
-        let extra_values = &scratch.extra_values;
-        let mut total = 0.0f64;
-        for term in &self.objectives {
-            let val = self.eval_lin_expr(term.expr, base_values, extra_values);
-            total += Self::eval_objective_term(term.weight, val);
+        Ok(self.eval_objectives_from_scratch(base_values, &scratch.extra_values, None, &mut []))
+    }
+
+    /// Evaluate the total objective value as `f64` while simultaneously accumulating
+    /// per-axis contributions into `axis_out` using a precompiled [`ObjectiveAxisMap`].
+    ///
+    /// Validation runs before any empty fast-path or mutation of `scratch`/`axis_out`, in
+    /// this exact order:
+    /// 1. `base_values` length and bounds ([`EvalError::WrongBaseVarCount`],
+    ///    [`EvalError::ValueOutOfBounds`]),
+    /// 2. `axis_map` objective count ([`EvalError::AxisMapObjectiveMismatch`]),
+    /// 3. `axis_out` length ([`EvalError::WrongAxisCount`]).
+    ///
+    /// On `Ok(_)`, `axis_out` is always reset to `+0.0` before accumulation (including when
+    /// the model has zero objectives). On `Err(_)`, neither `scratch` nor `axis_out` is modified.
+    pub fn eval_objective_with_axes(
+        &self,
+        base_values: &[i64],
+        axis_map: &ObjectiveAxisMap,
+        axis_out: &mut [f64],
+        scratch: &mut EvalScratch,
+    ) -> Result<f64, EvalError> {
+        self.validate_base_values(base_values)?;
+        self.validate_axis_map_and_out(axis_map, axis_out)?;
+        if self.objectives.is_empty() {
+            axis_out.fill(0.0);
+            return Ok(0.0);
         }
-        Ok(total)
+        self.eval_extras_unchecked(base_values, scratch);
+        Ok(self.eval_objectives_from_scratch(
+            base_values,
+            &scratch.extra_values,
+            Some(axis_map),
+            axis_out,
+        ))
+    }
+
+    /// Check feasibility and, if feasible, evaluate the total objective and optional per-axis
+    /// contributions in a **single** extra-DAG evaluation pass (`eval_extras_unchecked` is
+    /// called at most once).
+    ///
+    /// Validation runs before any empty fast-path or mutation of `scratch`/`axis_out`, in
+    /// this exact order:
+    /// 1. `base_values` length and bounds ([`EvalError::WrongBaseVarCount`],
+    ///    [`EvalError::ValueOutOfBounds`]),
+    /// 2. If `axis_map` is `Some`: `axis_map` objective count
+    ///    ([`EvalError::AxisMapObjectiveMismatch`]), then `axis_out` length
+    ///    ([`EvalError::WrongAxisCount`]).
+    ///
+    /// # `axis_out` contract
+    /// - When `Ok(Some(_))` is returned and `axis_map` is `Some(_)`, `axis_out` is reset to
+    ///   `+0.0` and populated with the per-axis objective sums (including when the model has
+    ///   zero objectives).
+    /// - When `axis_map` is `None`, `axis_out` is never read, written, or length-checked.
+    /// - When `Ok(None)` (infeasible) or `Err(_)` is returned, `axis_out` is left unmodified
+    ///   and must not be read by the caller as evaluation output.
+    pub fn check_and_eval_objective_with_axes(
+        &self,
+        base_values: &[i64],
+        axis_map: Option<&ObjectiveAxisMap>,
+        axis_out: &mut [f64],
+        scratch: &mut EvalScratch,
+    ) -> Result<Option<f64>, EvalError> {
+        self.validate_base_values(base_values)?;
+        if let Some(map) = axis_map {
+            self.validate_axis_map_and_out(map, axis_out)?;
+        }
+        if self.constraints.is_empty() && self.objectives.is_empty() {
+            if axis_map.is_some() {
+                axis_out.fill(0.0);
+            }
+            return Ok(Some(0.0));
+        }
+        self.eval_extras_unchecked(base_values, scratch);
+        let extra_values = &scratch.extra_values;
+        for (expr, _) in &self.constraints {
+            if !self.eval_constraint(*expr, base_values, extra_values) {
+                return Ok(None);
+            }
+        }
+        let total =
+            self.eval_objectives_from_scratch(base_values, extra_values, axis_map, axis_out);
+        Ok(Some(total))
     }
 
     /// Evaluate the objective decomposed by tag `O`.
@@ -420,6 +595,60 @@ impl<B: Hash + Eq, C, O> CompiledEvaluator<B, C, O> {
             }
         }
         Ok(())
+    }
+
+    fn validate_axis_map_and_out(
+        &self,
+        axis_map: &ObjectiveAxisMap,
+        axis_out: &[f64],
+    ) -> Result<(), EvalError> {
+        if axis_map.num_objectives() != self.objectives.len() {
+            return Err(EvalError::AxisMapObjectiveMismatch {
+                expected: axis_map.num_objectives(),
+                got: self.objectives.len(),
+            });
+        }
+        if axis_out.len() != axis_map.num_axes() {
+            return Err(EvalError::WrongAxisCount {
+                expected: axis_map.num_axes(),
+                got: axis_out.len(),
+            });
+        }
+        Ok(())
+    }
+
+    fn eval_objectives_from_scratch(
+        &self,
+        base_values: &[i64],
+        extra_values: &[i64],
+        axis_map: Option<&ObjectiveAxisMap>,
+        axis_out: &mut [f64],
+    ) -> f64 {
+        if axis_map.is_some() {
+            axis_out.fill(0.0);
+        }
+        if self.objectives.is_empty() {
+            return 0.0;
+        }
+        if let Some(map) = axis_map {
+            let mut total = 0.0f64;
+            for (term, &maybe_ax) in self.objectives.iter().zip(map.term_axes.iter()) {
+                let val = self.eval_lin_expr(term.expr, base_values, extra_values);
+                let contrib = Self::eval_objective_term(term.weight, val);
+                total += contrib;
+                if let Some(ax) = maybe_ax {
+                    axis_out[ax] += contrib;
+                }
+            }
+            total
+        } else {
+            let mut total = 0.0f64;
+            for term in &self.objectives {
+                let val = self.eval_lin_expr(term.expr, base_values, extra_values);
+                total += Self::eval_objective_term(term.weight, val);
+            }
+            total
+        }
     }
 
     fn eval_extras_unchecked(&self, base_values: &[i64], scratch: &mut EvalScratch) {
@@ -584,5 +813,15 @@ impl<B: Hash + Eq, E: Hash + Eq, C, O> IrModel<B, E, C, O> {
     /// Consume this model and compile a reusable [`CompiledEvaluator`] without cloning.
     pub fn into_evaluator(self) -> CompiledEvaluator<B, C, O> {
         CompiledEvaluator::from_owned_model(self)
+    }
+
+    /// Compile a dense [`ObjectiveAxisMap`] mapping each objective term's tag to an axis
+    /// index in `0..num_axes` without needing to compile a full [`CompiledEvaluator`].
+    pub fn compile_axis_map(
+        &self,
+        num_axes: usize,
+        tag_to_axis: impl FnMut(&O) -> Option<usize>,
+    ) -> ObjectiveAxisMap {
+        ObjectiveAxisMap::from_objectives(&self.objectives, num_axes, tag_to_axis)
     }
 }

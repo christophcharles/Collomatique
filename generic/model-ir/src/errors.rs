@@ -81,6 +81,10 @@ pub enum EvalError {
     },
     #[error("invalid constraint id {0:?}")]
     InvalidConstraintId(ConstraintId),
+    #[error("expected {expected} objective axes, got {got}")]
+    WrongAxisCount { expected: usize, got: usize },
+    #[error("axis map was compiled for {expected} objectives, but evaluator has {got}")]
+    AxisMapObjectiveMismatch { expected: usize, got: usize },
 }
 
 /// Error returned when lowering an [`crate::IrModel`] to an ILP problem or model.

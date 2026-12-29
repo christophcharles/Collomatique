@@ -64,6 +64,7 @@ fn send_and_sync_assertions() {
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send_sync::<EvalScratch>();
+    assert_send_sync::<ObjectiveAxisMap>();
     assert_send_sync::<CompiledEvaluator<u32, u32>>();
     assert_send_sync::<CompiledEvaluator<String, TestDesc, ObjTag>>();
 }
@@ -1344,4 +1345,730 @@ fn consistency_oracle_against_specialize() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 11. ObjectiveAxisMap & single-pass multi-axis evaluation (Plan 8.1)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AxisTestTag {
+    Axis0A,
+    Axis0B,
+    Axis1ZeroOnly,
+    Axis2,
+    Unmapped,
+    OutOfBoundsExact,
+    OutOfBoundsMax,
+}
+
+fn axis_test_mapper(tag: &AxisTestTag) -> Option<usize> {
+    match tag {
+        AxisTestTag::Axis0A | AxisTestTag::Axis0B => Some(0),
+        AxisTestTag::Axis1ZeroOnly => Some(1),
+        AxisTestTag::Axis2 => Some(2),
+        AxisTestTag::Unmapped => None,
+        AxisTestTag::OutOfBoundsExact => Some(4),
+        AxisTestTag::OutOfBoundsMax => Some(usize::MAX),
+    }
+}
+
+fn assert_slice_bits_eq(actual: &[f64], expected: &[f64]) {
+    assert_eq!(actual.len(), expected.len());
+    for (idx, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            a.to_bits(),
+            e.to_bits(),
+            "bit mismatch at index {idx}: actual={a:?} ({:#018x}), expected={e:?} ({:#018x})",
+            a.to_bits(),
+            e.to_bits()
+        );
+    }
+}
+
+#[test]
+fn objective_axis_map_construction_and_accessors() {
+    let mut b: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: -5, max: 5 })
+        .unwrap();
+    let ex = b.var_expr(x);
+
+    // Term 0: Axis0A, non-zero weight -> Some(0)
+    b.add_objective_tagged(ObjectiveWeight::integer(2), ex, AxisTestTag::Axis0A);
+    // Term 1: Axis1ZeroOnly, ZERO weight -> None (must NOT activate axis 1)
+    b.add_objective_tagged(ObjectiveWeight::ZERO, ex, AxisTestTag::Axis1ZeroOnly);
+    // Term 2: Axis0B, non-zero weight -> Some(0)
+    b.add_objective_tagged(
+        ObjectiveWeight::new(-3, 4).unwrap(),
+        ex,
+        AxisTestTag::Axis0B,
+    );
+    // Term 3: Unmapped, non-zero weight -> None
+    b.add_objective_tagged(ObjectiveWeight::integer(5), ex, AxisTestTag::Unmapped);
+    // Term 4: Out-of-bounds (== num_axes), non-zero weight -> None (no panic even in debug)
+    b.add_objective_tagged(
+        ObjectiveWeight::integer(7),
+        ex,
+        AxisTestTag::OutOfBoundsExact,
+    );
+    // Term 5: Out-of-bounds (usize::MAX), non-zero weight -> None (no panic even in debug)
+    b.add_objective_tagged(
+        ObjectiveWeight::integer(11),
+        ex,
+        AxisTestTag::OutOfBoundsMax,
+    );
+    // Term 6: Axis2, non-zero weight -> Some(2)
+    b.add_objective_tagged(ObjectiveWeight::new(1, 3).unwrap(), ex, AxisTestTag::Axis2);
+    // Term 7: Axis0A, ZERO weight -> None
+    b.add_objective_tagged(ObjectiveWeight::ZERO, ex, AxisTestTag::Axis0A);
+
+    let model = b.build().unwrap();
+    let eval = model.compile_evaluator();
+
+    let map_from_slice = ObjectiveAxisMap::from_objectives(model.objectives(), 4, axis_test_mapper);
+    let map_from_model = model.compile_axis_map(4, axis_test_mapper);
+    let map_from_eval = eval.compile_axis_map(4, axis_test_mapper);
+
+    assert_eq!(map_from_slice, map_from_model);
+    assert_eq!(map_from_slice, map_from_eval);
+
+    assert_eq!(map_from_slice.num_axes(), 4);
+    assert_eq!(map_from_slice.num_objectives(), 8);
+    assert_eq!(map_from_slice.active_axes(), &[true, false, true, false]);
+    assert_eq!(map_from_slice.num_active_axes(), 2);
+    assert!(map_from_slice.is_axis_active(0));
+    assert!(!map_from_slice.is_axis_active(1));
+    assert!(map_from_slice.is_axis_active(2));
+    assert!(!map_from_slice.is_axis_active(3));
+    assert!(!map_from_slice.is_axis_active(4));
+    assert!(!map_from_slice.is_axis_active(usize::MAX));
+    assert_eq!(
+        map_from_slice.term_axes(),
+        &[Some(0), None, Some(0), None, None, None, Some(2), None,]
+    );
+
+    // num_axes == 0: every returned Some(ax) is out of bounds -> cleanly mapped to None.
+    let zero_axis_map = model.compile_axis_map(0, axis_test_mapper);
+    assert_eq!(zero_axis_map.num_axes(), 0);
+    assert_eq!(zero_axis_map.num_objectives(), 8);
+    assert!(zero_axis_map.active_axes().is_empty());
+    assert_eq!(zero_axis_map.num_active_axes(), 0);
+    assert!(!zero_axis_map.is_axis_active(0));
+    assert_eq!(zero_axis_map.term_axes(), &[None; 8]);
+
+    // Empty objectives slice.
+    let empty_map = ObjectiveAxisMap::from_objectives::<AxisTestTag>(&[], 3, axis_test_mapper);
+    assert_eq!(empty_map.num_axes(), 3);
+    assert_eq!(empty_map.num_objectives(), 0);
+    assert_eq!(empty_map.active_axes(), &[false, false, false]);
+    assert_eq!(empty_map.num_active_axes(), 0);
+    assert!(empty_map.term_axes().is_empty());
+}
+
+#[test]
+fn eval_with_axes_bit_exact_and_by_tag_agreement() {
+    let mut b: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: -4, max: 4 })
+        .unwrap();
+    let y = b
+        .declare_base_var("y", VarKind::Int { min: -4, max: 4 })
+        .unwrap();
+    let flag = b.declare_base_var("flag", VarKind::Bool).unwrap();
+
+    let ex = b.var_expr(x);
+    let ey = b.var_expr(y);
+    let diff = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
+    let e_abs = b.define_extra("abs_diff", ExtraDef::Abs(diff)).unwrap();
+    let mz_expr = b.lin_expr([(x.into(), 1), (y.into(), 1)], -1);
+    let e_mz = b
+        .define_extra("mz_sum", ExtraDef::MaxZero(mz_expr))
+        .unwrap();
+    let e_abs_ref = b.var_expr(e_abs);
+    let e_mz_ref = b.var_expr(e_mz);
+    let e_flag_ref = b.var_expr(flag);
+
+    // Constraints: x + y <= 3, and flag == 1 => |x - y| <= 3
+    let sum_xy = b.lin_expr([(x.into(), 1), (y.into(), 1)], 0);
+    b.add_linear_constraint(LinPred::leq(sum_xy, 3), "sum_cap");
+    b.add_implies_constraint(
+        BoolLit::Pos(flag.into()),
+        LinPred::leq(e_abs_ref, 3),
+        "diff_cap",
+    );
+
+    // Objectives across mapped axes, inactive axis (zero weight), unmapped, and OOB:
+    b.add_objective_tagged(
+        ObjectiveWeight::new(1, 3).unwrap(),
+        e_abs_ref,
+        AxisTestTag::Axis0A,
+    );
+    b.add_objective_tagged(
+        ObjectiveWeight::new(-5, 7).unwrap(),
+        ey,
+        AxisTestTag::Axis0B,
+    );
+    b.add_objective_tagged(ObjectiveWeight::integer(2), e_mz_ref, AxisTestTag::Axis0A);
+    b.add_objective_tagged(ObjectiveWeight::ZERO, ex, AxisTestTag::Axis1ZeroOnly);
+    b.add_objective_tagged(
+        ObjectiveWeight::new(3, 5).unwrap(),
+        e_flag_ref,
+        AxisTestTag::Axis2,
+    );
+    b.add_objective_tagged(ObjectiveWeight::new(-2, 3).unwrap(), ex, AxisTestTag::Axis2);
+    b.add_objective_tagged(
+        ObjectiveWeight::new(7, 4).unwrap(),
+        ex,
+        AxisTestTag::Unmapped,
+    );
+    b.add_objective_tagged(
+        ObjectiveWeight::new(5, 6).unwrap(),
+        e_abs_ref,
+        AxisTestTag::OutOfBoundsExact,
+    );
+    b.add_objective_tagged(
+        ObjectiveWeight::integer(-3),
+        e_flag_ref,
+        AxisTestTag::OutOfBoundsMax,
+    );
+
+    let model = b.build().unwrap();
+    let eval = model.compile_evaluator();
+    let axis_map = eval.compile_axis_map(4, axis_test_mapper);
+    assert_eq!(axis_map.active_axes(), &[true, false, true, false]);
+
+    let mut s_ref = eval.new_scratch();
+    let mut s_axes = eval.new_scratch();
+    let mut s_check = eval.new_scratch();
+    let mut s_none = eval.new_scratch();
+
+    let mut seen_feasible = 0usize;
+    let mut seen_infeasible = 0usize;
+
+    for xv in -4..=4 {
+        for yv in -4..=4 {
+            for fv in 0..=1 {
+                let vals = [xv, yv, fv];
+                let ref_feasible = eval.is_feasible(&vals, &mut s_ref).unwrap();
+                let ref_obj = eval.eval_objective(&vals, &mut s_ref).unwrap();
+                let ref_by_tag = eval.eval_objective_by_tag(&vals, &mut s_ref).unwrap();
+
+                let mut axes_only = [f64::NAN; 4];
+                let obj_with_axes = eval
+                    .eval_objective_with_axes(&vals, &axis_map, &mut axes_only, &mut s_axes)
+                    .unwrap();
+                // Bit-for-bit agreement with eval_objective.
+                assert_eq!(obj_with_axes.to_bits(), ref_obj.to_bits());
+
+                // Inactive axes must remain exact +0.0.
+                assert_pos_zero(axes_only[1]);
+                assert_pos_zero(axes_only[3]);
+
+                // Agreement with eval_objective_by_tag aggregated by axis (< 1e-12).
+                let mut expected_axes = [0.0f64; 4];
+                let mut expected_excluded = 0.0f64;
+                for (tag, &val) in &ref_by_tag {
+                    match axis_test_mapper(tag) {
+                        Some(ax) if ax < 4 => expected_axes[ax] += val,
+                        _ => expected_excluded += val,
+                    }
+                }
+                for a in 0..4 {
+                    assert!(
+                        (axes_only[a] - expected_axes[a]).abs() < 1e-12,
+                        "axis {a} mismatch at {vals:?}: got {} vs expected {}",
+                        axes_only[a],
+                        expected_axes[a]
+                    );
+                }
+                // Unmapped & OOB terms are included in total only, not in axis_out.
+                let axes_sum: f64 = axes_only.iter().sum();
+                assert!(
+                    (obj_with_axes - (axes_sum + expected_excluded)).abs() < 1e-12,
+                    "total decomposition mismatch at {vals:?}: total={obj_with_axes}, axes_sum={axes_sum}, excluded={expected_excluded}"
+                );
+
+                // check_and_eval_objective_with_axes with Some(&axis_map).
+                let sentinel = [f64::NAN, -13.5, f64::INFINITY, 42.0];
+                let mut axes_check = sentinel;
+                let check_res = eval
+                    .check_and_eval_objective_with_axes(
+                        &vals,
+                        Some(&axis_map),
+                        &mut axes_check,
+                        &mut s_check,
+                    )
+                    .unwrap();
+
+                // check_and_eval_objective_with_axes with None must leave axis_out untouched.
+                let mut untouched_none = sentinel;
+                let none_res = eval
+                    .check_and_eval_objective_with_axes(
+                        &vals,
+                        None,
+                        &mut untouched_none,
+                        &mut s_none,
+                    )
+                    .unwrap();
+                assert_slice_bits_eq(&untouched_none, &sentinel);
+
+                if ref_feasible {
+                    seen_feasible += 1;
+                    let c_obj = check_res.expect("feasible must return Some");
+                    let n_obj = none_res.expect("feasible must return Some");
+                    assert_eq!(c_obj.to_bits(), ref_obj.to_bits());
+                    assert_eq!(n_obj.to_bits(), ref_obj.to_bits());
+                    assert_slice_bits_eq(&axes_check, &axes_only);
+                } else {
+                    seen_infeasible += 1;
+                    assert_eq!(check_res, None);
+                    assert_eq!(none_res, None);
+                    // On infeasible, axis_out must not be modified.
+                    assert_slice_bits_eq(&axes_check, &sentinel);
+                }
+            }
+        }
+    }
+
+    assert!(seen_feasible > 0);
+    assert!(seen_infeasible > 0);
+
+    // Cancelling terms on an axis yield +0.0 (never -0.0).
+    let mut b_cancel: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let z = b_cancel
+        .declare_base_var("z", VarKind::Int { min: -5, max: 5 })
+        .unwrap();
+    let ez = b_cancel.var_expr(z);
+    b_cancel.add_objective_tagged(ObjectiveWeight::integer(4), ez, AxisTestTag::Axis0A);
+    b_cancel.add_objective_tagged(ObjectiveWeight::integer(-4), ez, AxisTestTag::Axis0B);
+    let eval_cancel = b_cancel.build().unwrap().into_evaluator();
+    let map_cancel = eval_cancel.compile_axis_map(2, axis_test_mapper);
+    let mut s_cancel = eval_cancel.new_scratch();
+    let mut out_cancel = [f64::NAN, -0.0];
+    let tot = eval_cancel
+        .check_and_eval_objective_with_axes(&[3], Some(&map_cancel), &mut out_cancel, &mut s_cancel)
+        .unwrap()
+        .unwrap();
+    assert_pos_zero(tot);
+    assert_pos_zero(out_cancel[0]);
+    assert_pos_zero(out_cancel[1]);
+}
+
+#[test]
+fn eval_with_axes_dirty_and_nan_axis_out_contract() {
+    // 1. Model with both constraints and objectives.
+    let mut b: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: 0, max: 10 })
+        .unwrap();
+    let ex = b.var_expr(x);
+    b.add_linear_constraint(LinPred::leq(ex, 5), "x_leq_5");
+    b.add_objective_tagged(ObjectiveWeight::integer(3), ex, AxisTestTag::Axis0A);
+    b.add_objective_tagged(ObjectiveWeight::ZERO, ex, AxisTestTag::Axis1ZeroOnly);
+    let eval = b.build().unwrap().into_evaluator();
+    let axis_map = eval.compile_axis_map(4, axis_test_mapper);
+    let mut scratch = eval.new_scratch();
+
+    // eval_objective_with_axes resets NaN/Inf/-0.0/dirty values.
+    let mut axis_out = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0];
+    let obj = eval
+        .eval_objective_with_axes(&[4], &axis_map, &mut axis_out, &mut scratch)
+        .unwrap();
+    assert_eq!(obj, 12.0);
+    assert_eq!(axis_out[0], 12.0);
+    assert_pos_zero(axis_out[1]);
+    assert_pos_zero(axis_out[2]);
+    assert_pos_zero(axis_out[3]);
+
+    // check_and_eval_objective_with_axes resets dirty/NaN/Inf on feasible Ok(Some(_)).
+    axis_out = [f64::NAN, -99.0, f64::INFINITY, f64::NEG_INFINITY];
+    let res_ok = eval
+        .check_and_eval_objective_with_axes(&[2], Some(&axis_map), &mut axis_out, &mut scratch)
+        .unwrap();
+    assert_eq!(res_ok, Some(6.0));
+    assert_eq!(axis_out[0], 6.0);
+    assert_pos_zero(axis_out[1]);
+    assert_pos_zero(axis_out[2]);
+    assert_pos_zero(axis_out[3]);
+
+    // check_and_eval_objective_with_axes leaves dirty/NaN/Inf untouched on infeasible Ok(None).
+    let dirty_sentinel = [f64::NAN, 123.5, f64::NEG_INFINITY, -0.0];
+    axis_out = dirty_sentinel;
+    let res_inf = eval
+        .check_and_eval_objective_with_axes(&[8], Some(&axis_map), &mut axis_out, &mut scratch)
+        .unwrap();
+    assert_eq!(res_inf, None);
+    assert_slice_bits_eq(&axis_out, &dirty_sentinel);
+
+    // 2. Zero-objective, zero-constraint model (empty fast-path).
+    let mut b_empty: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let _u = b_empty.declare_base_var("u", VarKind::Bool).unwrap();
+    let eval_empty = b_empty.build().unwrap().into_evaluator();
+    let map_empty = eval_empty.compile_axis_map(3, axis_test_mapper);
+    let mut s_empty = eval_empty.new_scratch();
+
+    let mut out_empty = [f64::NAN, f64::INFINITY, -42.0];
+    let v1 = eval_empty
+        .eval_objective_with_axes(&[1], &map_empty, &mut out_empty, &mut s_empty)
+        .unwrap();
+    assert_pos_zero(v1);
+    for &v in &out_empty {
+        assert_pos_zero(v);
+    }
+
+    out_empty = [f64::NAN, f64::NEG_INFINITY, -0.0];
+    let v2 = eval_empty
+        .check_and_eval_objective_with_axes(&[0], Some(&map_empty), &mut out_empty, &mut s_empty)
+        .unwrap()
+        .unwrap();
+    assert_pos_zero(v2);
+    for &v in &out_empty {
+        assert_pos_zero(v);
+    }
+
+    // With axis_map = None on empty model, axis_out is untouched.
+    let sentinel_empty = [f64::NAN, 7.25];
+    let mut out_none = sentinel_empty;
+    let v3 = eval_empty
+        .check_and_eval_objective_with_axes(&[1], None, &mut out_none, &mut s_empty)
+        .unwrap()
+        .unwrap();
+    assert_pos_zero(v3);
+    assert_slice_bits_eq(&out_none, &sentinel_empty);
+
+    // 3. Zero-objective model WITH constraints (e.g. CheckerOnly).
+    let mut b_chk: IrBuilder<&str, &str, &str, AxisTestTag> =
+        IrBuilder::with_mode(BuildMode::CheckerOnly);
+    let k = b_chk
+        .declare_base_var("k", VarKind::Int { min: 0, max: 5 })
+        .unwrap();
+    let ek = b_chk.var_expr(k);
+    b_chk.add_linear_constraint(LinPred::leq(ek, 2), "k_leq_2");
+    b_chk.add_objective_tagged(ObjectiveWeight::integer(10), ek, AxisTestTag::Axis0A);
+    let eval_chk = b_chk.build().unwrap().into_evaluator();
+    assert_eq!(eval_chk.num_objectives(), 0);
+    let map_chk = eval_chk.compile_axis_map(2, axis_test_mapper);
+    let mut s_chk = eval_chk.new_scratch();
+
+    // Infeasible -> Ok(None), axis_out untouched.
+    let chk_sentinel = [f64::NAN, f64::INFINITY];
+    let mut out_chk = chk_sentinel;
+    assert_eq!(
+        eval_chk
+            .check_and_eval_objective_with_axes(&[4], Some(&map_chk), &mut out_chk, &mut s_chk)
+            .unwrap(),
+        None
+    );
+    assert_slice_bits_eq(&out_chk, &chk_sentinel);
+
+    // Feasible -> Ok(Some(+0.0)), axis_out reset to [+0.0, +0.0].
+    let v_chk = eval_chk
+        .check_and_eval_objective_with_axes(&[1], Some(&map_chk), &mut out_chk, &mut s_chk)
+        .unwrap()
+        .unwrap();
+    assert_pos_zero(v_chk);
+    assert_pos_zero(out_chk[0]);
+    assert_pos_zero(out_chk[1]);
+
+    // eval_objective_with_axes ignores constraints and still resets dirty axis_out.
+    out_chk = chk_sentinel;
+    let v_chk2 = eval_chk
+        .eval_objective_with_axes(&[5], &map_chk, &mut out_chk, &mut s_chk)
+        .unwrap();
+    assert_pos_zero(v_chk2);
+    assert_pos_zero(out_chk[0]);
+    assert_pos_zero(out_chk[1]);
+
+    // 4. num_axes == 0 with empty axis_out slice.
+    let map_zero_axes = eval.compile_axis_map(0, axis_test_mapper);
+    let mut empty_slice: [f64; 0] = [];
+    assert_eq!(
+        eval.eval_objective_with_axes(&[3], &map_zero_axes, &mut empty_slice, &mut scratch)
+            .unwrap(),
+        9.0
+    );
+    assert_eq!(
+        eval.check_and_eval_objective_with_axes(
+            &[3],
+            Some(&map_zero_axes),
+            &mut empty_slice,
+            &mut scratch
+        )
+        .unwrap(),
+        Some(9.0)
+    );
+    assert_eq!(
+        eval.check_and_eval_objective_with_axes(
+            &[9],
+            Some(&map_zero_axes),
+            &mut empty_slice,
+            &mut scratch
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn eval_with_axes_errors_and_validation_order() {
+    // Helper that exercises all 4 error variants, exact validation precedence, and
+    // scratch/axis_out preservation on error.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_error_contract(
+        eval: &CompiledEvaluator<&str, &str, AxisTestTag>,
+        scratch_seed_vals: &[i64],
+        valid_vals: &[i64],
+        oob_vals: &[i64],
+        expected_oob_var: BaseVarId,
+        expected_oob_val: i64,
+        expected_oob_bounds: Bounds,
+        good_map: &ObjectiveAxisMap,
+        bad_map: &ObjectiveAxisMap,
+    ) {
+        let mut scratch = eval.new_scratch();
+        let snapshot = eval
+            .eval_extras(scratch_seed_vals, &mut scratch)
+            .unwrap()
+            .to_vec();
+        assert_ne!(
+            snapshot,
+            eval.reconstruct_extras(valid_vals).unwrap(),
+            "seed and valid assignments must produce distinct extra values"
+        );
+
+        let sentinel_wrong_len = [f64::NAN, 77.5];
+        assert_ne!(sentinel_wrong_len.len(), good_map.num_axes());
+        let sentinel_good_len = vec![f64::NAN; good_map.num_axes()];
+
+        // 1. Precedence: WrongBaseVarCount wins over AxisMapObjectiveMismatch and WrongAxisCount.
+        let mut out = sentinel_wrong_len;
+        let expected_err = Some(EvalError::WrongBaseVarCount {
+            expected: eval.num_base_vars(),
+            got: 0,
+        });
+        assert_eq!(
+            eval.eval_objective_with_axes(&[], bad_map, &mut out, &mut scratch)
+                .err(),
+            expected_err
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        assert_eq!(
+            eval.check_and_eval_objective_with_axes(&[], Some(bad_map), &mut out, &mut scratch)
+                .err(),
+            expected_err
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        assert_eq!(
+            eval.check_and_eval_objective_with_axes(&[], None, &mut out, &mut scratch)
+                .err(),
+            expected_err
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        // 2. Precedence: ValueOutOfBounds wins over AxisMapObjectiveMismatch and WrongAxisCount.
+        let expected_oob = Some(EvalError::ValueOutOfBounds {
+            var: expected_oob_var,
+            value: expected_oob_val,
+            bounds: expected_oob_bounds,
+        });
+        assert_eq!(
+            eval.eval_objective_with_axes(oob_vals, bad_map, &mut out, &mut scratch)
+                .err(),
+            expected_oob
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        assert_eq!(
+            eval.check_and_eval_objective_with_axes(
+                oob_vals,
+                Some(bad_map),
+                &mut out,
+                &mut scratch
+            )
+            .err(),
+            expected_oob
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        assert_eq!(
+            eval.check_and_eval_objective_with_axes(oob_vals, None, &mut out, &mut scratch)
+                .err(),
+            expected_oob
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        // 3. Precedence: AxisMapObjectiveMismatch wins over WrongAxisCount.
+        let expected_mismatch = Some(EvalError::AxisMapObjectiveMismatch {
+            expected: bad_map.num_objectives(),
+            got: eval.num_objectives(),
+        });
+        assert_eq!(
+            eval.eval_objective_with_axes(valid_vals, bad_map, &mut out, &mut scratch)
+                .err(),
+            expected_mismatch
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        assert_eq!(
+            eval.check_and_eval_objective_with_axes(
+                valid_vals,
+                Some(bad_map),
+                &mut out,
+                &mut scratch
+            )
+            .err(),
+            expected_mismatch
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out, &sentinel_wrong_len);
+
+        // Also when axis_out length happens to match bad_map.num_axes().
+        let mut out_good_len = sentinel_good_len.clone();
+        assert_eq!(
+            eval.eval_objective_with_axes(valid_vals, bad_map, &mut out_good_len, &mut scratch)
+                .err(),
+            expected_mismatch
+        );
+        assert_eq!(scratch.extra_values(), snapshot.as_slice());
+        assert_slice_bits_eq(&out_good_len, &sentinel_good_len);
+
+        // 4. WrongAxisCount (too short, empty, and too long).
+        let mut scratch_none = eval.new_scratch();
+        for bad_out_len in [0usize, 2, 5] {
+            let sentinel = vec![f64::NAN; bad_out_len];
+            let mut bad_out = sentinel.clone();
+            let expected_wrong_axes = Some(EvalError::WrongAxisCount {
+                expected: good_map.num_axes(),
+                got: bad_out_len,
+            });
+            assert_eq!(
+                eval.eval_objective_with_axes(valid_vals, good_map, &mut bad_out, &mut scratch)
+                    .err(),
+                expected_wrong_axes
+            );
+            assert_eq!(scratch.extra_values(), snapshot.as_slice());
+            assert_slice_bits_eq(&bad_out, &sentinel);
+
+            assert_eq!(
+                eval.check_and_eval_objective_with_axes(
+                    valid_vals,
+                    Some(good_map),
+                    &mut bad_out,
+                    &mut scratch
+                )
+                .err(),
+                expected_wrong_axes
+            );
+            assert_eq!(scratch.extra_values(), snapshot.as_slice());
+            assert_slice_bits_eq(&bad_out, &sentinel);
+
+            // With axis_map = None, arbitrary axis_out lengths succeed and axis_out is untouched.
+            assert!(
+                eval.check_and_eval_objective_with_axes(
+                    valid_vals,
+                    None,
+                    &mut bad_out,
+                    &mut scratch_none
+                )
+                .is_ok()
+            );
+            assert_slice_bits_eq(&bad_out, &sentinel);
+        }
+    }
+
+    // Model A: empty constraints & objectives (exercises empty fast-paths).
+    let mut b_empty: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let v0 = b_empty.declare_base_var("v0", VarKind::Bool).unwrap();
+    let v1 = b_empty
+        .declare_base_var("v1", VarKind::Int { min: -2, max: 5 })
+        .unwrap();
+    let ev1 = b_empty.var_expr(v1);
+    let ex_empty = b_empty.define_extra("abs_v1", ExtraDef::Abs(ev1)).unwrap();
+    b_empty.force_extra(ex_empty);
+    let eval_empty = b_empty.build().unwrap().into_evaluator();
+    let good_map_empty = eval_empty.compile_axis_map(3, axis_test_mapper);
+
+    // Model B: non-empty constraints & objectives (2 objectives).
+    let mut b_full: IrBuilder<&str, &str, &str, AxisTestTag> = IrBuilder::new();
+    let _f0 = b_full.declare_base_var("f0", VarKind::Bool).unwrap();
+    let f1 = b_full
+        .declare_base_var("f1", VarKind::Int { min: -2, max: 5 })
+        .unwrap();
+    let ef1 = b_full.var_expr(f1);
+    let ex_full = b_full.define_extra("abs_f1", ExtraDef::Abs(ef1)).unwrap();
+    let ex_full_ref = b_full.var_expr(ex_full);
+    b_full.add_linear_constraint(LinPred::leq(ex_full_ref, 4), "cap");
+    b_full.add_objective_tagged(
+        ObjectiveWeight::integer(2),
+        ex_full_ref,
+        AxisTestTag::Axis0A,
+    );
+    b_full.add_objective_tagged(ObjectiveWeight::integer(3), ef1, AxisTestTag::Axis2);
+    let eval_full = b_full.build().unwrap().into_evaluator();
+    let good_map_full = eval_full.compile_axis_map(3, axis_test_mapper);
+
+    // Empty model tested with 2-objective map as `bad_map`.
+    verify_error_contract(
+        &eval_empty,
+        &[0, 5],
+        &[1, -2],
+        &[2, 0],
+        v0,
+        2,
+        Bounds::BOOL,
+        &good_map_empty,
+        &good_map_full,
+    );
+
+    // Non-empty model tested with 0-objective map as `bad_map`.
+    verify_error_contract(
+        &eval_full,
+        &[0, 5],
+        &[1, -2],
+        &[0, 6],
+        f1,
+        6,
+        Bounds { min: -2, max: 5 },
+        &good_map_full,
+        &good_map_empty,
+    );
+
+    // Also test num_axes == 0 map with non-empty axis_out -> WrongAxisCount { expected: 0, got: 1 }.
+    let zero_axes_map = eval_full.compile_axis_map(0, axis_test_mapper);
+    let mut s = eval_full.new_scratch();
+    let mut one_elem = [f64::NAN];
+    assert_eq!(
+        eval_full.eval_objective_with_axes(&[0, 1], &zero_axes_map, &mut one_elem, &mut s),
+        Err(EvalError::WrongAxisCount {
+            expected: 0,
+            got: 1,
+        })
+    );
+    assert!(one_elem[0].is_nan());
+
+    // Display sanity check for new EvalError variants.
+    let err_axes = EvalError::WrongAxisCount {
+        expected: 4,
+        got: 2,
+    };
+    assert_eq!(err_axes.to_string(), "expected 4 objective axes, got 2");
+
+    let err_mismatch = EvalError::AxisMapObjectiveMismatch {
+        expected: 3,
+        got: 5,
+    };
+    assert_eq!(
+        err_mismatch.to_string(),
+        "axis map was compiled for 3 objectives, but evaluator has 5"
+    );
 }
