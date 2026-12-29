@@ -175,7 +175,7 @@ pub(crate) fn run_worker(
                         );
                         let origin = CandidateOrigin::from_incumbent_source(
                             sol.source,
-                            options.exact_backend,
+                            coop_cfg.exact_backend,
                         );
                         let found_at_ms = sol.stats.elapsed_ms;
                         if tx
@@ -1613,17 +1613,11 @@ impl Component for Dialog {
                 self.hidden = false;
                 self.move_front = true;
                 self.phase = DialogPhase::BuildingIr;
+                let coop_cfg = options.to_cooperative_config(0);
                 self.stop_mode = options.stop_mode;
-                self.engine_mode = options.engine_mode;
-                self.exact_backend = options.exact_backend;
-                self.slot_plan = resolve_engine_slots(
-                    options.engine_mode,
-                    options.exact_backend,
-                    options.threads.map(|n| n.max(1)),
-                    None,
-                    None,
-                    available_cpus(),
-                );
+                self.engine_mode = coop_cfg.engine_mode;
+                self.exact_backend = coop_cfg.exact_backend;
+                self.slot_plan = coop_cfg.resolve_slots();
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
@@ -2451,13 +2445,8 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
-            engine_mode: EngineMode::HeuristicOnly,
-            exact_backend: ExactBackend::CoinCbc,
-            stop_mode: IrSolveStopMode::FirstSolution,
-            time_limit_secs: None,
             fixed_seed: Some(42),
-            epoch_backtrack_budget: 128,
-            threads: Some(1),
+            ..IrSolveOptions::simple_search()
         };
         let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
@@ -2636,13 +2625,13 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
-            engine_mode: EngineMode::HeuristicOnly,
-            exact_backend: ExactBackend::CoinCbc,
+            thread_allocation: crate::editor::ir_solver::ThreadAllocation::Manual {
+                heuristic_threads: 2,
+                highs_threads: 0,
+            },
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(1),
             fixed_seed: Some(42),
-            epoch_backtrack_budget: 128,
-            threads: Some(2),
         };
         let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
@@ -3410,13 +3399,13 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
-            engine_mode: EngineMode::HeuristicOnly,
-            exact_backend: ExactBackend::CoinCbc,
+            thread_allocation: crate::editor::ir_solver::ThreadAllocation::Manual {
+                heuristic_threads: 2,
+                highs_threads: 0,
+            },
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: None,
             fixed_seed: Some(42),
-            epoch_backtrack_budget: 128,
-            threads: Some(2),
         };
         let cancel = CancelToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
@@ -3501,10 +3490,7 @@ mod tests {
     fn run_worker_respects_pre_cancelled_token() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
-        let options = IrSolveOptions {
-            engine_mode: EngineMode::HeuristicOnly,
-            ..IrSolveOptions::default()
-        };
+        let options = IrSolveOptions::simple_search();
         let cancel = CancelToken::new();
         cancel.cancel();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(16);
@@ -3531,13 +3517,13 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
-            engine_mode: EngineMode::HeuristicOnly,
-            exact_backend: ExactBackend::CoinCbc,
+            thread_allocation: crate::editor::ir_solver::ThreadAllocation::Manual {
+                heuristic_threads: 2,
+                highs_threads: 0,
+            },
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: Some(7),
-            epoch_backtrack_budget: 128,
-            threads: Some(2),
         };
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
@@ -3589,13 +3575,13 @@ mod tests {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
-            engine_mode: EngineMode::HybridCooperative,
-            exact_backend: ExactBackend::Highs,
+            thread_allocation: crate::editor::ir_solver::ThreadAllocation::Manual {
+                heuristic_threads: 1,
+                highs_threads: 1,
+            },
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(15),
             fixed_seed: Some(42),
-            epoch_backtrack_budget: 128,
-            threads: Some(2),
         };
 
         // Nonexistent EngineExe proves HiGHS runs strictly in-process without spawning a subprocess.
@@ -3722,16 +3708,12 @@ mod tests {
         assert!(outcome.best_solution.is_some());
 
         // Dynamic UI labels and summaries for HiGHS must contain "HiGHS" and zero "CoinCBC" leaks.
-        let slot_plan = resolve_engine_slots(
-            options.engine_mode,
-            options.exact_backend,
-            options.threads,
-            None,
-            None,
-            8,
+        let slot_plan = options.resolve_slots(8);
+        let mode_summary = format_engine_mode_summary(
+            options.resolved_engine_mode(),
+            ExactBackend::Highs,
+            slot_plan,
         );
-        let mode_summary =
-            format_engine_mode_summary(options.engine_mode, options.exact_backend, slot_plan);
         assert_eq!(mode_summary, "Hybride (1 IR + HiGHS)");
         assert!(!mode_summary.contains("CoinCBC"));
 
