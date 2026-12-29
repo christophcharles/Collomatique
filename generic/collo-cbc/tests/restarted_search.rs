@@ -43,7 +43,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use collo_cbc::{IncumbentEvent, Model, ProblemDesc, Status};
+use collo_cbc::{EventType, IncumbentEvent, Model, ProblemDesc, Status};
 
 /// Wall-clock backstop, handed to CBC as its own `seconds` limit. It exists so a
 /// build that delivers no search-model events still *ends* — otherwise the
@@ -70,6 +70,10 @@ struct Seen {
     /// An incumbent CBC reported that we could not map back to original space.
     /// Must never happen on this model anymore.
     failed_incumbent: bool,
+    /// Largest finite non-sentinel `best_bound` reported on any authoritative
+    /// (non-`Tick`) event — must never exceed any feasible objective (guards
+    /// against heuristic sub-MIP local bounds leaking into the global bound).
+    max_authoritative_bound: f64,
     /// `(node_count, reported objective, solution)` per reconstructed incumbent,
     /// in report order.
     incumbents: Vec<(i32, f64, Vec<f64>)>,
@@ -105,11 +109,20 @@ fn a_restarted_search_reports_reconstructed_incumbents() {
     model.set_parameter("seconds", BACKSTOP_SECONDS);
 
     let started = Instant::now();
-    let mut seen = Seen::default();
+    let mut seen = Seen {
+        max_authoritative_bound: f64::NEG_INFINITY,
+        ..Default::default()
+    };
 
     let result = model.solve_with_callback(|progress| {
         seen.events += 1;
-        seen.max_nodes = seen.max_nodes.max(progress.node_count);
+        if progress.event_type != EventType::Tick {
+            seen.max_nodes = seen.max_nodes.max(progress.node_count);
+            if progress.best_bound.is_finite() && progress.best_bound.abs() < 1e30 {
+                seen.max_authoritative_bound =
+                    seen.max_authoritative_bound.max(progress.best_bound);
+            }
+        }
         match &progress.incumbent {
             IncumbentEvent::Reconstructed {
                 objective,
@@ -240,5 +253,11 @@ fn a_restarted_search_reports_reconstructed_incumbents() {
         (objective - result.obj_value).abs() < TOL,
         "reported objective {} does not match the returned solution ({objective})",
         result.obj_value
+    );
+    assert!(
+        seen.max_authoritative_bound <= objective + TOL,
+        "authoritative best_bound {} exceeded feasible solution objective {objective} \
+         (possible heuristic sub-MIP bound leak)",
+        seen.max_authoritative_bound
     );
 }

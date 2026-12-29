@@ -16,6 +16,7 @@
 //! - Phase D: final incumbent validation, final dual bound/node update, exact proof reporting
 //!   (`Optimal` / `Infeasible`), and resilient error handling.
 
+use std::collections::VecDeque;
 use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, mpsc};
@@ -40,6 +41,13 @@ use crate::telemetry::{
 
 /// Strict improvement epsilon matching `collomatique-ir-solver`.
 pub(crate) const OBJECTIVE_IMPROVEMENT_EPS: f64 = 1e-9;
+
+/// Tolerance used to recognize an echo of a warm-start or live-injected objective reported
+/// back by CoinCBC (covers minor floating-point round-trip noise).
+const ECHO_OBJ_TOL: f64 = 1e-6;
+
+/// Maximum number of pending sent objectives retained for live-injection echo filtering.
+const MAX_PENDING_SENT_OBJS: usize = 64;
 
 /// Polling slice while awaiting subprocess events so external cancellation,
 /// millisecond-precision time limits, and console log streaming stay responsive.
@@ -90,13 +98,21 @@ pub(crate) fn compute_residual_time_limit(
 
 /// Anti-echo synchronization state between [`CooperativeHub`] and a CoinCBC subprocess.
 ///
-/// Tracks the last observed hub revision (`last_sent_rev`) and the best objective value
-/// known to CoinCBC (`last_cbc_known_obj`, updated both when CBC reports a verified
-/// incumbent and when we send a warm-start or live injection to CBC).
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+/// Deliberately separates two distinct objective bounds:
+/// - `last_cbc_known_obj`: best objective already sent to CBC (warm-start or live injection)
+///   or reported by CBC, used strictly to avoid re-injecting non-improving incumbents.
+/// - `last_cbc_reported_obj`: best verified objective actually confirmed at CBC (initialized
+///   from the initial warm-start if sent, then updated only when CBC reports a verified
+///   incumbent). Keeping this separate from unconfirmed live injections ensures genuine CBC
+///   discoveries made *before* `ColloMailboxHeuristic` picks up a newer injection are still
+///   counted in `cbc_incumbents_received`, while true echoes matching `pending_sent_objs` are
+///   filtered out.
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct CbcSyncState {
     pub(crate) last_sent_rev: u64,
     pub(crate) last_cbc_known_obj: Option<f64>,
+    pub(crate) last_cbc_reported_obj: Option<f64>,
+    pending_sent_objs: VecDeque<f64>,
 }
 
 impl CbcSyncState {
@@ -105,7 +121,7 @@ impl CbcSyncState {
         Self::default()
     }
 
-    /// Record an objective value now known to CoinCBC (monotonically keeping the best/lowest).
+    /// Record an objective value in `last_cbc_known_obj` (monotonically keeping the lowest).
     pub(crate) fn record_cbc_obj(&mut self, obj: f64) {
         if !obj.is_finite() {
             return;
@@ -114,6 +130,80 @@ impl CbcSyncState {
             Some(prev) => prev.min(obj),
             None => obj,
         });
+    }
+
+    fn push_pending_sent_obj(&mut self, obj: f64) {
+        if !obj.is_finite() {
+            return;
+        }
+        if self
+            .pending_sent_objs
+            .back()
+            .is_some_and(|&prev| (prev - obj).abs() <= ECHO_OBJ_TOL)
+        {
+            return;
+        }
+        if self.pending_sent_objs.len() >= MAX_PENDING_SENT_OBJS {
+            self.pending_sent_objs.pop_front();
+        }
+        self.pending_sent_objs.push_back(obj);
+    }
+
+    /// Record an initial warm-start objective passed to CoinCBC at spawn.
+    ///
+    /// Sets both the outbound ceiling and the confirmed CBC baseline so a warm-start echo
+    /// in Phase C or Phase D is never miscounted as a CoinCBC discovery.
+    pub(crate) fn record_warm_start_obj(&mut self, obj: f64) {
+        if !obj.is_finite() {
+            return;
+        }
+        self.record_cbc_obj(obj);
+        self.last_cbc_reported_obj = Some(match self.last_cbc_reported_obj {
+            Some(prev) => prev.min(obj),
+            None => obj,
+        });
+        self.push_pending_sent_obj(obj);
+    }
+
+    /// Record a live-injected objective sent to CoinCBC's mailbox.
+    ///
+    /// Advances `last_cbc_known_obj` (preventing duplicate re-injection) and queues `obj`
+    /// in `pending_sent_objs` for echo detection without lowering `last_cbc_reported_obj`,
+    /// so genuine CBC discoveries before `ColloMailboxHeuristic` runs are still counted.
+    pub(crate) fn record_live_injection_obj(&mut self, obj: f64) {
+        if !obj.is_finite() {
+            return;
+        }
+        self.record_cbc_obj(obj);
+        self.push_pending_sent_obj(obj);
+    }
+
+    /// Record a verified incumbent reported by CoinCBC and return `true` iff it represents
+    /// a genuinely new CoinCBC discovery (rather than an echo of a warm-start / live-injected
+    /// incumbent or a duplicate Phase D terminal report).
+    pub(crate) fn record_cbc_report(&mut self, exact_obj: f64, improved_global: bool) -> bool {
+        if !exact_obj.is_finite() {
+            return false;
+        }
+        let matches_pending_sent = !improved_global
+            && self
+                .pending_sent_objs
+                .iter()
+                .any(|&sent| (sent - exact_obj).abs() <= ECHO_OBJ_TOL);
+        let strictly_improves_reported = self
+            .last_cbc_reported_obj
+            .is_none_or(|prev| exact_obj < prev - OBJECTIVE_IMPROVEMENT_EPS);
+
+        self.record_cbc_obj(exact_obj);
+        self.last_cbc_reported_obj = Some(match self.last_cbc_reported_obj {
+            Some(prev) => prev.min(exact_obj),
+            None => exact_obj,
+        });
+        // Any sent objective at or above `exact_obj` can no longer be echoed by CBC.
+        self.pending_sent_objs
+            .retain(|&sent| sent < exact_obj - ECHO_OBJ_TOL);
+
+        improved_global || (!matches_pending_sent && strictly_improves_reported)
     }
 
     /// Return `true` iff `candidate_obj` is finite and strictly improves upon CoinCBC's
@@ -137,6 +227,9 @@ pub(crate) struct CbcSolutionAcceptance {
     pub(crate) verified: bool,
     /// `true` iff the verified candidate strictly improved the global [`CooperativeHub`] incumbent.
     pub(crate) improved_global: bool,
+    /// `true` iff the verified candidate is a genuine new CoinCBC discovery (not a warm-start
+    /// or live-injection echo and not a duplicate of an already-reported CBC incumbent).
+    pub(crate) is_genuine_cbc_discovery: bool,
     /// Exact objective computed by [`CompiledEvaluator`] when `verified == true`.
     pub(crate) exact_objective: Option<f64>,
 }
@@ -145,6 +238,7 @@ impl CbcSolutionAcceptance {
     const REJECTED: Self = Self {
         verified: false,
         improved_global: false,
+        is_genuine_cbc_discovery: false,
         exact_objective: None,
     };
 }
@@ -187,19 +281,6 @@ fn update_raw_best_objective(slot: &mut Option<f64>, raw_obj: f64) {
         Some(prev) if raw_obj >= prev - OBJECTIVE_IMPROVEMENT_EPS => {}
         _ => *slot = Some(raw_obj),
     }
-}
-
-/// Return `true` iff `acc` represents a genuinely new verified CBC incumbent relative to
-/// `prev_cbc_known` (avoiding counting heuristic warm-start echoes or duplicate Phase D finals).
-#[inline]
-fn is_genuinely_new_cbc_incumbent(acc: CbcSolutionAcceptance, prev_cbc_known: Option<f64>) -> bool {
-    if !acc.verified {
-        return false;
-    }
-    acc.improved_global
-        || acc.exact_objective.is_some_and(|obj| {
-            prev_cbc_known.is_none_or(|prev| obj < prev - OBJECTIVE_IMPROVEMENT_EPS)
-        })
 }
 
 /// Stamp `telemetry.elapsed_ms` from `hub` and emit a [`CooperativeEvent::CbcStatus`] snapshot.
@@ -309,11 +390,12 @@ where
     if !exact_obj.is_finite() {
         return CbcSolutionAcceptance::REJECTED;
     }
-    sync.record_cbc_obj(exact_obj);
     let improved_global = hub.submit_external_incumbent(&base_values, exact_obj);
+    let is_genuine_cbc_discovery = sync.record_cbc_report(exact_obj, improved_global);
     CbcSolutionAcceptance {
         verified: true,
         improved_global,
+        is_genuine_cbc_discovery,
         exact_objective: Some(exact_obj),
     }
 }
@@ -348,7 +430,7 @@ where
     if !reconstructed.iter().all(|v| v.is_finite()) {
         return None;
     }
-    sync.record_cbc_obj(best_obj);
+    sync.record_live_injection_obj(best_obj);
     Some(reconstructed)
 }
 
@@ -416,7 +498,6 @@ where
         );
     };
 
-    let prev_cbc_known = sync.last_cbc_known_obj;
     let acc = result
         .solution
         .as_deref()
@@ -425,7 +506,7 @@ where
         });
     let final_solution_verified = acc.verified;
 
-    if is_genuinely_new_cbc_incumbent(acc, prev_cbc_known) {
+    if acc.is_genuine_cbc_discovery {
         telemetry.cbc_incumbents_received = telemetry.cbc_incumbents_received.saturating_add(1);
         if acc.improved_global {
             telemetry.cbc_incumbents_accepted = telemetry.cbc_incumbents_accepted.saturating_add(1);
@@ -613,7 +694,7 @@ where
         sync.last_sent_rev = rev;
         match ilp_map.reconstruct_ilp_values(model, evaluator, &base_values, &mut scratch) {
             Ok(vec) if vec.iter().all(|v| v.is_finite()) => {
-                sync.record_cbc_obj(obj);
+                sync.record_warm_start_obj(obj);
                 telemetry.warm_start_sent = true;
                 telemetry.warm_start_objective = is_valid_cbc_scalar(obj).then_some(obj);
                 Some(vec)
@@ -739,7 +820,6 @@ where
                 if progress.incumbent_is_fresh
                     && let Some(sol) = progress.incumbent_solution.as_deref()
                 {
-                    let prev_cbc_known = sync.last_cbc_known_obj;
                     let acc = try_accept_cbc_solution(
                         model,
                         evaluator,
@@ -756,7 +836,7 @@ where
                         );
                         verified_this_step = true;
                     }
-                    if is_genuinely_new_cbc_incumbent(acc, prev_cbc_known) {
+                    if acc.is_genuine_cbc_discovery {
                         telemetry.cbc_incumbents_received =
                             telemetry.cbc_incumbents_received.saturating_add(1);
                         if acc.improved_global {
@@ -934,6 +1014,128 @@ mod tests {
         assert_eq!(sync.last_cbc_known_obj, Some(9.0));
         assert!(!sync.is_strictly_better_than_cbc(9.0));
         assert!(sync.is_strictly_better_than_cbc(8.5));
+    }
+
+    #[test]
+    fn cbc_sync_state_counts_cbc_discoveries_while_live_injection_is_in_flight_and_filters_echoes()
+    {
+        let mut sync = CbcSyncState::new();
+
+        // 1. Initial warm-start at 100.0: echoing 100.0 back from CBC is NOT a CBC discovery.
+        sync.record_warm_start_obj(100.0);
+        assert_eq!(sync.last_cbc_known_obj, Some(100.0));
+        assert_eq!(sync.last_cbc_reported_obj, Some(100.0));
+        assert!(!sync.record_cbc_report(100.0, false));
+
+        // 2. CBC finds 80.0 on its own while hub is already at 40.0 -> genuine CBC discovery
+        //    (received, not accepted).
+        assert!(sync.record_cbc_report(80.0, false));
+        assert_eq!(sync.last_cbc_reported_obj, Some(80.0));
+
+        // 3. Host sends live injection at 40.0 (outbound ceiling drops to 40.0, but CBC has
+        //    not confirmed 40.0 yet so `last_cbc_reported_obj` stays at 80.0).
+        assert!(sync.is_strictly_better_than_cbc(40.0));
+        sync.record_live_injection_obj(40.0);
+        assert_eq!(sync.last_cbc_known_obj, Some(40.0));
+        assert_eq!(sync.last_cbc_reported_obj, Some(80.0));
+        assert!(!sync.is_strictly_better_than_cbc(40.0));
+
+        // 4. Before `ColloMailboxHeuristic` runs, CBC's own heuristic discovers 65.0
+        //    (strictly better than 80.0, though worse than the in-flight 40.0 injection).
+        //    Must be counted as a genuine CBC discovery!
+        assert!(sync.record_cbc_report(65.0, false));
+        assert_eq!(sync.last_cbc_reported_obj, Some(65.0));
+
+        // 5. `ColloMailboxHeuristic` now accepts 40.0 and CBC echoes 40.0 back -> filtered as echo!
+        assert!(!sync.record_cbc_report(40.0, false));
+        assert_eq!(sync.last_cbc_reported_obj, Some(40.0));
+
+        // 6. Duplicate Phase D report of 40.0 -> still false.
+        assert!(!sync.record_cbc_report(40.0, false));
+
+        // 7. CBC genuinely discovers 32.0 (improves global hub) -> counted as genuine discovery.
+        assert!(sync.record_cbc_report(32.0, true));
+        assert_eq!(sync.last_cbc_reported_obj, Some(32.0));
+        assert_eq!(sync.last_cbc_known_obj, Some(32.0));
+
+        // 8. Duplicate Phase D report of 32.0 -> not double-counted.
+        assert!(!sync.record_cbc_report(32.0, false));
+    }
+
+    #[test]
+    fn try_accept_cbc_solution_counts_intermediate_cbc_discovery_during_in_flight_injection() {
+        let model = build_validation_model();
+        let plan = EpochPlan::single(&model);
+        let (_desc, ilp_map) = lower_to_ilp_problem_with_desc(&model).expect("ILP lowering");
+
+        run_cooperative_portfolio(
+            &model,
+            &plan,
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |hub, evaluator| -> Result<(), ()> {
+                let mut sync = CbcSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+
+                // Warm-start sent at [1, 1, 0] -> obj = 5 + 3 + 2 + 10*1 = 20.0.
+                sync.record_warm_start_obj(20.0);
+
+                // Heuristic improves hub straight to optimal [0, 0, 1] -> obj = 6.0 and
+                // coordinator queues live injection for 6.0.
+                assert!(hub.submit_external_incumbent(&[0, 0, 1], 6.0));
+                let injected_opt = select_hub_incumbent_for_injection(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &mut scratch,
+                )
+                .expect("expected live injection for obj=6.0");
+
+                // Before CBC's mailbox picks up 6.0, CBC discovers [1, 0, 0] (obj = 8.0) on its own.
+                let cbc_mid = ilp_map
+                    .reconstruct_ilp_values(&model, evaluator, &[1, 0, 0], &mut scratch)
+                    .expect("reconstruct [1, 0, 0]");
+                let acc_mid = try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &cbc_mid,
+                    &mut scratch,
+                );
+                assert!(acc_mid.verified);
+                assert!(!acc_mid.improved_global);
+                assert!(
+                    acc_mid.is_genuine_cbc_discovery,
+                    "CBC discovery (8.0 < warm-start 20.0) while 6.0 injection is in flight must be counted"
+                );
+                assert_eq!(acc_mid.exact_objective, Some(8.0));
+
+                // Then CBC echoes the injected 6.0 -> must NOT be counted as a CBC discovery.
+                let acc_echo = try_accept_cbc_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &injected_opt,
+                    &mut scratch,
+                );
+                assert!(acc_echo.verified);
+                assert!(!acc_echo.improved_global);
+                assert!(
+                    !acc_echo.is_genuine_cbc_discovery,
+                    "echo of live-injected 6.0 must be filtered out"
+                );
+                Ok(())
+            },
+        )
+        .expect("portfolio run succeeded");
     }
 
     #[test]
@@ -1150,10 +1352,9 @@ mod tests {
                 assert_eq!(sync.last_cbc_known_obj, Some(6.0));
 
                 // 8. If CBC echoes obj=6.0 back, candidate is verified feasible (`verified == true`)
-                //    but `improved_global == false`, hub revision does not advance, and no duplicate
-                //    incumbent is emitted.
+                //    but `improved_global == false`, `is_genuine_cbc_discovery == false`,
+                //    hub revision does not advance, and no duplicate incumbent is emitted.
                 let rev_before_echo = hub.best_revision();
-                let prev_known = sync.last_cbc_known_obj;
                 let echo_acc = try_accept_cbc_solution(
                     &model,
                     evaluator,
@@ -1165,8 +1366,8 @@ mod tests {
                 );
                 assert!(echo_acc.verified);
                 assert!(!echo_acc.improved_global);
+                assert!(!echo_acc.is_genuine_cbc_discovery);
                 assert_eq!(echo_acc.exact_objective, Some(6.0));
-                assert!(!is_genuinely_new_cbc_incumbent(echo_acc, prev_known));
                 assert_eq!(hub.best_revision(), rev_before_echo);
 
                 Ok(())
@@ -1380,7 +1581,6 @@ mod tests {
                     .expect("reconstruct optimal ILP vector");
 
                 // Simulate Phase C already accepting the optimal solution (obj = 6.0).
-                let prev = sync.last_cbc_known_obj;
                 let acc = try_accept_cbc_solution(
                     &model,
                     evaluator,
@@ -1390,7 +1590,7 @@ mod tests {
                     &opt_ilp_sol,
                     &mut scratch,
                 );
-                assert!(is_genuinely_new_cbc_incumbent(acc, prev));
+                assert!(acc.is_genuine_cbc_discovery);
                 assert!(acc.improved_global);
 
                 let mut telemetry = CbcTelemetry {

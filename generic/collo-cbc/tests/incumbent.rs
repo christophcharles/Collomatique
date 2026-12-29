@@ -10,7 +10,7 @@
 // and a naive forwarding of CBC's internal `bestSolution()` would have the
 // wrong length/ordering.
 
-use collo_cbc::{IncumbentEvent, Model, Status};
+use collo_cbc::{EventType, IncumbentEvent, Model, Status};
 
 #[path = "common/builder.rs"]
 mod builder;
@@ -344,4 +344,123 @@ fn best_bound_is_in_original_column_space_minimize() {
         "final best_bound {} should equal the original-space optimum {final_obj}",
         result.best_bound
     );
+}
+
+#[test]
+fn heuristic_submip_does_not_corrupt_bound_or_silence_main_search() {
+    // Multi-constraint covering/assignment MIP with CBC's built-in heuristics
+    // enabled (Feasibility Pump mini-B&B, RINS, CombineSolutions, etc.).
+    // Heuristic sub-MIPs fix a subset of integer variables and run their own
+    // mini branch-and-bound; their local lower bound can exceed global feasible
+    // objectives and they can even fire `treeStatus`. `ColloEventHandler` must
+    // classify them as non-authoritative `Tick`s so they neither corrupt
+    // `best_bound` nor hijack `search_model_` and silence subsequent main-tree
+    // events.
+    const TASKS: usize = 12;
+    const SLOTS: usize = 5;
+    let n = TASKS * SLOTS;
+    let mut obj = Vec::with_capacity(n);
+    for t in 0..TASKS {
+        for s in 0..SLOTS {
+            let cost = (((t * 11 + s * 17 + 5) % 19) + 1) as f64;
+            obj.push(cost);
+        }
+    }
+    let mut b = Builder::new(n, 1, obj);
+
+    // Each task assigned to exactly one slot.
+    for t in 0..TASKS {
+        let mut row = vec![0.0; n];
+        for s in 0..SLOTS {
+            row[t * SLOTS + s] = 1.0;
+        }
+        b.add_row(row, 1.0, 1.0);
+    }
+
+    // Slot capacity <= 3.
+    for s in 0..SLOTS {
+        let mut row = vec![0.0; n];
+        for t in 0..TASKS {
+            row[t * SLOTS + s] = 1.0;
+        }
+        b.add_row(row, f64::NEG_INFINITY, 3.0);
+    }
+
+    // Pairwise conflict cliques across tasks so LP relaxation is fractional
+    // and CBC invokes root/tree heuristics (including mini-B&B sub-MIPs).
+    for &(t1, t2) in &[
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 8),
+        (8, 9),
+        (9, 10),
+        (10, 11),
+        (0, 6),
+        (2, 8),
+        (4, 10),
+    ] {
+        for s in 0..SLOTS {
+            let mut row = vec![0.0; n];
+            row[t1 * SLOTS + s] = 1.0;
+            row[t2 * SLOTS + s] = 1.0;
+            b.add_row(row, f64::NEG_INFINITY, 1.0);
+        }
+    }
+
+    let desc = b.build();
+    let mut model = Model::new();
+    model.load_problem(&desc);
+    model.set_log_level(0);
+    model.set_parameter("timeMode", "elapsed");
+    model.set_parameter("seconds", "15");
+
+    let mut authoritative_bounds: Vec<f64> = Vec::new();
+    let mut saw_tick = false;
+    let mut authoritative_after_tick = 0usize;
+
+    let result = model.solve_with_callback(|p| {
+        if p.event_type == EventType::Tick {
+            saw_tick = true;
+            return true;
+        }
+        if saw_tick {
+            authoritative_after_tick += 1;
+        }
+        if p.best_bound.is_finite() && p.best_bound.abs() < 1e30 {
+            authoritative_bounds.push(p.best_bound);
+        }
+        true
+    });
+
+    assert!(
+        matches!(result.status, Status::Optimal | Status::Stopped),
+        "unexpected solve status: {:?}",
+        result.status
+    );
+    let final_sol = result.solution.expect("expected feasible solution");
+    b.assert_feasible(&final_sol);
+    let final_obj: f64 = b.obj.iter().zip(&final_sol).map(|(c, x)| c * x).sum();
+
+    assert!(
+        !authoritative_bounds.is_empty(),
+        "expected authoritative progress bounds"
+    );
+    for &bound in &authoritative_bounds {
+        assert!(
+            bound <= final_obj + 1e-5,
+            "authoritative best_bound {bound} exceeded feasible solution objective {final_obj} \
+             (possible heuristic sub-MIP bound leak)"
+        );
+    }
+    if saw_tick {
+        assert!(
+            authoritative_after_tick > 0,
+            "main search model was silenced after heuristic sub-MIP Tick events"
+        );
+    }
 }

@@ -303,6 +303,33 @@ struct ExternalIncumbentMailbox {
     }
 };
 
+// Return true when `m` is a nested heuristic mini branch-and-bound sub-MIP
+// (Feasibility Pump mini-B&B, RINS, RENS, LocalTreeSearch, CombineSolutions,
+// etc.).
+//
+// In CBC 2.10 (see `CbcModel.hpp` `specialOptions_`):
+//   - Heuristic sub-MIP under top-level: bit 11 (2048: "Mark as in small
+//     branch and bound") is SET and bit 26 (67108864) is CLEAR.
+//   - Heuristic sub-MIP inside a restarted complete search: inherits bit 26
+//     (67108864) AND has bit 11 (2048) SET.
+//   - Restarted complete search ("Cbc0044I Reduced cost fixing ... restarting
+//     search"): bit 11 (2048) is CLEAR and bit 26 (67108864: "child model but
+//     going for complete search") is SET.
+//
+// Check ONLY `m` itself (not its parent): CBC temporarily sets bit 11 (2048)
+// and bit 20 (1048576) on the parent while a restarted complete-search child
+// runs.
+static bool is_heuristic_submip(const CbcModel* m) {
+    if (!m)
+        return false;
+    const int opts = m->specialOptions();
+    if ((opts & 2048) != 0)
+        return true;
+    if (m->parentModel() != nullptr && (opts & 67108864) == 0)
+        return true;
+    return false;
+}
+
 class ColloMailboxHeuristic : public CbcHeuristic {
 public:
     ColloMailboxHeuristic()
@@ -378,7 +405,7 @@ public:
     bool shouldHeurRun(int whereFrom) override {
         if (!mailbox_ || when_ == 0)
             return false;
-        if (model_ && (model_->specialOptions() & 2048) != 0)
+        if (model_ && is_heuristic_submip(model_))
             return false;
         uint64_t g = mailbox_->generation.load(std::memory_order_acquire);
         bool run = (g != last_seen_gen_);
@@ -405,9 +432,9 @@ public:
         }
 
         // Guard BEFORE consuming `last_seen_gen_`: ignore nested heuristic
-        // sub-MIPs (specialOptions() & 2048) and early root calls before
-        // continuousSolver() is ready.
-        if (!model_ || !newSolution || (model_->specialOptions() & 2048) != 0 ||
+        // sub-MIPs (`is_heuristic_submip`) and early root calls before
+        // `continuousSolver()` is ready.
+        if (!model_ || !newSolution || is_heuristic_submip(model_) ||
             model_->continuousSolver() == nullptr) {
             return 0;
         }
@@ -701,6 +728,7 @@ public:
                       << " callback=" << (callback_ ? "set" : "null")
                       << " model=" << (const void*)dm
                       << " parent=" << (dm ? (const void*)dm->parentModel() : nullptr)
+                      << " specialOptions=" << (dm ? dm->specialOptions() : -1)
                       << " nodes=" << (dm ? dm->getNodeCount() : -1)
                       << " solutions=" << (dm ? dm->getSolutionCount() : -1)
                       << " best_possible=" << (dm ? dm->getBestPossibleObjValue() : 0.0)
@@ -714,7 +742,14 @@ public:
         if (!m)
             return noAction;
 
-        if (whichEvent == treeStatus && search_model_)
+        // Heuristic mini branch-and-bound sub-MIPs can run long enough to fire
+        // `treeStatus`. Never let a sub-MIP hijack `search_model_`: its local
+        // dual bound is valid only under its artificially fixed columns (and
+        // can exceed global feasible objectives), and latching its stack/heap
+        // address would silence the real top-level search model once the
+        // sub-MIP returns.
+        const bool submip = is_heuristic_submip(m);
+        if (!submip && whichEvent == treeStatus && search_model_)
             *search_model_ = m;
 
         // The searching model speaks for the solve; anything else is a nested
@@ -722,7 +757,14 @@ public:
         // bound and the incumbent mean nothing to us.
         const CbcModel* searcher = search_model_ ? *search_model_ : nullptr;
         const bool authoritative =
-            searcher ? (m == searcher) : (m->parentModel() == nullptr);
+            !submip && (searcher ? (m == searcher) : (m->parentModel() == nullptr));
+
+        // If a restarted complete-search child finishes, release `search_model_`
+        // back to its parent so any subsequent top-level events are not silenced.
+        if (authoritative && whichEvent == endSearch && search_model_ &&
+            *search_model_ == m && m->parentModel() != nullptr) {
+            *search_model_ = m->parentModel();
+        }
 
         ColloCbcProgress progress;
 
