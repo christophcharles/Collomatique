@@ -2,9 +2,42 @@
 //! across `extern "C"`, RAII teardown guard, and bounded log line buffering.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+
+thread_local! {
+    static IN_HIGHS_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns `true` if the calling thread is currently inside an active HiGHS
+/// C callback frame.
+#[inline]
+pub(crate) fn is_in_highs_callback() -> bool {
+    IN_HIGHS_CALLBACK.with(Cell::get)
+}
+
+/// RAII guard marking the calling thread as executing inside a HiGHS callback
+/// frame and restoring the prior flag on drop (including across unwinds).
+struct InCallbackGuard {
+    prev: bool,
+}
+
+impl InCallbackGuard {
+    #[inline]
+    fn enter() -> Self {
+        let prev = IN_HIGHS_CALLBACK.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for InCallbackGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_HIGHS_CALLBACK.with(|flag| flag.set(self.prev));
+    }
+}
 
 use highs_sys::{
     HighsCallbackDataIn, HighsCallbackDataOut, HighsInt, kHighsCallbackCallbackMipUserSolution,
@@ -299,6 +332,7 @@ unsafe extern "C" fn highs_callback_trampoline(
     // Outer catch_unwind guarantees zero unwinding across extern "C" even if
     // anything unexpected happens before the inner user-closure guard.
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _in_cb_guard = InCallbackGuard::enter();
         let ctx = unsafe { &*(user_callback_data.cast::<CallbackContext<'_>>()) };
         let mut inner = ctx
             .inner

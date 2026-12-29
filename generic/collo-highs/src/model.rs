@@ -15,7 +15,7 @@ use highs_sys::{
     kHighsStatusError, kHighsVarTypeContinuous, kHighsVarTypeInteger,
 };
 
-use crate::callback::{CallbackContext, CallbackGuard};
+use crate::callback::{CallbackContext, CallbackGuard, is_in_highs_callback};
 use crate::error::HighsError;
 use crate::types::{
     ControlResponse, CsrMip, HighsOptions, HighsProgress, HighsSolution, HighsStatus, ObjSense,
@@ -519,6 +519,24 @@ impl HighsModel {
         } else {
             DEFAULT_MIP_HEURISTIC_EFFORT
         };
+
+        // HiGHS maintains a thread-local task scheduler shared across models solved on
+        // the same thread, and rejects `Highs_run` if a subsequent solve requests a
+        // different nonzero `threads` count without resetting the scheduler first.
+        if threads > 0 {
+            let active_threads = unsafe { highs_sys::Highs_getThreadSchedulerNumThreads() };
+            if active_threads > 0 && active_threads != threads {
+                if is_in_highs_callback() {
+                    return Err(HighsError::InvalidOption {
+                        name: "threads",
+                        detail:
+                            "cannot reset HiGHS thread scheduler from inside an active HiGHS callback"
+                                .to_string(),
+                    });
+                }
+                unsafe { highs_sys::Highs_resetThreadScheduler(1) };
+            }
+        }
 
         // Always disable console stdout output and keep `output_flag = false`
         // until `CallbackGuard` is installed.

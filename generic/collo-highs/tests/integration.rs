@@ -920,3 +920,31 @@ fn callback_panic_unwinds_cleanly_without_ub() {
         .expect("model remains usable after caught callback panic");
     assert_eq!(recovery.status, HighsStatus::Optimal);
 }
+
+#[test]
+fn sequential_solves_with_different_thread_counts_reset_scheduler() {
+    let mip = build_multi_knapsack(18, 4, 0x1357_2468);
+    let mut ref_obj: Option<f64> = None;
+
+    for threads in [Some(4), None, Some(2), Some(1), Some(3), Some(1)] {
+        let mut model = HighsModel::from_csr(&mip.as_csr()).expect("valid model");
+        let sol = model
+            .solve(&HighsOptions {
+                threads,
+                disable_logging: true,
+                random_seed: Some(7),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("solve with threads={threads:?} failed: {e}"));
+        assert_eq!(sol.status, HighsStatus::Optimal);
+        let obj = sol.obj_value.expect("optimal objective");
+        if let Some(prev) = ref_obj {
+            assert!(
+                (obj - prev).abs() < 1e-6,
+                "objective changed across thread counts ({obj} vs {prev})"
+            );
+        } else {
+            ref_obj = Some(obj);
+        }
+    }
+}

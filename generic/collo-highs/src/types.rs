@@ -79,7 +79,8 @@ pub struct CsrMip<'a> {
 pub struct HighsOptions {
     /// Wall-clock time limit in seconds (`None` = unlimited). Must be finite and `>= 0.0`.
     pub time_limit_secs: Option<f64>,
-    /// Maximum number of threads (`None` = HiGHS automatic default). Must be `>= 1`.
+    /// Maximum number of threads (`None` = HiGHS automatic default `0`). Must be `>= 1` when `Some`.
+    /// Passing `None` (`0`) reuses an already-initialized thread-local HiGHS scheduler if present.
     pub threads: Option<usize>,
     /// When `true`, disables MIP primal heuristics (`mip_heuristic_effort = 0.0`).
     /// When `false`, restores the HiGHS default (`mip_heuristic_effort = 0.05`).

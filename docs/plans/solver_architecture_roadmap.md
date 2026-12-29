@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6 : tableau de bord GTK4 multi-moteurs & télémétrie complète).*
+*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6b : backend exact HiGHS in-process, sélecteur CoinCBC/HiGHS dans GTK4 & benchmarks A/B).*
 
 ### État d'avancement global
 
@@ -15,8 +15,8 @@
 | **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ✅ Terminé |
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
 | **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
-| **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | 📝 Planifié |
-| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, et éventuellement CoinCBC selon bilan 6b) | *À rédiger* | 📋 Planifié |
+| **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | ✅ Terminé |
+| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, en conservant `ExactBackend` CoinCBC / HiGHS) | *À rédiger* | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -49,13 +49,13 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 |---|---|---|
 | `generic/model-ir` (noyau, arène CSR, DFS, bornes, `specialize`, `DependencyGraph`, `filter`, `objectify`, `IrModelDesc`) | IR déclarative générique, source unique de vérité | **Pérenne** — complet (Plans 1 & 3 ✅) |
 | `generic/model-ir/src/eval.rs` (`CompiledEvaluator`, `EvalScratch`) | Évaluateur exact en `i64` : contraintes, `MinimalBlame`, `reconstruct_extras`, `eval_objective`, `eval_objective_by_tag` | **Pérenne** — en production dans GTK4 & Python (~2 ms sur Hogwarts) |
-| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`, `lower_to_ilp_problem_with_desc`, `IlpColumnMap`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète et reconstruction exacte des MIP starts (`Base`/`Extra`/`Helper`) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) et sur le backend CoinCBC coopératif (Plan 5 ✅) |
+| `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`, `lower_to_ilp_problem_with_desc`, `IlpColumnMap`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète et reconstruction exacte des MIP starts (`Base`/`Extra`/`Helper`) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) et sur les backends exacts coopératifs CoinCBC & HiGHS (Plans 5 & 6b ✅) |
 | `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
-| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) avec télémétrie multi-fils (`worker_id`, `worker_stats`, `first_solution_ms`, `IncumbentSource`) + orchestrateur natif coopératif bidirectionnel avec CoinCBC en sous-processus (`ir-coop` : `CbcPhase`, `CbcTelemetry`, flux de logs borné) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d, 5 & 6 ✅) |
-| `colloscopes/gtk4/src/editor/ir_solver/*` (`Dialog`, `ColloscopeMinimap`, `ConvergenceChart`, `CbcConsoleView`, `worker_views`, `CandidateStore`, `ScoreBreakdown`, `ConfigExtension`) | Tableau de bord non-modal multi-moteurs (`adw::ViewStack` + `adw::ViewSwitcher`, 0 bouton console) : KPIs permanents, grande miniature GPU + décomposition du score par `ConfiguredObjectiveTag`, courbe vectorielle primal/dual (`Globale` / `Locale`), bandeau vivant de mini-cartes cliquables, onglets par fil `Heuristique 1..N` et onglet `CoinCBC` avec console scrollable bornée | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–6 ✅) |
+| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) avec télémétrie multi-fils (`worker_id`, `worker_stats`, `first_solution_ms`, `IncumbentSource`) + orchestrateur natif coopératif bidirectionnel multi-backends (`ir-coop` : `ExactBackend::{CoinCbc, Highs}`, `EngineMode::ExactOnly`, `ExactPhase`, `ExactTelemetry`, `exact_common.rs`, `cbc_worker.rs` en sous-processus, `highs_worker.rs` *in-process*, flux de logs borné) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d, 5, 6 & 6b ✅) |
+| `colloscopes/gtk4/src/editor/ir_solver/*` (`Dialog`, `ColloscopeMinimap`, `ConvergenceChart`, `CbcConsoleView`, `worker_views`, `CandidateStore`, `ScoreBreakdown`, `ConfigExtension`) | Tableau de bord non-modal multi-moteurs (`adw::ViewStack` + `adw::ViewSwitcher`, 0 bouton console) : KPIs permanents, grande miniature GPU + décomposition du score par `ConfiguredObjectiveTag`, courbe vectorielle primal/dual (`Globale` / `Locale`), bandeau vivant de mini-cartes cliquables, onglets par fil `Heuristique 1..N`, sélecteur transactionnel **Moteur exact** (`CoinCBC` / `HiGHS`) dans `ConfigExtension` et onglet/console exact dynamiques | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–6b ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
-| `generic/ilp` + `generic/collo-cbc` | Représentation matricielle ILP et binding CoinCBC | **Pérenne** (backend ILP de référence ; CoinCBC reste prioritaire devant HiGHS au vu des résultats terrain) |
+| `generic/ilp` + `generic/collo-cbc` + `generic/collo-highs` | Représentation matricielle ILP, binding CoinCBC en sous-processus (`collo-cbc`) et wrapper Rust FFI sûr *in-process* autour de `highs-sys` (`collo-highs`, sans dépendance OS / prêt `wasm32-unknown-emscripten`, chargement CSR, `mip_heuristic_effort = 0.0`, callbacks logs/progression/injection à chaud) | **Pérenne** — deux backends exacts complémentaires au choix (Plans 5 & 6b ✅) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
 | `colloscopes/greedy-groups` | Heuristique gloutonne autonome de remplissage des listes de groupes | **Existant à conserver en l'état** — l'objectif métier d'un « bon découpage » reste un sujet de réflexion ouvert ; à terme unifiable dans `IrModel` (voir §5.4) |
 
@@ -77,15 +77,16 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4) sur l'IR *pour ensuite le remplacer*, on adopte une **stratégie Strangler** :
 - Au **Plan 3** (✅ terminé), `SolveConfig::build_ir` a posé la frontière unique `ConfiguredIrModel` devant l'ancien moteur de résolution (qui reste intact via un unique pont `SolveConfig::build_model` / `ColloscopeModel::legacy_model`).
 - Aux **Plans 4 et 5** (✅ terminés), le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct coopératif) a été construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
-- Au **Plan 6** (✅ terminé), l'interface du nouveau solveur a été refondue en un véritable tableau de bord multi-moteurs (télémétrie par fil heuristique, cycle de vie & console CoinCBC, courbe de convergence primal/dual, décomposition par famille `ConfiguredObjectiveTag`, stockage `CandidateStore` prêt pour le Plan 8) afin d'égaler et dépasser l'ancienne UI avant bascule.
+- Au **Plan 6** (✅ terminé), l'interface du nouveau solveur a été refondue en un véritable tableau de bord multi-moteurs (télémétrie par fil heuristique, cycle de vie & console exacte, courbe de convergence primal/dual, décomposition par famille `ConfiguredObjectiveTag`, stockage `CandidateStore` prêt pour le Plan 8) afin d'égaler et dépasser l'ancienne UI avant bascule.
+- Au **Plan 6b** (✅ terminé), **HiGHS** a été intégré *in-process* (`generic/collo-highs` + `highs_worker.rs`) en second backend exact au choix (`ExactBackend::{CoinCbc, Highs}`), sans sous-processus ni sérialisation RPC, et comparé objectivement à CoinCBC nettoyé en `--release`.
 - Au **Plan 7**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
 |---|---|---|
 | `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | ✅ **Fait au Plan 3** (`SolveConfig::build_ir` + export MPS direct via `lower_to_ilp_problem` ; il ne reste que le pont unique `SolveConfig::build_model`). |
 | `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 7** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
-| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6 pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
-| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` tourne *in-process* (Plans 4–4d) ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour la coopération CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 7**. |
+| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6b pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
+| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` et **HiGHS** (Plan 6b ✅) tournent *in-process* sans `SolverSubprocess` ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 7**. |
 | `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 7** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
 
 ---
@@ -214,17 +215,18 @@ Parameters + Colloscope + SolveConfig
   └─▶ SolveConfig::build_ir(...)                              [~115 ms sur Hogwarts, 100 % en IR — ✅ Plan 3]
         ├─ [Transitoire Plans 3-6] ──▶ lower_to_modeler_model (1 seul build) ──▶ ancien Conductor intact
         ├─ [Export MPS ✅ Plan 3]  ──▶ lower_to_ilp_problem (polarité complète) ──▶ .mps
-        └─ [Nouveau moteur IR, Plans 4–5] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
+        └─ [Nouveau moteur IR, Plans 4–6b] ──▶ IrModel / ConfiguredIrModel (construit en parallèle)
               ├─ Plans 4, 4b, 4c & 4d ✅ : Moteur Heuristique incrémental + LNS/ILS + Portefeuille coopératif (`generic/ir-solver`, 100 % Rust/WASM)
               │     ├─ émet des snapshots visuels (10–20 Hz) → miniature colloscope temps réel GTK4
               │     ├─ presolve coupes agrégées, MRV demandes, LCV, CBJ inter-époques
               │     └─ polissage *anytime* LNS/ILS (Pool Élite + *Large Ruin*) & portefeuille multi-graines (`SharedEliteHub`)
-              ├─ Plan 5 ✅ : Backend ILP direct coopératif (`generic/ir-coop` + `lower_to_ilp_problem_with_desc` → CoinCBC en sous-processus)
-              │     ├─ échange bidirectionnel via `SharedEliteHub` (warm-start initial + injection à chaud `ColloMailboxHeuristic` sans redémarrage)
-              │     └─ fournit incumbents validés par `CompiledEvaluator` + borne duale + preuves `Optimal` / `Infeasible`
+              ├─ Plans 5 & 6b ✅ : Backends ILP directs coopératifs (`generic/ir-coop` + `lower_to_ilp_problem_with_desc`, logique partagée `exact_common.rs`)
+              │     ├─ `ExactBackend::CoinCbc` (`cbc_worker.rs`) : sous-processus isolé + `ColloMailboxHeuristic` + mode nettoyé (`-heuristicsOnOff off`)
+              │     ├─ `ExactBackend::Highs` (`highs_worker.rs` → `generic/collo-highs`) : *in-process* (zéro sous-processus/RPC), CSR direct, `mip_heuristic_effort = 0.0`, multi-thread en `ExactOnly`
+              │     └─ échange bidirectionnel via `SharedEliteHub` + incumbents validés par `CompiledEvaluator` + borne duale + preuves `Optimal` / `Infeasible`
               └─ Pistes annexes (plus tard, hors chemin critique) :
                     ├─ Évaluateur incrémental *dirty-DAG* / Recuit simulé haute fréquence (si besoin mesuré)
-                    └─ Backends CP/ILP additionnels : Pumpkin (Rust/WASM), CP-SAT, HiGHS
+                    └─ Backends CP additionnels : Pumpkin (Rust/WASM), CP-SAT
 ```
 
 ---
@@ -254,8 +256,8 @@ Chaque moteur de résolution consomme cet `IrModel` selon ses forces :
 - **Vérificateur** → `CompiledEvaluator` (✅ déjà fait et instantané en production ~2 ms).
 - **Export MPS** → `lower_to_ilp_problem` → `collomatique_mps::generate_mps` (✅ déjà fait).
 - **Solveur Heuristique incrémental par époques + LNS/ILS + Portefeuille** (Plans 4 ✅, 4b ✅, 4c ✅, 4d ✅) → directement sur `IrModel` (100 % Rust, compatible WASM), observé en direct via la miniature temps réel, poli en *anytime* par LNS/ILS (*Large Ruin* + Pool Élite) et parallélisé via `SharedEliteHub`.
-- **Solveur ILP direct — CoinCBC en sous-processus coopératif** (Plan 5 ✅) → `generic/ir-coop` + `lower_to_ilp_problem_with_desc` (polarité complète, zéro `ilp-modeler`, coopération bidirectionnelle via `SharedEliteHub` : warm-start initial + injection à chaud `ColloMailboxHeuristic` sans redémarrage + borne duale et preuves exactes).
-- **Pistes annexes / futures (hors chemin critique)** : évaluateur incrémental (*dirty-DAG*) / recuit simulé à très haute fréquence (uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools), **HiGHS**.
+- **Solveurs ILP directs coopératifs — CoinCBC (sous-processus, Plan 5 ✅) et HiGHS (*in-process*, Plan 6b ✅)** → `generic/ir-coop` + `lower_to_ilp_problem_with_desc` (polarité complète, zéro `ilp-modeler`, cœur partagé `exact_common.rs`, coopération bidirectionnelle via `SharedEliteHub` : warm-start initial, injection à chaud sans redémarrage, désactivation des heuristiques primales redondantes en mode hybride, borne duale et preuves exactes).
+- **Pistes annexes / futures (hors chemin critique)** : évaluateur incrémental (*dirty-DAG*) / recuit simulé à très haute fréquence (uniquement si le profilage le justifie), **Pumpkin** (CP/LCG pur Rust / WASM), **CP-SAT** (OR-Tools).
 
 ### 5.2 Analyse technique de la méthode heuristique (recherche incrémentale par époques)
 
@@ -299,18 +301,19 @@ L'équivalent direct de cette idée sur `IrModel` pour le **Plan 4** repose sur 
 
 > **Point de vigilance anti-divergence** : parce que le moteur heuristique lit directement les structures de `IrModel`, il n'y a **aucune règle métier dupliquée**. Toute nouvelle contrainte ajoutée dans `ir_builder` (`better_balancing`, nouvelle périodicité, nouvelle règle d'appariement) est immédiatement comprise et respectée !
 
-### 5.3 CoinCBC direct coopératif en sous-processus (Plan 5) & pistes de solveurs annexes (Pumpkin, CP-SAT, HiGHS)
+### 5.3 Backends exacts coopératifs (CoinCBC sous-processus — Plan 5 & HiGHS *in-process* — Plan 6b) & pistes annexes (Pumpkin, CP-SAT)
 
-Une fois le moteur heuristique incrémental validé, renforcé et doté du polissage *anytime* LNS/ILS + portefeuille multi-graines (Plans 4, 4b, 4c et 4d ✅), le **Plan 5** (`docs/plans/plan5_direct_cbc_cooperative.md`) branche **CoinCBC en sous-processus directement sur `lower_to_ilp_problem`** (zéro `ilp-modeler`, polarité complète, aucune passe CBC de reconstruction d'extras) en **coopération bidirectionnelle** avec `ir-solver` autour de `SharedEliteHub` (warm-start initial reconstruit avec tous les `Helper`, injection à chaud sans redémarrage via un `CbcHeuristic` dédié, et retour des incumbents CBC vers les workers LNS/ILS). Le rôle de CoinCBC devient alors beaucoup plus simple : il n'a plus besoin des 6 stratégies historiques (`NoObjective`, `Fuzzy`, `FindClosest`, `Incremental` ILP…) pour trouver une première solution, et se concentre sur l'optimisation globale, les bornes duales et la preuve d'optimalité / d'infaisabilité.
+Une fois le moteur heuristique incrémental validé, renforcé et doté du polissage *anytime* LNS/ILS + portefeuille multi-graines (Plans 4, 4b, 4c et 4d ✅), le **Plan 5** (`docs/plans/plan5_direct_cbc_cooperative.md`) a branché **CoinCBC en sous-processus directement sur `lower_to_ilp_problem`** (zéro `ilp-modeler`, polarité complète, aucune passe CBC de reconstruction d'extras) en **coopération bidirectionnelle** avec `ir-solver` autour de `SharedEliteHub`. Le **Plan 6b** (`docs/plans/plan6b_highs_backend.md`) a ensuite généralisé `generic/ir-coop` (`ExactBackend::{CoinCbc, Highs}`) et intégré **HiGHS en mode *in-process*** via `generic/collo-highs` (`highs-sys`, zéro sous-processus, zéro sérialisation RPC, `mip_heuristic_effort = 0.0` en hybride, multi-thread natif en `ExactOnly`). Le rôle du moteur exact reste concentré sur les bornes duales, les coupes et la preuve d'optimalité / d'infaisabilité, laissant les heuristiques primales rapides à `ir-solver`.
 
 | Moteur | Horizon | Force principale & rôle |
 |---|---|---|
 | **1. Heuristique incrémentale par époques + LNS/ILS + Portefeuille** (Rust pur sur `IrModel`) | **Plans 4 ✅, 4b ✅, 4c ✅, 4d ✅** (cœur) | 1re solution rapide + polissage *anytime* par LNS/ILS (*Large Ruin* + Pool Élite), 100 % Rust / compatible WASM, visualisation live dans la miniature ; alimente et consomme `SharedEliteHub` |
-| **2. ILP direct coopératif — CoinCBC en sous-processus** (`generic/ir-coop` → `SolverSubprocess` → `collo-cbc`) | **Plan 5 ✅** (cœur) | Backend exact de référence isolé en sous-processus (meilleures heuristiques primales que HiGHS sur les problèmes Collomatique) ; warm-start + injection à chaud `ColloMailboxHeuristic`, bornes duales et preuve d'optimalité / d'infaisabilité |
-| **3. Pumpkin** (CP/LCG pur Rust, `ConSol-Lab/Pumpkin`) | **Annexe (plus tard)** | 100 % Rust, WASM natif, `Brancher` custom ; intéressant à explorer plus tard pour un portage Web/WASM ou comme réparateur CP, mais hors périmètre immédiat (API `0.5.x`, domaines `i32`, pas de relaxation LP) |
-| **4. CP-SAT** (OR-Tools) & **HiGHS** | **Annexe (optionnel)** | **CP-SAT** : très puissant mais packaging C++ lourd et hors WASM. **HiGHS** : systématiquement plus lent que CoinCBC sur les essais terrain ; basse priorité (à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM) |
+| **2. ILP direct coopératif — CoinCBC en sous-processus** (`generic/ir-coop` → `SolverSubprocess` → `collo-cbc`) | **Plan 5 ✅** (cœur) | Isolé en sous-processus, mode nettoyé (`-heuristicsOnOff off`) + `ColloMailboxHeuristic` ; coupes racine/nœuds très serrées sur petits MIP soft denses (`soft_4w_2s`), preuve rapide sur faisabilité warm-startée |
+| **3. ILP direct coopératif — HiGHS *in-process*** (`generic/ir-coop` → `generic/collo-highs` → `highs-sys`) | **Plan 6b ✅** (cœur) | Exécution *in-process* sans sous-processus ni RPC, multi-thread en `ExactOnly`, `mip_heuristic_effort = 0.0` en hybride ; nettement supérieur à CoinCBC en montée en charge sur les bornes duales des modèles moyens/grands (`soft_8w_3s`, `hogwarts_fixed`) et en respect strict du budget temps, et prêt `wasm32-unknown-emscripten` |
+| **4. Pumpkin** (CP/LCG pur Rust, `ConSol-Lab/Pumpkin`) | **Annexe (plus tard)** | 100 % Rust, WASM natif, `Brancher` custom ; intéressant à explorer plus tard pour un portage Web/WASM ou comme réparateur CP, mais hors périmètre immédiat (API `0.5.x`, domaines `i32`, pas de relaxation LP) |
+| **5. CP-SAT** (OR-Tools) | **Annexe (optionnel)** | Très puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à `ir-solver` + CoinCBC / HiGHS |
 
-*Note sur la preuve d'infaisabilité et d'optimalité* : un solveur heuristique ne peut pas prouver qu'une solution est `OPTIMAL` ni qu'un problème est `INFEASIBLE` (au sens global). Garder CoinCBC dans le moteur cible (Plan 5) reste donc indispensable pour ces deux garanties.
+*Note sur la preuve d'infaisabilité et d'optimalité* : un solveur heuristique ne peut pas prouver qu'une solution est `OPTIMAL` ni qu'un problème est `INFEASIBLE` (au sens global). Garder un solveur exact (CoinCBC / HiGHS) dans le moteur cible (Plans 5 & 6b) reste donc indispensable pour ces deux garanties.
 
 ### 5.4 Groupes de colle : un chantier de réflexion métier ouvert, mais unifiable dans `IrModel`
 
@@ -447,14 +450,72 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 6b — Intégration du backend exact HiGHS (*in-process* via `highs-sys`) — 📝 Planifié
+### Plan 6b — Intégration du backend exact HiGHS (*in-process* via `highs-sys`) — ✅ Terminé
 
-*Plan détaillé : `docs/plans/plan6b_highs_backend.md`.*
+*Plan détaillé : `docs/plans/plan6b_highs_backend.md` (commits `0628bce5`, `415967c0`, `fd32c117`, `880f51bc`, `a4842cee` + étape `6b.5`).*
 
-- Ajout de `cmake` dans `pkgs/nix/collomatique.nix` et création du crate léger `generic/collo-highs` (glue Rust sûr autour de `highs-sys`, sources embarquées, compatible `wasm32-unknown-emscripten`, zéro C++ glue) avec chargement CSR `Highs_passMip`, warm-start, `mip_heuristic_effort = 0.0`, callbacks logs/progression/annulation/injection à chaud.
-- Généralisation de `generic/ir-coop` (`ExactBackend::{CoinCbc, Highs}`, `EngineMode::ExactOnly`, `ExactTelemetry`, `exact_common.rs`) et exécution *in-process* de HiGHS dans un thread dédié (`highs_worker.rs`, zéro sous-processus, multi-thread en mode exact seul).
-- Sélecteur **Moteur exact (CoinCBC / HiGHS)** dans `ConfigExtension` (Option A, un seul moteur exact actif à la fois) et libellés dynamiques du tableau de bord GTK4.
-- Benchmark comparatif A/B **CoinCBC nettoyé vs HiGHS** en vue de décider d'un éventuel retrait ultérieur de CoinCBC.
+- **Nix (`cmake`) & wrapper sûr `generic/collo-highs` (`6b.1`, `0628bce5`, `415967c0`)** : ajout de `cmake` dans `pkgs/nix/collomatique.nix`, création du crate OS-agnostique `generic/collo-highs` (zéro `libc`/PTY/signaux POSIX, `highs-sys 1.16.1` compilé en Release même sous `cargo test`) exposant `HighsModel` (`RAII` + `Send` / `!Sync`), chargement CSR direct `Highs_passMip`, gestion exacte de `obj_constant` (primal & dual en min/max), warm-start `Highs_setSolution`, `mip_heuristic_effort = 0.0`, callbacks FFI protégés par `catch_unwind` (logs, progression, annulation `user_interrupt`, injection à chaud `kHighsCallbackMipUserSolution` vérifiée contre le bug amont #3381), et réinitialisation automatique du scheduler thread-local HiGHS (`Highs_getThreadSchedulerNumThreads` / `Highs_resetThreadScheduler`) lors d'un changement de nombre de fils entre résolutions séquentielles.
+- **Généralisation de `generic/ir-coop` (`6b.2`, `fd32c117`)** : `ExactBackend::{CoinCbc, Highs}`, `EngineMode::ExactOnly` (alias `serde` `CbcOnly`), `ExactPhase`, `ExactTelemetry { backend, ... }`, `CooperativeEvent::{ExactStatus, ExactLogLines}` (alias rétrocompatibles), allocation multi-fils `EngineSlotPlan` (`exact_threads = total_slots` pour `ExactOnly + Highs`), et extraction intégrale de la logique commune dans `exact_common.rs`.
+- **Coordinateur *in-process* `highs_worker.rs` (`6b.3`, `880f51bc`)** : conversion `ProblemDesc → CsrMip` en $O(\text{cols} + \text{rows} + \text{nnz})$ zéro `HashMap`, exécution directe *in-process* (zéro sous-processus, `EngineExe` jamais consulté), budget temps sous-seconde natif, validation systématique des incumbents par `CompiledEvaluator`, injection à chaud depuis `CooperativeHub`, et 5 tests d'intégration (`highs_coop.rs`).
+- **Câblage domaine & UI GTK4 (`6b.4`, `a4842cee`)** : réexports dans `constraints-colloscopes`, sélecteur transactionnel **Moteur exact** (`CoinCBC` / `HiGHS`) dans `ConfigExtension` (Option A, conforme `AGENTS.md`, `CoinCBC` par défaut), résumé d'allocation de cœurs dynamique, et libellés/onglet/console dynamiques via `backend.display_name()` dans `Dialog`, `worker_views` et `cbc_console` (toujours 0 bouton console).
+- **Tests domaine réels & benchmark A/B reproductible `--release` (`6b.5`)** : 3 tests d'intégration HiGHS dans `colloscopes/constraints-colloscopes/tests/ir_coop_real.rs` (4 fixtures publiques + infaisable, `hogwarts_fixed` hybride 5 s + télémétrie/logs + 1re solution, `tight_coupled_33s` preuve `Optimal`, tous avec un `EngineExe` factice inexistant), et banc A/B reproductible (`seed = 0xC01107A71C0E0001`) :
+
+```bash
+cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real bench_highs_vs_cbc -- --ignored --nocapture
+```
+
+#### Résultats mesurés en `--release` (CoinCBC vs HiGHS, `seed = 0xC01107A71C0E0001`)
+
+- **`soft_4w_2s`** — budget `5 s` — IR (`4 ms`) : `192` base, `1 472` extras, `496` contraintes, `1 561` objectifs, `4` époques — ILP : `1 664 × 3 024`
+
+| Config | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `716 ms` | `7 773.8` | `8 514.0` | `8.7%` | `18` | `1` | `0` | `Stopped` | `5.14 s` |
+| `Hybrid+HiGHS(clean)` | `258 ms` | `6 908.5` | `8 514.0` | `18.9%` | `2` | `1` | `0` | `Stopped` | `5.01 s` |
+| `Hybrid+HiGHS(def)` | `251 ms` | `6 924.8` | `8 514.0` | `18.7%` | `2` | `1` | `0` | `Stopped` | `5.01 s` |
+| `ExactOnly+CBC(1t)` | `674 ms` | `7 704.6` | `8 525.0` | `9.6%` | `6` | `0` | `4` | `Stopped` | `5.48 s` |
+| `ExactOnly+HiGHS(1t)` | `270 ms` | `6 984.8` | `8 525.0` | `18.1%` | `2` | `0` | `2` | `Stopped` | `5.00 s` |
+| `ExactOnly+HiGHS(4t)` | `234 ms` | `6 962.0` | `8 517.0` | `18.3%` | `1` | `0` | `2` | `Stopped` | `5.00 s` |
+
+- **`soft_8w_3s`** — budget `10 s` — IR (`18 ms`) : `960` base, `6 120` extras, `3 120` contraintes, `6 337` objectifs, `8` époques — ILP : `7 080 × 14 232`
+
+| Config | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `-` | `-` | `35 255.0` | `-` | `0` | `0` | `0` | `Stopped` | `12.07 s` |
+| `Hybrid+HiGHS(clean)` | `593 ms` | `23 951.1` | `35 902.0` | `33.3%` | `0` | `4` | `0` | `Stopped` | `10.03 s` |
+| `Hybrid+HiGHS(def)` | `588 ms` | `23 800.1` | `35 072.0` | `32.1%` | `0` | `3` | `0` | `Stopped` | `10.02 s` |
+| `ExactOnly+CBC(1t)` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `12.10 s` |
+| `ExactOnly+HiGHS(1t)` | `513 ms` | `24 144.7` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.04 s` |
+| `ExactOnly+HiGHS(4t)` | `511 ms` | `24 029.9` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.29 s` |
+
+- **`tight_coupled_33s`** — budget `8 s` — IR (`227 ms`) : `5 214` base, `474` extras, `107 538` contraintes, `0` objectifs, `20` époques — ILP : `5 688 × 113 226`
+
+| Config | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `1.95 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.33 s` |
+| `Hybrid+HiGHS(clean)` | `2.99 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `3.01 s` |
+| `Hybrid+HiGHS(def)` | `2.92 s` | `0.0` | `0.0` | `0.0% (OPT)` | `0` | `0` | `0` | `Optimal` | `2.94 s` |
+| `ExactOnly+CBC(1t)` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.11 s` |
+| `ExactOnly+HiGHS(1t)` | `2.98 s` | `0.0` | `0.0` | `0.0% (OPT)` | `1` | `0` | `1` | `Optimal` | `2.99 s` |
+| `ExactOnly+HiGHS(4t)` | `2.99 s` | `0.0` | `0.0` | `0.0% (OPT)` | `1` | `0` | `1` | `Optimal` | `3.00 s` |
+
+- **`hogwarts_fixed`** — budget `10 s` — IR (`118 ms`) : `3 498` base, `12 692` extras, `27 274` contraintes, `12 231` objectifs, `22` époques — ILP : `16 190 × 55 694`
+
+| Config | `t_dual` | `dual` | `primal` | `gap%` | `nodes` | `inj` | `exact_acc` | `status` | `t_tot` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| `Hybrid+CBC(clean)` | `-` | `-` | `32 709.0` | `-` | `0` | `0` | `0` | `Stopped` | `12.10 s` |
+| `Hybrid+HiGHS(clean)` | `3.91 s` | `2.8` | `32 595.9` | `100.0%` | `0` | `2` | `0` | `Stopped` | `10.07 s` |
+| `Hybrid+HiGHS(def)` | `3.92 s` | `2.8` | `33 053.0` | `100.0%` | `0` | `1` | `0` | `Stopped` | `10.08 s` |
+| `ExactOnly+CBC(1t)` | `-` | `-` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `12.07 s` |
+| `ExactOnly+HiGHS(1t)` | `4.06 s` | `2.8` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.04 s` |
+| `ExactOnly+HiGHS(4t)` | `4.16 s` | `2.8` | `-` | `-` | `0` | `0` | `0` | `Stopped` | `10.04 s` |
+
+#### Bilan objectif & enseignement pour le Plan 7
+
+1. **Hybride (`ir-solver` + exact) indétrônable** : sur les deux grandes instances à contraintes soft (`soft_8w_3s`, `hogwarts_fixed`), aucun solveur exact seul (`CoinCBC` ou `HiGHS`, même sur 4 fils) ne trouve de solution primale en 10 s, alors que le mode hybride trouve immédiatement des solutions vérifiées de haute qualité tout en recevant une borne duale et des injections à chaud (`inj = 1..4`).
+2. **HiGHS nettement supérieur en montée en charge et en réactivité** : 1ʳᵉ borne duale **2,5–3× plus rapide** sur `soft_4w_2s`, borne duale publiée en `~0,55 s` (`23 951`, écart `32–33 %`) sur `soft_8w_3s` et en `~3,9 s` sur `hogwarts_fixed` là où CoinCBC n'a toujours pas quitté la racine après 10 s, preuve `Optimal` en `2,99 s` en mode `ExactOnly` sur `tight_coupled_33s` (échec de `ExactOnly+CBC`), respect strict du budget temps (`10.0–10.3 s` vs `12.1 s` de dépassement sous-processus pour CBC), et zéro sous-processus / zéro RPC.
+3. **CoinCBC (`clean`) conserve un avantage réel sur petits MIP soft denses** : sur `soft_4w_2s`, CoinCBC serre nettement mieux la borne duale (`7 773.8`, écart `8.7 %` vs `6 908.5`, écart `18.9 %` pour HiGHS) et prouve légèrement plus vite `tight_coupled_33s` en hybride (`2.33 s` vs `2.94 s`).
+4. **Décision pour le Plan 7** : **conserver les deux moteurs derrière l'abstraction légère `ExactBackend`** pendant la bascule du Plan 7 (au lieu de supprimer prématurément CoinCBC), avec possibilité de promouvoir `ExactBackend::Highs` par défaut après retours sur colloscopes réels en production.
 
 ---
 
@@ -477,7 +538,7 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 - **Niveau 1 — Capture passive (périmètre du Plan 8)** :
   - Évaluation vectorielle par axes métier regroupant les `ConfiguredObjectiveTag` (`L1Anchor` / `CrossPeriod`, rotations & équilibrage, confort / incompatibilités, appariements).
-  - Maintien d'une petite archive bornée de solutions **non-dominées (front de Pareto)** et de champions par axe (ex. « Meilleure globale », « Plus proche de l'actuel », « Meilleures rotations », compromis intermédiaires) capturées au fil des candidats valides déjà produits par le portefeuille heuristique et CoinCBC, sans modifier l'algorithme de recherche ni alourdir la boucle chaude.
+  - Maintien d'une petite archive bornée de solutions **non-dominées (front de Pareto)** et de champions par axe (ex. « Meilleure globale », « Plus proche de l'actuel », « Meilleures rotations », compromis intermédiaires) capturées au fil des candidats valides déjà produits par le portefeuille heuristique et le moteur exact (CoinCBC / HiGHS), sans modifier l'algorithme de recherche ni alourdir la boucle chaude.
   - Sélecteur / comparateur léger dans le tableau de bord permettant de prévisualiser chaque solution de l'archive dans la grande miniature, comparer sa décomposition par famille, et importer celle choisie.
 - *(Ouverture ultérieure, hors Plan 8 : diversification active des poids par tag entre workers du portefeuille pour peupler un front de Pareto encore plus large ; articulation directe avec le chantier `todo_soft_constraint_weights.md`.)*
 
@@ -492,8 +553,8 @@ Ces sujets sont volontairement **sortis de la feuille de route principale** afin
   - L'évaluation UI est déjà instantanée (~2 ms avec `CompiledEvaluator`) ; un évaluateur incrémental (*dirty-DAG*) ne sera envisagé ultérieurement que si le profilage du LNS révèle que `CompiledEvaluator::eval_extras` limite le débit, ou si l'on ajoute un recuit simulé à très haute fréquence.
 - **Backends de résolution annexes (CP / ILP alternatifs)** :
   - **Pumpkin** (`ConSol-Lab/Pumpkin`, CP/LCG pur Rust, compatible WASM) : piste intéressante plus tard pour un éventuel portage Web/WASM ou un solveur CP sans C++.
-  - **CP-SAT** (OR-Tools) : puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à Heuristique + CoinCBC.
-  - **HiGHS** : promu au **Plan 6b** (`docs/plans/plan6b_highs_backend.md`) en mode *in-process* coopératif avec warm-start et `mip_heuristic_effort = 0.0`, à évaluer face à CoinCBC nettoyé (avec perspective de simplifier le packaging et d'ouvrir la voie à Emscripten/WASM).
+  - **CP-SAT** (OR-Tools) : puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à Heuristique + CoinCBC / HiGHS.
+  - **HiGHS** : ✅ **Intégré au Plan 6b** (`docs/plans/plan6b_highs_backend.md`) en mode *in-process* coopératif via `generic/collo-highs` (`highs-sys`, warm-start, injection à chaud, `mip_heuristic_effort = 0.0`, multi-thread en `ExactOnly`, prêt `wasm32-unknown-emscripten`).
 - **Sort de `rooms/` et retrait éventuel de `generic/ilp-modeler` du workspace** :
   - `rooms/` est un code prototype/référence gelé sur lequel on ne passe pas de temps pour l'instant. On ne touchera à `rooms/constraints-rooms` (pour supprimer les crates `generic/ilp-modeler` et `generic/ilp-modeler-derive` du workspace) que si/quand ce sera utile.
 - **Chantiers métier orthogonaux (débloqués par l'IR, planifiables librement)** :
