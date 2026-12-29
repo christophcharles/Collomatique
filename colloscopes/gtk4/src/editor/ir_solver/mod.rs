@@ -1,5 +1,4 @@
-//! Cooperative IR + HiGHS exact ILP solver UI (Plans 4–6c), isolated from the legacy
-//! `run_solver` module.
+//! Cooperative IR + HiGHS exact ILP solver UI (Plans 4–6c).
 
 pub mod candidates;
 pub mod cbc_console;

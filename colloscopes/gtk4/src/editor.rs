@@ -79,7 +79,6 @@ mod onboarding_guide;
 mod pairings;
 mod python_repl;
 mod run_python_script;
-mod run_solver;
 mod settings;
 mod slot_pairings;
 mod slots;

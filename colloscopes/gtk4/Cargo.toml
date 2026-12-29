@@ -20,7 +20,6 @@ collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" 
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-time = { path = "../../generic/time" }
 collomatique-ilp = { path = "../../generic/ilp" }
-collomatique-ilp-modeler = { path = "../../generic/ilp-modeler" }
 collomatique-ops = { path = "../../colloscopes/ops" }
 # Only for the Python version shown in the advanced tools panel. The library is
 # linked into this binary either way, through rpc-engine-colloscopes.
@@ -38,7 +37,6 @@ collomatique-ir-solver = { path = "../../generic/ir-solver" }
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
 collomatique-xlsx = { path = "../../colloscopes/xlsx" }
 collomatique-mps = { path = "../../generic/mps" }
-collomatique-strategies = { path = "../../generic/strategies" }
 collomatique-subprocesses = { path = "../../generic/subprocesses" }
 collomatique-ui-text = { path = "../../colloscopes/ui-text" }
 libadwaita = { version = "0.9", features = [ "v1_7" ] }

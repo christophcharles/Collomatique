@@ -480,7 +480,7 @@ impl SimpleComponent for Extension {
 impl ConfigExtension for Extension {
     type Value = IrSolveOptions;
 
-    const WINDOW_TITLE: &'static str = "Configuration du solveur (IR)";
+    const WINDOW_TITLE: &'static str = "Configuration de la résolution";
 
     fn set_value_msg(value: IrSolveOptions) -> ExtensionInput {
         ExtensionInput::SetOptions(value)
@@ -899,6 +899,11 @@ mod tests {
             assert!(!msg.is_empty());
             assert!(!msg.contains("CoinCBC"));
         }
+    }
+
+    #[test]
+    fn window_title_matches_promoted_resolution_dialog() {
+        assert_eq!(Extension::WINDOW_TITLE, "Configuration de la résolution");
     }
 
     #[test]
