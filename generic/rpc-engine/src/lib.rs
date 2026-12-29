@@ -187,7 +187,8 @@ fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), any
         .map_err(|e| anyhow!("Failed to build problem from desc: {:?}", e))?;
     eprintln!("Problem built ({:.2?})", t_build.elapsed());
 
-    let solver = ColloCbcSolver::with_disable_logging(request.disable_logging);
+    let solver = ColloCbcSolver::with_disable_logging(request.disable_logging)
+        .with_disable_heuristics(request.disable_heuristics);
     let obj_sense = problem.get_objective().get_sense();
 
     let num_vars = problem.get_variables().len();

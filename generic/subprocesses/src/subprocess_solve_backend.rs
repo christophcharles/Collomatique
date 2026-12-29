@@ -54,6 +54,7 @@ impl SolveBackend for SubprocessSolveBackend {
             time_limit: opts.time_limit,
             incumbent_time_limit: opts.incumbent_time_limit,
             disable_logging: opts.disable_logging,
+            disable_heuristics: false,
         };
 
         let (result_tx, result_rx) = futures::channel::oneshot::channel();

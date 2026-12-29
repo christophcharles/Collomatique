@@ -91,6 +91,17 @@ pub struct CooperativeConfig {
     /// Whether to silence CoinCBC's native stdout/stderr log output (default: `true`).
     #[cfg_attr(feature = "serde", serde(default = "default_true"))]
     pub cbc_disable_logging: bool,
+    /// Optional override for disabling CoinCBC's built-in primal heuristics
+    /// (`-heuristicsOnOff off`, keeping presolve, cuts, branch-and-cut, and live
+    /// incumbent injection via `ColloMailboxHeuristic`).
+    ///
+    /// - `None` (default / auto): disabled in [`EngineMode::HybridCooperative`] once
+    ///   an initial heuristic warm-start is available, enabled otherwise (`CbcOnly` or
+    ///   no warm-start yet).
+    /// - `Some(true)`: always disable CBC's built-in primal heuristics.
+    /// - `Some(false)`: always keep CBC's built-in primal heuristics enabled.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cbc_disable_heuristics: Option<bool>,
     /// Underlying `ir-solver` heuristic configuration (time limit, seed, stop-on-first-solution,
     /// LNS knobs, snapshot cadence, etc.).
     #[cfg_attr(feature = "serde", serde(default))]
@@ -107,6 +118,7 @@ impl Default for CooperativeConfig {
             cbc_warm_start_wait_ms: DEFAULT_CBC_WARM_START_WAIT_MS,
             cbc_live_injection: true,
             cbc_disable_logging: true,
+            cbc_disable_heuristics: None,
             heuristic: HeuristicConfig::default(),
         }
     }
@@ -481,6 +493,7 @@ mod tests {
             cbc_warm_start_wait_ms: 750,
             cbc_live_injection: false,
             cbc_disable_logging: false,
+            cbc_disable_heuristics: Some(true),
             heuristic: HeuristicConfig::default(),
         };
         cfg.heuristic.time_limit_ms = Some(5_000);

@@ -592,6 +592,23 @@ enum CbcEvent {
     Result(IlpResult),
 }
 
+/// Decide whether CoinCBC's built-in primal heuristics (`-heuristicsOnOff off`)
+/// should be disabled for this run.
+///
+/// When `override_flag` is `None` (default), disables built-in heuristics in
+/// [`EngineMode::HybridCooperative`] once an initial heuristic warm-start is
+/// available, so CoinCBC dedicates its CPU to presolve, cutting planes,
+/// dual-bound progression, and Branch & Cut (while still accepting live
+/// heuristic incumbents via `ColloMailboxHeuristic`).
+#[inline]
+pub(crate) fn resolve_cbc_disable_heuristics(
+    mode: EngineMode,
+    has_warm_start: bool,
+    override_flag: Option<bool>,
+) -> bool {
+    override_flag.unwrap_or(mode == EngineMode::HybridCooperative && has_warm_start)
+}
+
 /// Run the 4-phase CoinCBC subprocess coordinator inside `run_cooperative_portfolio`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cbc_coordinator<B, E, C, O>(
@@ -719,12 +736,19 @@ where
     // -----------------------------------------------------------------------
     // Phase C — Subprocess spawn & bidirectional cooperative event loop
     // -----------------------------------------------------------------------
+    let disable_heuristics = resolve_cbc_disable_heuristics(
+        config.engine_mode,
+        warm_start.is_some(),
+        config.cbc_disable_heuristics,
+    );
+
     let ilp_cfg = IlpSolverConfig {
         problem_desc,
         warm_start,
         time_limit: residual_time_limit,
         incumbent_time_limit: TimeLimit::none(),
         disable_logging: config.cbc_disable_logging,
+        disable_heuristics,
     };
 
     let (event_tx, event_rx) = mpsc::channel::<CbcEvent>();
@@ -1864,5 +1888,47 @@ mod tests {
             vec![CbcPhase::WaitingWarmStart, CbcPhase::Skipped],
             "expected WaitingWarmStart -> Skipped, got {phases:?}"
         );
+    }
+
+    #[test]
+    fn resolve_cbc_disable_heuristics_policy() {
+        // Auto mode (None): disabled only in HybridCooperative with a warm-start.
+        assert!(resolve_cbc_disable_heuristics(
+            EngineMode::HybridCooperative,
+            true,
+            None
+        ));
+        assert!(!resolve_cbc_disable_heuristics(
+            EngineMode::HybridCooperative,
+            false,
+            None
+        ));
+        assert!(!resolve_cbc_disable_heuristics(
+            EngineMode::CbcOnly,
+            true,
+            None
+        ));
+        assert!(!resolve_cbc_disable_heuristics(
+            EngineMode::CbcOnly,
+            false,
+            None
+        ));
+        assert!(!resolve_cbc_disable_heuristics(
+            EngineMode::HeuristicOnly,
+            true,
+            None
+        ));
+
+        // Explicit overrides always win.
+        assert!(!resolve_cbc_disable_heuristics(
+            EngineMode::HybridCooperative,
+            true,
+            Some(false)
+        ));
+        assert!(resolve_cbc_disable_heuristics(
+            EngineMode::CbcOnly,
+            false,
+            Some(true)
+        ));
     }
 }

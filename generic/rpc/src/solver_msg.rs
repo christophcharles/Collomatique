@@ -23,6 +23,10 @@ pub struct IlpSolveRequest {
     /// [IlpSolveRequest::time_limit]: the solve stops at whichever comes first.
     pub incumbent_time_limit: collomatique_time::TimeLimit,
     pub disable_logging: bool,
+    /// Disable CoinCBC's built-in primal heuristics (`-heuristicsOnOff off`) while
+    /// preserving presolve, cutting planes, branch-and-cut, and live incumbent injection.
+    #[serde(default)]
+    pub disable_heuristics: bool,
 }
 
 impl From<&IlpSolveRequest> for SerializedIlpProblem {

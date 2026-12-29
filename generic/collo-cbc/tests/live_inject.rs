@@ -598,3 +598,67 @@ fn callback_panic_unwinds_cleanly_without_poisoning_lock() {
     assert_eq!(res.status, Status::Optimal);
     assert!((res.obj_value - 2.0).abs() < 1e-6);
 }
+
+#[test]
+fn live_inject_works_with_heuristics_on_off_disabled() {
+    // Regression pin for dual-focused CBC mode (`-heuristicsOnOff off`):
+    // disabling CBC's built-in primal heuristics must NOT disable our custom
+    // `ColloMailboxHeuristic`, which must still accept live-injected incumbents
+    // immediately on preprocessed models.
+    let (b, opt_sol, subopt_sol) = build_minimize_instance();
+    let opt_obj = eval_obj(&b, &opt_sol);
+    let desc = b.build();
+
+    let mut model = Model::new();
+    model.load_problem(&desc);
+    model.set_log_level(0);
+    model.set_disable_cuts(true);
+    model.set_disable_heuristics(true);
+    model.set_mip_start(&subopt_sol);
+
+    let mut inject_node: Option<i32> = None;
+    let mut accept_node: Option<i32> = None;
+
+    let result = model.solve_with_control(|p| {
+        if let IncumbentEvent::Reconstructed {
+            objective,
+            solution,
+        } = &p.incumbent
+        {
+            b.assert_feasible(solution);
+            if inject_node.is_some() && accept_node.is_none() && (*objective - opt_obj).abs() < 1e-4
+            {
+                accept_node = Some(p.node_count);
+            }
+        }
+
+        if p.event_type == EventType::Tick {
+            return CallbackResponse::continue_solving();
+        }
+
+        if inject_node.is_none() && p.event_type == EventType::TreeStatus && p.node_count >= 5 {
+            inject_node = Some(p.node_count);
+            return CallbackResponse::inject_and_continue(opt_sol.clone());
+        }
+
+        if let Some(inj) = inject_node
+            && p.node_count >= inj + 5
+        {
+            return CallbackResponse::stop();
+        }
+
+        CallbackResponse::continue_solving()
+    });
+
+    assert!(matches!(result.status, Status::Stopped | Status::Optimal));
+    let final_sol = result.solution.expect("expected final solution");
+    b.assert_feasible(&final_sol);
+    assert!((result.obj_value - opt_obj).abs() < 1e-5);
+    let inj = inject_node.expect("expected live injection to trigger");
+    let acc = accept_node
+        .expect("ColloMailboxHeuristic must accept live injection under heuristicsOnOff=off");
+    assert!(
+        acc <= inj + 2,
+        "expected immediate acceptance under heuristicsOnOff=off (inject_node={inj}, accept_node={acc})"
+    );
+}

@@ -42,6 +42,7 @@ fn map_config_data_to_cols<V: UsableData>(
 
 pub struct ColloCbcSolver {
     disable_logging: bool,
+    disable_heuristics: bool,
 }
 
 pub struct ColloCbcBuiltModel<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> {
@@ -182,12 +183,24 @@ impl ColloCbcSolver {
         unbuffer_cbc_output();
         ColloCbcSolver {
             disable_logging: true,
+            disable_heuristics: false,
         }
     }
 
     pub fn with_disable_logging(disable_logging: bool) -> Self {
         unbuffer_cbc_output();
-        ColloCbcSolver { disable_logging }
+        ColloCbcSolver {
+            disable_logging,
+            disable_heuristics: false,
+        }
+    }
+
+    /// Disable CoinCBC's built-in primal heuristics (`-heuristicsOnOff off`) while
+    /// keeping presolve, cutting planes, branch-and-cut, and live incumbent
+    /// injection (`ColloMailboxHeuristic`) active.
+    pub fn with_disable_heuristics(mut self, disable_heuristics: bool) -> Self {
+        self.disable_heuristics = disable_heuristics;
+        self
     }
 
     fn build_model_internal<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>>(
@@ -293,6 +306,10 @@ impl ColloCbcSolver {
             model.set_log_level(0);
         } else {
             model.set_parameter("log", "1");
+        }
+
+        if self.disable_heuristics {
+            model.set_disable_heuristics(true);
         }
 
         if let Some(hint) = hint {

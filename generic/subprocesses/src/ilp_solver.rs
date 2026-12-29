@@ -17,6 +17,9 @@ pub struct IlpSolverConfig {
     /// [IlpSolverConfig::time_limit]: the solve stops at whichever comes first.
     pub incumbent_time_limit: collomatique_time::TimeLimit,
     pub disable_logging: bool,
+    /// Disable CoinCBC's built-in primal heuristics (`-heuristicsOnOff off`) while
+    /// preserving presolve, cutting planes, branch-and-cut, and live incumbent injection.
+    pub disable_heuristics: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +337,7 @@ impl SolverSubprocess {
             time_limit: config.time_limit,
             incumbent_time_limit: config.incumbent_time_limit,
             disable_logging: config.disable_logging,
+            disable_heuristics: config.disable_heuristics,
         };
         let serialized = SerializedIlpProblem::from(request);
         let init_msg = InitMsg::<NoApp>::SolveIlp(serialized);
