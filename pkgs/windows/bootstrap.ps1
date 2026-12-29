@@ -193,10 +193,13 @@ $Packages = @(
     }
     @{
         # Used by highs-sys at cargo build time to compile the bundled HiGHS
-        # solver. --scope machine installs it under Program Files.
+        # solver. CMake >= 4.2 is required for the "Visual Studio 18 2026"
+        # generator that cmake-rs selects when VS 2026 is installed.
+        # --scope machine installs it under Program Files; --force lets winget
+        # upgrade an older preinstalled CMake in place when Verify rejects it.
         Id     = 'Kitware.CMake'
         Name   = 'CMake'
-        Extra  = @('--scope', 'machine')
+        Extra  = @('--scope', 'machine', '--force')
         Verify = { [bool](Get-CmakePath) }
     }
     @{
@@ -247,7 +250,9 @@ $IsccCandidates = @(
 
 # CMake and LLVM may not be on PATH in the current session right after install
 # (or if the installer did not add them to PATH), so fall back to their standard
-# machine-wide install locations.
+# machine-wide install locations. CMake >= 4.2 is needed for the
+# "Visual Studio 18 2026" generator.
+$CmakeMinVersion     = [version]'4.2'
 $CmakeDefaultPath    = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
 $LibClangDefaultPath = Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'
 
@@ -284,12 +289,37 @@ function Get-IsccPath {
     return ($IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
 }
 
-# Where cmake.exe is, or $null.
+# Version of a cmake.exe binary, or $null.
+function Get-CmakeVersion {
+    param([string]$ExePath)
+    if (-not (Test-Path $ExePath -PathType Leaf)) { return $null }
+    $line = (& $ExePath --version 2>$null | Select-Object -First 1)
+    if ("$line" -match 'cmake version (\d+\.\d+(?:\.\d+)?)') {
+        return [version]$Matches[1]
+    }
+    return $null
+}
+
+# Where a usable cmake.exe (>= $CmakeMinVersion) is, or $null. Checks the
+# standard Kitware install under Program Files first so an older cmake bundled
+# by another tool on PATH cannot shadow it.
 function Get-CmakePath {
-    $cmd = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-    if ($cmd) { return $cmd.Source }
-    if (Test-Path $CmakeDefaultPath) { return $CmakeDefaultPath }
+    $candidates = @()
+    if (Test-Path $CmakeDefaultPath -PathType Leaf) {
+        $candidates += $CmakeDefaultPath
+    }
+    $cmds = @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) {
+        if ($cmd.Source -and ($candidates -notcontains $cmd.Source)) {
+            $candidates += $cmd.Source
+        }
+    }
+    foreach ($exe in $candidates) {
+        $ver = Get-CmakeVersion $exe
+        if ($ver -and ($ver -ge $CmakeMinVersion)) {
+            return $exe
+        }
+    }
     return $null
 }
 
@@ -679,7 +709,7 @@ $cmake = Get-CmakePath
 if ($cmake) {
     Write-Note "cmake: $(& $cmake --version 2>$null | Select-Object -First 1) ($cmake)"
 } else {
-    Write-Note "cmake: NOT FOUND (checked PATH and $CmakeDefaultPath)"
+    Write-Note "cmake: NOT FOUND >= $CmakeMinVersion (checked $CmakeDefaultPath and PATH)"
 }
 
 $libclang = Get-LibClangPath

@@ -458,22 +458,51 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 # highs-sys compiles the bundled HiGHS C++ solver via CMake during cargo build.
-$CmakeCmd = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue |
-    Select-Object -First 1
-if (-not $CmakeCmd) {
-    $CmakeDefaultDir = Join-Path $env:ProgramFiles 'CMake\bin'
-    if (Test-Path (Join-Path $CmakeDefaultDir 'cmake.exe')) {
-        $env:PATH = $CmakeDefaultDir + ';' + $env:PATH
-        $CmakeCmd = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue |
-            Select-Object -First 1
+# CMake >= 4.2 is required for the "Visual Studio 18 2026" generator that
+# cmake-rs picks when VS 2026 is installed. Check Kitware's standard install
+# under Program Files first so an older cmake bundled by another tool on PATH
+# cannot shadow it, and export CMAKE so cmake-rs invokes this exact binary.
+$CmakeMinVersion  = [version]'4.2'
+$CmakeDefaultPath = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+$CmakeCandidates  = @()
+if (Test-Path $CmakeDefaultPath -PathType Leaf) {
+    $CmakeCandidates += $CmakeDefaultPath
+}
+foreach ($cmd in @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    if ($cmd.Source -and ($CmakeCandidates -notcontains $cmd.Source)) {
+        $CmakeCandidates += $cmd.Source
     }
 }
-if (-not $CmakeCmd) {
-    Write-Fail "cmake is not in PATH and not at $(Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe')."
-    Write-Note "highs-sys needs CMake to compile HiGHS. Run pkgs\windows\bootstrap.ps1,"
+$CmakePath    = $null
+$CmakeVersion = $null
+$CmakeSeen    = @()
+foreach ($exe in $CmakeCandidates) {
+    $line = (& $exe --version 2>$null | Select-Object -First 1)
+    $CmakeSeen += "$exe ($line)"
+    if ("$line" -match 'cmake version (\d+\.\d+(?:\.\d+)?)') {
+        $ver = [version]$Matches[1]
+        if ($ver -ge $CmakeMinVersion) {
+            $CmakePath    = $exe
+            $CmakeVersion = $ver
+            break
+        }
+    }
+}
+if (-not $CmakePath) {
+    Write-Fail "cmake >= $CmakeMinVersion is required (for the Visual Studio 18 2026 generator)."
+    if ($CmakeSeen.Count -gt 0) {
+        Write-Note "found only older cmake installation(s):"
+        foreach ($item in $CmakeSeen) { Write-Note "  $item" }
+    } else {
+        Write-Note "no cmake.exe found in $CmakeDefaultPath or PATH."
+    }
+    Write-Note "run pkgs\windows\bootstrap.ps1 to install/upgrade Kitware.CMake,"
     Write-Note "or open a new terminal if it has already run."
     exit 1
 }
+$CmakeDir = Split-Path -Parent $CmakePath
+$env:PATH  = $CmakeDir + ';' + $env:PATH
+$env:CMAKE = $CmakePath
 
 # highs-sys also runs bindgen, which loads libclang.dll. Honor LIBCLANG_PATH if
 # already set; otherwise fall back to the default LLVM install or beside clang.
@@ -509,10 +538,38 @@ if (-not $LibClangDir) {
 }
 $env:LIBCLANG_PATH = $LibClangDir
 
+# bindgen parses highs_c_api.h with libclang; if INCLUDE is unset outside
+# vcvars64.bat, older LLVM builds may not auto-detect VS 2026's MSVC/SDK header
+# paths. Populate INCLUDE only from VS 18's vcvars64.bat when unset.
+if (-not [Environment]::GetEnvironmentVariable('INCLUDE')) {
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $VsWhere -PathType Leaf) {
+        $VsPath = & $VsWhere -products '*' -version '[18.0,19.0)' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath -latest 2>$null | Select-Object -First 1
+        if ($VsPath) {
+            $VcVars = Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat'
+            if (Test-Path $VcVars -PathType Leaf) {
+                $env:_COLLO_VCVARS = $VcVars
+                try {
+                    $incLine = & cmd.exe /d /c 'call "%_COLLO_VCVARS%" >nul 2>&1 && set INCLUDE' 2>$null |
+                        Where-Object { $_ -like 'INCLUDE=*' } |
+                        Select-Object -First 1
+                    if ($incLine) {
+                        $env:INCLUDE = $incLine.Substring('INCLUDE='.Length)
+                    }
+                } finally {
+                    Remove-Item Env:_COLLO_VCVARS -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
 Write-Step "building $CargoPackage (release)"
 Write-Note "PKG_CONFIG_PATH: $env:PKG_CONFIG_PATH"
 Write-Note "PYO3_PYTHON:     $env:PYO3_PYTHON"
-Write-Note "cmake:           $($CmakeCmd.Source)"
+Write-Note "cmake:           $CmakePath ($CmakeVersion)"
 Write-Note "LIBCLANG_PATH:   $env:LIBCLANG_PATH"
 Write-Note "target dir:      $CargoTarget"
 Write-Host
