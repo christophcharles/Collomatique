@@ -1055,7 +1055,7 @@ fn assert_event_stream_invariants(label: &str, events: &[IrSolverEvent], outcome
                     "{label}: Finished best_solution objective"
                 );
             }
-            IrSolverEvent::Snapshot(_) => {}
+            IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
         }
     }
 

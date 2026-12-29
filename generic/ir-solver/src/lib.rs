@@ -7,6 +7,7 @@ pub mod clock;
 pub mod compile;
 pub mod lns;
 pub mod objective;
+pub mod pareto;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod portfolio;
 pub mod propagator;
@@ -19,6 +20,12 @@ pub mod types;
 mod tests;
 
 pub use lns::{DEFAULT_ELITE_POOL_CAPACITY, MAX_ELITE_POOL_CAPACITY};
+pub use pareto::{
+    DEFAULT_PARETO_CURATED_SOLUTIONS, DEFAULT_PARETO_EMIT_INTERVAL_MS, DEFAULT_PARETO_FRONT_SIZE,
+    DEFAULT_PARETO_MAX_COMPROMISE_DEGRADATION_RATIO, MAX_PARETO_CURATED_SOLUTIONS,
+    MAX_PARETO_FRONT_SIZE, ParetoArchive, ParetoConfig, ParetoPlan, ParetoRole, ParetoSolution,
+    is_pareto_active,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use portfolio::{CooperativeHub, run_cooperative_portfolio};
 pub use search::HeuristicSolver;

@@ -457,7 +457,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Incumbent(_) => incumbent_events += 1,
                 IrSolverEvent::Finished(_) => finished_events += 1,
-                IrSolverEvent::Snapshot(_) => {}
+                IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
             },
         )
         .expect("multi-thread portfolio facade with events succeeds");
@@ -536,7 +536,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Incumbent(_) => incumbent_events += 1,
                 IrSolverEvent::Finished(_) => finished_events += 1,
-                IrSolverEvent::Snapshot(_) => {}
+                IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
             },
         )
         .expect("HeuristicOnly cooperative facade with events succeeds");

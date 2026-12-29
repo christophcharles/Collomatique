@@ -442,6 +442,7 @@ impl<'a> SharedEliteHub<'a> {
                 status,
                 best_solution: global_best,
                 stats: final_stats,
+                pareto_archive: Default::default(),
             };
             (final_snaps, outcome)
         };
@@ -1736,6 +1737,7 @@ mod tests {
                 match ev {
                     IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
                     IrSolverEvent::Snapshot(_) => snapshots += 1,
+                    IrSolverEvent::ParetoArchive(_) => {}
                     IrSolverEvent::Finished(out) => {
                         finished.push(out);
                         last_was_finished = true;
@@ -1809,6 +1811,7 @@ mod tests {
                     streamed_stats.push(snap.stats.clone());
                     snapshots.push(snap);
                 }
+                IrSolverEvent::ParetoArchive(_) => {}
                 IrSolverEvent::Finished(out) => {
                     streamed_stats.push(out.stats.clone());
                     finished.push(out);
@@ -1948,7 +1951,7 @@ mod tests {
                         cancel_snap_cb.cancel();
                     }
                     IrSolverEvent::Finished(_) => finished_snap += 1,
-                    IrSolverEvent::Incumbent(_) => {}
+                    IrSolverEvent::Incumbent(_) | IrSolverEvent::ParetoArchive(_) => {}
                 }
             })
             .unwrap();
@@ -1969,7 +1972,7 @@ mod tests {
                         cancel_inc_cb.cancel();
                     }
                     IrSolverEvent::Finished(_) => finished_inc += 1,
-                    IrSolverEvent::Snapshot(_) => {}
+                    IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
                 }
             })
             .unwrap();
@@ -2423,7 +2426,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
                 IrSolverEvent::Finished(out) => finished.push(out),
-                IrSolverEvent::Snapshot(_) => {}
+                IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
             },
             |hub, evaluator| -> Result<(), &'static str> {
                 let first = hub
@@ -2516,7 +2519,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Finished(out) => finished.push(out),
                 IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
-                IrSolverEvent::Incumbent(_) => {}
+                IrSolverEvent::Incumbent(_) | IrSolverEvent::ParetoArchive(_) => {}
             },
             |hub, _evaluator| -> Result<(), &'static str> {
                 let (_, _, best_obj) = hub
@@ -2666,6 +2669,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
                 IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
+                IrSolverEvent::ParetoArchive(_) => {}
                 IrSolverEvent::Finished(out) => finished.push(out),
             },
             |hub, evaluator| -> Result<(), &'static str> {
@@ -3087,6 +3091,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
                 IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                IrSolverEvent::ParetoArchive(_) => {}
                 IrSolverEvent::Finished(out) => finished.push(out),
             },
         )
@@ -3200,7 +3205,7 @@ mod tests {
             |ev| match ev {
                 IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
                 IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
-                IrSolverEvent::Finished(_) => {}
+                IrSolverEvent::ParetoArchive(_) | IrSolverEvent::Finished(_) => {}
             },
             |hub, evaluator| -> Result<(), &'static str> {
                 let mut scratch = evaluator.new_scratch();

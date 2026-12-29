@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use collomatique_model_ir::{BaseVarId, EvalError, IrModel};
 
 use crate::lns::{DEFAULT_ELITE_POOL_CAPACITY, MAX_ELITE_POOL_CAPACITY};
+use crate::pareto::{ParetoArchive, ParetoConfig};
 
 /// One ordered phase of the epoch-based constructive search.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +266,9 @@ pub struct SolveOutcome {
     pub status: SolveStatus,
     pub best_solution: Option<IncumbentSolution>,
     pub stats: SolverStats,
+    /// Curated passive multi-criteria Pareto archive collected during the solve.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pareto_archive: ParetoArchive,
 }
 
 /// Event emitted on the streaming channel during solving.
@@ -273,6 +277,7 @@ pub struct SolveOutcome {
 pub enum IrSolverEvent {
     Snapshot(VisualSnapshot),
     Incumbent(IncumbentSolution),
+    ParetoArchive(ParetoArchive),
     Finished(SolveOutcome),
 }
 
@@ -362,6 +367,9 @@ pub struct HeuristicConfig {
     /// portfolio solves (`1..=MAX_ELITE_POOL_CAPACITY`, default: `8`).
     #[cfg_attr(feature = "serde", serde(default = "default_elite_pool_capacity"))]
     pub elite_pool_capacity: usize,
+    /// Passive multi-criteria Pareto archive configuration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub pareto: ParetoConfig,
 }
 
 impl Default for HeuristicConfig {
@@ -380,6 +388,7 @@ impl Default for HeuristicConfig {
             lns_repair_backtrack_budget: DEFAULT_LNS_REPAIR_BACKTRACK_BUDGET,
             threads: None,
             elite_pool_capacity: DEFAULT_ELITE_POOL_CAPACITY,
+            pareto: ParetoConfig::default(),
         }
     }
 }
@@ -413,6 +422,7 @@ impl HeuristicConfig {
                 "elite_pool_capacity must be in 1..=MAX_ELITE_POOL_CAPACITY",
             ));
         }
+        self.pareto.validate()?;
         Ok(())
     }
 
@@ -445,6 +455,7 @@ mod tests {
         assert_eq!(cfg.threads, None);
         assert_eq!(cfg.elite_pool_capacity, DEFAULT_ELITE_POOL_CAPACITY);
         assert_eq!(cfg.elite_pool_capacity, 8);
+        assert_eq!(cfg.pareto, ParetoConfig::default());
         assert!((1..=DEFAULT_AUTO_MAX_THREADS).contains(&cfg.effective_threads()));
         assert!(cfg.validate().is_ok());
     }
@@ -532,6 +543,15 @@ mod tests {
             };
             assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
         }
+
+        cfg = HeuristicConfig {
+            pareto: ParetoConfig {
+                max_front_size: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(matches!(cfg.validate(), Err(SolveError::InvalidConfig(_))));
 
         // Zero noise, zero snapshot_interval_ms, disabled LNS with budget >= 1, explicit threads >= 1,
         // and boundary elite_pool_capacity values (1 and MAX_ELITE_POOL_CAPACITY) are valid.
@@ -714,11 +734,51 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&inc_ev).unwrap()).unwrap();
         assert_eq!(inc_ev, inc_back);
 
+        let pareto_archive = ParetoArchive {
+            revision: 7,
+            front_size: 12,
+            active_axes: vec![true, true, false, true],
+            solutions: vec![
+                crate::pareto::ParetoSolution {
+                    id: 1,
+                    role: crate::pareto::ParetoRole::GlobalBest,
+                    base_values: vec![0, 1],
+                    objective: 10.0,
+                    axis_scores: vec![3.0, 7.0, 0.0, 0.0],
+                    found_at_ms: 15,
+                    source: IncumbentSource::HeuristicWorker(1),
+                },
+                crate::pareto::ParetoSolution {
+                    id: 2,
+                    role: crate::pareto::ParetoRole::AxisChampion { axes: vec![0, 3] },
+                    base_values: vec![1, 0],
+                    objective: 14.0,
+                    axis_scores: vec![1.0, 13.0, 0.0, 0.0],
+                    found_at_ms: 22,
+                    source: IncumbentSource::ExternalExact,
+                },
+                crate::pareto::ParetoSolution {
+                    id: 3,
+                    role: crate::pareto::ParetoRole::Compromise,
+                    base_values: vec![1, 1],
+                    objective: 11.5,
+                    axis_scores: vec![2.0, 9.5, 0.0, 0.0],
+                    found_at_ms: 30,
+                    source: IncumbentSource::Unknown,
+                },
+            ],
+        };
+        let pareto_ev = IrSolverEvent::ParetoArchive(pareto_archive.clone());
+        let pareto_ev_back: IrSolverEvent =
+            serde_json::from_str(&serde_json::to_string(&pareto_ev).unwrap()).unwrap();
+        assert_eq!(pareto_ev, pareto_ev_back);
+
         for status in [SolveStatus::Exhausted, SolveStatus::Optimal] {
             let fin = IrSolverEvent::Finished(SolveOutcome {
                 status,
                 best_solution: Some(inc.clone()),
                 stats: stats.clone(),
+                pareto_archive: pareto_archive.clone(),
             });
             let fin_back: IrSolverEvent =
                 serde_json::from_str(&serde_json::to_string(&fin).unwrap()).unwrap();
@@ -752,7 +812,15 @@ mod tests {
         assert_eq!(cfg.lns_repair_backtrack_budget, 256);
         assert_eq!(cfg.threads, None);
         assert_eq!(cfg.elite_pool_capacity, DEFAULT_ELITE_POOL_CAPACITY);
+        assert_eq!(cfg.pareto, ParetoConfig::default());
         assert!(cfg.validate().is_ok());
+
+        let legacy_pareto_cfg: ParetoConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_pareto_cfg, ParetoConfig::default());
+
+        let legacy_pareto_archive: ParetoArchive = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy_pareto_archive, ParetoArchive::default());
+        assert!(legacy_pareto_archive.is_empty());
 
         let legacy_stats_json = r#"{
             "nodes": 100,
@@ -808,5 +876,30 @@ mod tests {
         assert_eq!(inc.source, IncumbentSource::Unknown);
         assert_eq!(inc.stats.first_solution_ms, None);
         assert_eq!(inc.base_values, vec![0, 1]);
+
+        let legacy_outcome_json = format!(
+            r#"{{
+                "status": "Stopped",
+                "best_solution": {legacy_inc_json},
+                "stats": {legacy_stats_json}
+            }}"#
+        );
+        let outcome: SolveOutcome = serde_json::from_str(&legacy_outcome_json).unwrap();
+        assert_eq!(outcome.status, SolveStatus::Stopped);
+        assert!(outcome.pareto_archive.is_empty());
+        assert_eq!(outcome.pareto_archive, ParetoArchive::default());
+
+        let legacy_pareto_sol_json = r#"{
+            "id": 42,
+            "role": "GlobalBest",
+            "base_values": [1, 0],
+            "objective": 5.0,
+            "axis_scores": [2.0, 3.0],
+            "found_at_ms": 100
+        }"#;
+        let pareto_sol: crate::pareto::ParetoSolution =
+            serde_json::from_str(legacy_pareto_sol_json).unwrap();
+        assert_eq!(pareto_sol.id, 42);
+        assert_eq!(pareto_sol.source, IncumbentSource::Unknown);
     }
 }

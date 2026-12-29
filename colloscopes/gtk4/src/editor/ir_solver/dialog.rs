@@ -200,6 +200,7 @@ pub(crate) fn run_worker(
                     }
                 }
             }
+            CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(_)) => {}
             CooperativeEvent::Solver(IrSolverEvent::Finished(outcome)) => {
                 if decode_error.is_none() {
                     sent_finished = true;

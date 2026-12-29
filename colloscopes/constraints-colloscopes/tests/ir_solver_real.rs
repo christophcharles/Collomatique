@@ -608,6 +608,7 @@ fn hogwarts_anytime_events_and_monotone_incumbents() {
             IrSolverEvent::Incumbent(inc) => {
                 incumbents.push(inc);
             }
+            IrSolverEvent::ParetoArchive(_) => {}
             IrSolverEvent::Finished(_) => {
                 finished_count += 1;
             }
@@ -707,6 +708,7 @@ fn hogwarts_lns_improves_objective_and_preserves_validity() {
                 );
                 incumbents.push(inc);
             }
+            IrSolverEvent::ParetoArchive(_) => {}
             IrSolverEvent::Finished(fin) => {
                 assert!(
                     fin.stats.lns_improvements <= fin.stats.lns_iterations,
@@ -894,6 +896,7 @@ fn ir_solver_portfolio_hogwarts_fixed_and_free_valid_and_monotone() {
                         );
                         incumbents.push(inc);
                     }
+                    IrSolverEvent::ParetoArchive(_) => {}
                     IrSolverEvent::Finished(fin) => {
                         assert!(
                             fin.stats.lns_improvements <= fin.stats.lns_iterations,
@@ -2022,6 +2025,7 @@ fn run_anytime_bench(
                 obj_3s = Some(inc.objective);
             }
         }
+        IrSolverEvent::ParetoArchive(_) => {}
         IrSolverEvent::Finished(fin) => {
             assert!(
                 fin.stats.lns_improvements <= fin.stats.lns_iterations,
@@ -2386,6 +2390,7 @@ fn run_plan4d_anytime(
                     obj_3s = Some(inc.objective);
                 }
             }
+            IrSolverEvent::ParetoArchive(_) => {}
             IrSolverEvent::Finished(fin) => {
                 assert!(
                     fin.stats.lns_improvements <= fin.stats.lns_iterations,

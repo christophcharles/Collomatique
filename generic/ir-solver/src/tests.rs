@@ -67,6 +67,7 @@ fn verify_event_stream_invariants<B, E, C, O>(
             IrSolverEvent::Snapshot(snap) => &snap.stats,
             IrSolverEvent::Incumbent(inc) => &inc.stats,
             IrSolverEvent::Finished(out) => &out.stats,
+            IrSolverEvent::ParetoArchive(_) => continue,
         };
         assert!(
             stats.lns_improvements <= stats.lns_iterations,
@@ -3264,6 +3265,7 @@ fn lns_preserves_soundness_and_stream_invariants_under_cancel_and_node_limits() 
             IrSolverEvent::Snapshot(s) => s.stats.nodes,
             IrSolverEvent::Incumbent(i) => i.stats.nodes,
             IrSolverEvent::Finished(o) => o.stats.nodes,
+            IrSolverEvent::ParetoArchive(_) => continue,
         };
         assert!(
             nodes <= node_cap,

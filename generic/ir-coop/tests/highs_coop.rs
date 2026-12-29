@@ -235,7 +235,7 @@ fn assert_event_stream_invariants(
                 assert_eq!(out.status, outcome_status);
                 assert_eq!(out.best_solution.as_ref().map(|s| s.objective), outcome_obj);
             }
-            IrSolverEvent::Snapshot(_) => {}
+            IrSolverEvent::Snapshot(_) | IrSolverEvent::ParetoArchive(_) => {}
         }
     }
 

@@ -2771,6 +2771,7 @@ where
                 status,
                 best_solution: self.best_solution.clone(),
                 stats: self.stats.clone(),
+                pareto_archive: Default::default(),
             };
         }
 
@@ -2779,6 +2780,7 @@ where
             status,
             best_solution: self.best_solution.clone(),
             stats: self.stats.clone(),
+            pareto_archive: Default::default(),
         };
         on_event(IrSolverEvent::Finished(outcome.clone()));
         outcome
@@ -4947,6 +4949,7 @@ mod tests {
                 match ev {
                     IrSolverEvent::Snapshot(snap) => snapshots.push(snap),
                     IrSolverEvent::Incumbent(inc) => incumbents.push(inc),
+                    IrSolverEvent::ParetoArchive(_) => {}
                     IrSolverEvent::Finished(out) => finished.push(out),
                 }
             })

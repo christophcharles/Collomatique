@@ -499,7 +499,9 @@ impl SolveRun {
                             }
                         }
                         CooperativeEvent::Solver(
-                            IrSolverEvent::Snapshot(_) | IrSolverEvent::Finished(_),
+                            IrSolverEvent::Snapshot(_)
+                            | IrSolverEvent::ParetoArchive(_)
+                            | IrSolverEvent::Finished(_),
                         ) => {}
                     },
                 );
