@@ -2,8 +2,9 @@
 //! [`ColloscopeEvaluator::validate_compatible`].
 //!
 //! Verifies exact parity between [`ConfiguredColloscopeEvaluator::check`] /
-//! [`ConfiguredColloscopeEvaluator::check_with_scratch`] and the reference ILP checker
-//! (`checker_solution_from_data_with` + `check_group_lists`) across:
+//! [`ConfiguredColloscopeEvaluator::check_with_scratch`] and the reference direct ILP
+//! checker (`lower_to_ilp_problem(&ir.without_objectives())` + `check_group_lists`)
+//! across:
 //! 1. `SolveConfig::default()` on empty and solved colloscopes,
 //! 2. Non-recomputed period 0 (`recompute: false, use_current_values: false`),
 //! 3. Non-recomputed period 0 (`recompute: false, use_current_values: true`) with
@@ -18,6 +19,8 @@
 //! Also exhaustively unit-tests `ColloscopeEvaluator::validate_compatible` and
 //! `ConfiguredColloscopeEvaluator::validate_compatible`.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -26,13 +29,11 @@ use std::path::PathBuf;
 use collomatique_constraints_colloscopes::convert::{ConvertError, build_complete_config};
 use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
-    ColloscopeEvaluator, ConfiguredColloscopeEvaluator, ConfiguredColloscopeModel,
-    ConfiguredConstraintDesc, ConstraintDesc, GroupListRecompute, GroupListSolveData, MinimalBlame,
-    PeriodSolveData, PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SolveConfig,
-    StructuralConstraint, Var, check_group_lists,
+    ColloscopeEvaluator, ConfiguredColloscopeEvaluator, ConfiguredConstraintDesc, ConfiguredExtra,
+    ConstraintDesc, GroupListRecompute, GroupListSolveData, MinimalBlame, PeriodSolveData,
+    PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SolveConfig,
+    StructuralConstraint, Var, check_group_lists, lower_to_ilp_problem,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
@@ -187,29 +188,23 @@ fn add_week(
     }
 }
 
-/// Reference ILP oracle using `checker_solution_from_data_with` + `check_group_lists`
-/// merged directly into `MinimalBlame::new()`.
+type ConfiguredCheckerProblem = common::IrIlpProblem<ConfiguredExtra, ConfiguredConstraintDesc>;
+
+/// Reference ILP oracle using `lower_to_ilp_problem(&ir.without_objectives())`
+/// + `check_group_lists` merged directly into `MinimalBlame::new()`.
 fn ilp_configured_blame(
-    model: &ConfiguredColloscopeModel,
+    checker_pb: &ConfiguredCheckerProblem,
     params: &Parameters,
     colloscope: &Colloscope,
     fixed_ids: &BTreeSet<GroupListId>,
 ) -> HashSet<ConfiguredConstraintDesc> {
     let config = build_complete_config(params, colloscope, fixed_ids)
         .expect("colloscope compatible with params");
-    let solver = ColloCbcSolver::new();
-    let sol = model
-        .checker_solution_from_data_with(&config, |pb| {
-            solver
-                .build_model(pb)
-                .solve_with_callback(|progress| progress.incumbent_info().is_none())
-                .config
-        })
-        .expect("ILP checker reconstruction should succeed");
+    let ilp_blame = common::ilp_check_blame_from_problem(checker_pb, &config);
 
     let mut blame: MinimalBlame<ConfiguredConstraintDesc> = MinimalBlame::new();
-    for desc in sol.minimal_blame().iter() {
-        blame.push((*desc).clone());
+    for desc in ilp_blame.iter() {
+        blame.push(desc.clone());
     }
     for v in check_group_lists(params, colloscope) {
         blame.push(ConfiguredConstraintDesc::Inner(ConstraintDesc::from(v)));
@@ -217,12 +212,12 @@ fn ilp_configured_blame(
     blame.iter().cloned().collect()
 }
 
-fn build_configured_model_and_evaluator(
+fn build_configured_checker_and_evaluator(
     config: &SolveConfig,
     params: &Parameters,
     base_colloscope: &Colloscope,
 ) -> (
-    ConfiguredColloscopeModel,
+    ConfiguredCheckerProblem,
     ConfiguredColloscopeEvaluator,
     BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
 ) {
@@ -242,15 +237,14 @@ fn build_configured_model_and_evaluator(
         0,
         "ConfiguredColloscopeEvaluator must compile without objectives"
     );
-    let model = config
-        .build_model(&inner, &mut noop_log)
-        .expect("SolveConfig::build_model should succeed");
-    (model, eval, fixed)
+    let checker_pb = lower_to_ilp_problem(&ir.without_objectives())
+        .expect("configured checker ILP lowering should succeed");
+    (checker_pb, eval, fixed)
 }
 
 fn assert_eval_matches_ilp(
     label: &str,
-    model: &ConfiguredColloscopeModel,
+    checker_pb: &ConfiguredCheckerProblem,
     eval: &ConfiguredColloscopeEvaluator,
     params: &Parameters,
     colloscope: &Colloscope,
@@ -259,7 +253,7 @@ fn assert_eval_matches_ilp(
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let eval_blame: HashSet<ConfiguredConstraintDesc> =
         eval.check(colloscope).iter().cloned().collect();
-    let ilp_blame = ilp_configured_blame(model, params, colloscope, &fixed_ids);
+    let ilp_blame = ilp_configured_blame(checker_pb, params, colloscope, &fixed_ids);
 
     if eval_blame != ilp_blame {
         let only_eval: Vec<_> = eval_blame.difference(&ilp_blame).collect();
@@ -526,7 +520,7 @@ fn oracle_1_default_config_empty_and_solved() {
 
     // 1a. Solved colloscope: 0 violations.
     let (model_solved, eval_solved, fixed_solved) =
-        build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+        build_configured_checker_and_evaluator(&config, &fx.params, &fx.solved);
     let blame_solved = assert_eval_matches_ilp(
         "default_solved",
         &model_solved,
@@ -543,7 +537,7 @@ fn oracle_1_default_config_empty_and_solved() {
     // 1b. Empty colloscope (with group placements kept empty): non-empty blame matching ILP.
     let empty = Colloscope::default();
     let (model_empty, eval_empty, fixed_empty) =
-        build_configured_model_and_evaluator(&config, &fx.params, &empty);
+        build_configured_checker_and_evaluator(&config, &fx.params, &empty);
     let blame_empty = assert_eval_matches_ilp(
         "default_empty",
         &model_empty,
@@ -594,7 +588,7 @@ fn oracle_2_fixed_period_0_ignore_current_values() {
     );
 
     let (model, eval, fixed) =
-        build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+        build_configured_checker_and_evaluator(&config, &fx.params, &fx.solved);
     assert!(
         eval.compiled_evaluator()
             .iter_constraints()
@@ -654,7 +648,7 @@ fn oracle_3_fixed_period_0_use_current_objectify_cross_period() {
     config.objectify_cross_fixed_period = Some(1000.0);
 
     let (model, eval, fixed) =
-        build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+        build_configured_checker_and_evaluator(&config, &fx.params, &fx.solved);
 
     // Keep p0 intact (w0 -> {0}, w1 -> {1}) and swap p1 (w2 -> {1}, w3 -> {0}):
     // pure p0 [0,1] and pure p1 [2,3] are both satisfied, ONLY cross-period [1,2] is violated.
@@ -702,7 +696,7 @@ fn oracle_4_fixed_period_0_use_current_hard_cross_period() {
     config.objectify_cross_fixed_period = None;
 
     let (model, eval, fixed) =
-        build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+        build_configured_checker_and_evaluator(&config, &fx.params, &fx.solved);
 
     // Same candidate: p0 intact, p1 swapped -> cross-period [1,2] violated.
     let mut candidate = fx.solved.clone();
@@ -831,7 +825,7 @@ fn oracle_5_recomputed_group_list_broken_placements() {
             },
         );
 
-        let (model, eval, fixed) = build_configured_model_and_evaluator(&config, &params, &base);
+        let (model, eval, fixed) = build_configured_checker_and_evaluator(&config, &params, &base);
         assert!(
             fixed.is_empty(),
             "recomputed group list must not be in fixed_group_lists"
@@ -902,7 +896,7 @@ fn oracle_6_hogwarts_as_is_partial_and_fixed_period_with_scratch_reuse() {
     // 6a & 6b: SolveConfig::default() on as-is and partial colloscope with shared scratch.
     let default_cfg = SolveConfig::default().sanitize(params);
     let (model_default, eval_default, fixed_default) =
-        build_configured_model_and_evaluator(&default_cfg, params, as_is);
+        build_configured_checker_and_evaluator(&default_cfg, params, as_is);
     let fixed_default_ids: BTreeSet<GroupListId> = fixed_default.keys().copied().collect();
 
     let mut scratch = eval_default.new_scratch();
@@ -1007,7 +1001,7 @@ fn oracle_6_hogwarts_as_is_partial_and_fixed_period_with_scratch_reuse() {
         },
     );
     let (model_p0, eval_p0, fixed_p0) =
-        build_configured_model_and_evaluator(&fixed_p0_cfg, params, &partial);
+        build_configured_checker_and_evaluator(&fixed_p0_cfg, params, &partial);
     let fixed_p0_ids: BTreeSet<GroupListId> = fixed_p0.keys().copied().collect();
     assert!(
         eval_p0
@@ -1580,7 +1574,7 @@ fn configured_evaluator_validate_compatible_delegates() {
     let fx = make_two_period_fixture();
     let config = SolveConfig::default().sanitize(&fx.params);
     let (_model, evaluator, fixed) =
-        build_configured_model_and_evaluator(&config, &fx.params, &fx.solved);
+        build_configured_checker_and_evaluator(&config, &fx.params, &fx.solved);
 
     assert_eq!(
         evaluator.validate_compatible(&fx.params, &fx.solved, &fixed),

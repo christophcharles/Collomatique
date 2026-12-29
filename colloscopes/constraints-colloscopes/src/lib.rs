@@ -53,8 +53,8 @@ pub use collomatique_ilp_modeler::{
     ViolationImplication,
 };
 pub use collomatique_model_ir::{
-    BuildMode, CompiledEvaluator, EvalScratch, IrModel, IrStats, lower_to_ilp_problem,
-    lower_to_modeler_model, lower_to_modeler_model_with_log,
+    BuildMode, CompiledEvaluator, EvalScratch, IlpConstraintSource, IlpVar, IrModel, IrStats,
+    lower_to_ilp_problem, lower_to_modeler_model, lower_to_modeler_model_with_log,
 };
 pub use vars::Var;
 

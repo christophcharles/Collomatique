@@ -6,19 +6,17 @@
 //! off — off means the goal is not pursued at all, neither as a constraint nor
 //! as an objective term.
 //!
-//! The objective's rows are *objectified*: `objectify_weighted_sum` consumes
-//! each constraint's [`ConstraintDesc`] to compute its weight and folds the row
-//! into the penalty variable's definition, so the rows surface as
-//! `ConstraintSource::DefiningExtra { extra: AvoidTwiceInARowPenalty { .. } }`,
-//! not as `ConstraintSource::User(..)`. The penalty variable is keyed by
-//! subject, which is the per-subject signal these tests scan for.
+//! The objective's rows are folded into the penalty extra's definition in the
+//! IR (`ExtraVarName::AvoidTwiceInARowPenalty { .. }`), not emitted as hard
+//! user constraints. The penalty variable is keyed by subject, which is the
+//! per-subject signal these tests scan for.
 
 mod common;
 
 use collomatique_constraints_colloscopes::{
-    ColloscopeModel, ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint,
-    fixed_all_group_lists,
+    ColloscopeIrModel, ConstraintDesc, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
 };
+use collomatique_model_ir::NodeId;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{SubjectId, TeacherId};
 use collomatique_state_colloscopes::soft_param::SoftParam;
@@ -64,16 +62,23 @@ fn is_strict(goal: &Option<SoftParam<()>>) -> bool {
     matches!(goal, Some(param) if !param.soft)
 }
 
-/// Subjects carrying at least one `AvoidTwiceInARowPenalty` variable.
-fn subjects_with_penalty(model: &ColloscopeModel) -> BTreeSet<SubjectId> {
+/// Subjects carrying at least one active `AvoidTwiceInARowPenalty` objective term.
+fn subjects_with_penalty(ir: &ColloscopeIrModel) -> BTreeSet<SubjectId> {
     let mut emitted = BTreeSet::new();
-    for (_constraint, source) in model.problem().get_constraints() {
-        if let ConstraintSource::DefiningExtra {
-            extra: ExtraVarName::AvoidTwiceInARowPenalty { subject, .. },
-            ..
-        } = source
-        {
-            emitted.insert(*subject);
+    for term in ir.objectives() {
+        if term.weight.is_zero() {
+            continue;
+        }
+        for &(node, coeff) in ir.lin_terms(term.expr.terms) {
+            if coeff == 0 {
+                continue;
+            }
+            if let NodeId::Extra(extra_id) = node
+                && let ExtraVarName::AvoidTwiceInARowPenalty { subject, .. } =
+                    ir.extra_name(extra_id)
+            {
+                emitted.insert(*subject);
+            }
         }
     }
     emitted
@@ -105,8 +110,8 @@ fn window_objective_emitted_iff_subject_has_several_teachers() {
     );
 
     let fixed = fixed_all_group_lists(params, &inner.colloscope);
-    let model = common::build_legacy_model(params, &fixed);
-    let emitted = subjects_with_penalty(&model);
+    let ir = common::build_specialized_ir(params, &fixed);
+    let emitted = subjects_with_penalty(&ir);
 
     assert_eq!(
         emitted, expected,
@@ -131,8 +136,8 @@ fn recursive_objective_emitted_for_multi_teacher_amount_in_year_subject() {
     );
 
     let fixed = fixed_all_group_lists(params, &inner.colloscope);
-    let model = common::build_legacy_model(params, &fixed);
-    let emitted = subjects_with_penalty(&model);
+    let ir = common::build_specialized_ir(params, &fixed);
+    let emitted = subjects_with_penalty(&ir);
 
     assert_eq!(
         emitted, expected,
@@ -142,10 +147,10 @@ fn recursive_objective_emitted_for_multi_teacher_amount_in_year_subject() {
 
 /// Subjects carrying at least one hard avoid-twice constraint, in either of its
 /// two forms (window and recursive).
-fn subjects_with_hard_rule(model: &ColloscopeModel) -> BTreeSet<SubjectId> {
+fn subjects_with_hard_rule(ir: &ColloscopeIrModel) -> BTreeSet<SubjectId> {
     let mut emitted = BTreeSet::new();
-    for (_constraint, source) in model.problem().get_constraints() {
-        let ConstraintSource::User(ConstraintDesc::Level4(preference)) = source else {
+    for (_expr, desc) in ir.constraints() {
+        let ConstraintDesc::Level4(preference) = desc else {
             continue;
         };
         match preference {
@@ -194,9 +199,16 @@ fn off_goal_builds_neither_constraints_nor_objective() {
     );
 
     let fixed = fixed_all_group_lists(params, &inner.colloscope);
-    let model = common::build_legacy_model(params, &fixed);
-    let penalised = subjects_with_penalty(&model);
-    let hard_constrained = subjects_with_hard_rule(&model);
+    let ir = common::build_specialized_ir(params, &fixed);
+    let penalised = subjects_with_penalty(&ir);
+    let hard_constrained = subjects_with_hard_rule(&ir);
+
+    assert!(
+        !ir.extra_names()
+            .iter()
+            .any(|e| matches!(e, ExtraVarName::AvoidTwiceInARowPenalty { .. })),
+        "an off avoid-twice goal must emit no AvoidTwiceInARowPenalty extra at all"
+    );
 
     assert_eq!(
         penalised,

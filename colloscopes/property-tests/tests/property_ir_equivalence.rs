@@ -2,29 +2,29 @@
 //!
 //! Walks random valid documents using `collomatique-testgen-colloscopes` and at every
 //! probe point verifies:
-//! 1. **Oracle 1**: `ColloscopeEvaluator::check` == ILP checker (`build_model` +
-//!    `checker_solution_from_data_with` + `check_group_lists`).
+//! 1. **Oracle 1**: `ColloscopeEvaluator::check` == direct ILP checker
+//!    (`lower_to_ilp_problem(&spec_ir.without_objectives())` + `check_group_lists`).
 //! 2. **Oracle 2**: `ColloscopeEvaluator::check_group_list*` ==
 //!    `group_list_checker::check_group_list*` (both per-list and global, both raw
 //!    `GroupListViolation` sets and `MinimalBlame`).
 //! 3. **Oracle 3**: `ColloscopeEvaluator` hard incompatibility violations ==
 //!    `state-colloscopes::all_incompat_violations` filtered to `IncompatLevel::Hard`.
 //! 4. **IR pipeline smoke**: `build_ir(Full)` -> `specialize_for_fixed_group_lists` ->
-//!    both `lower_to_modeler_model` and `lower_to_ilp_problem` succeed cleanly on
-//!    random mixed subsets.
+//!    `lower_to_ilp_problem` succeeds cleanly on random mixed subsets.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use collomatique_constraints_colloscopes::convert::build_complete_config;
 use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
-    BuildMode, ColloscopeEvaluator, ColloscopeModel, ConstraintDesc, GroupListViolation,
-    MinimalBlame, StructuralConstraint, build_ir, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset, lower_to_ilp_problem, lower_to_modeler_model,
-    specialize_for_fixed_group_lists,
+    BuildMode, ColloscopeEvaluator, ColloscopeIrModel, ConstraintDesc, GroupListViolation,
+    IlpConstraintSource, IlpVar, IrModel, MinimalBlame, StructuralConstraint, Var,
+    ViolationImplication, build_ir, check_group_list, check_group_lists, fixed_all_group_lists,
+    fixed_group_lists_subset, lower_to_ilp_problem, specialize_for_fixed_group_lists,
 };
 use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
+use collomatique_ilp::{ConfigData, LinExpr, ProblemBuilder, UsableData};
 use collomatique_state::traits::Manager;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{GroupListId, IncompatId, StudentId};
@@ -42,18 +42,82 @@ const CONFIG: RunConfig = RunConfig {
 
 const PROBE_STRIDE: usize = 8;
 
-fn build_legacy_model(
+fn build_specialized_ir(
     params: &Parameters,
     fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
-) -> ColloscopeModel {
+) -> ColloscopeIrModel {
     let ir = build_ir(params, BuildMode::Full);
-    let specialized = if fixed_group_lists.is_empty() {
+    if fixed_group_lists.is_empty() {
         ir
     } else {
         specialize_for_fixed_group_lists(&ir, params, fixed_group_lists)
+    }
+}
+
+fn ilp_check_blame_from_ir<E, C, O>(
+    ir: &IrModel<Var, E, C, O>,
+    base_config: &ConfigData<Var>,
+) -> MinimalBlame<C>
+where
+    E: UsableData,
+    C: UsableData + ViolationImplication,
+{
+    let checker_pb =
+        lower_to_ilp_problem(&ir.without_objectives()).expect("checker ILP lowering must succeed");
+
+    let full_config_data = if checker_pb.get_variables().is_empty() {
+        ConfigData::new()
+    } else {
+        let mut builder = ProblemBuilder::<IlpVar<Var, E>, ()>::new().set_variables(
+            checker_pb
+                .get_variables()
+                .iter()
+                .map(|(v, d)| (v.clone(), d.clone())),
+        );
+        for (constraint, source) in checker_pb.get_constraints() {
+            if matches!(source, IlpConstraintSource::DefiningExtra { .. }) {
+                builder = builder.add_constraint(constraint.clone(), ());
+            }
+        }
+        for var in checker_pb.get_variables().keys() {
+            if let IlpVar::Base(base_var) = var {
+                let val = base_config.get(base_var.clone()).unwrap_or_else(|| {
+                    panic!("missing base variable {base_var:?} in base ConfigData")
+                });
+                builder = builder
+                    .add_constraint(LinExpr::var(var.clone()).eq(&LinExpr::constant(val)), ());
+            }
+        }
+        let recon_pb = builder
+            .build()
+            .expect("ILP checker reconstruction problem must build");
+        let solver = ColloCbcSolver::new();
+        let recon_sol = solver
+            .build_model(&recon_pb)
+            .solve_with_callback(|progress| progress.incumbent_info().is_none())
+            .config
+            .expect("ILP checker extra reconstruction must succeed");
+        ConfigData::from(recon_sol.get_values())
     };
-    lower_to_modeler_model(&specialized)
-        .unwrap_or_else(|e| panic!("model build should succeed: {:?}", e))
+
+    let checked = checker_pb
+        .build_config(full_config_data)
+        .expect("reconstructed config must conform to checker problem");
+
+    let mut minimal = MinimalBlame::new();
+    for (_constraint, source) in checked.blame() {
+        match source {
+            IlpConstraintSource::User { desc, .. } => {
+                minimal.push(desc.clone());
+            }
+            IlpConstraintSource::DefiningExtra { extra, index } => {
+                panic!(
+                    "reconstructed solution violated DefiningExtra constraint {extra:?}#{index}"
+                );
+            }
+        }
+    }
+    minimal
 }
 
 fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
@@ -63,7 +127,7 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
     let evaluator = ColloscopeEvaluator::new(params);
     let mut scratch = evaluator.new_scratch();
 
-    // --- Oracle 1: ColloscopeEvaluator::check vs ILP checker + check_group_lists ---
+    // --- Oracle 1: ColloscopeEvaluator::check vs direct ILP checker + check_group_lists ---
     let eval_blame: HashSet<ConstraintDesc> = evaluator
         .check_with_scratch(colloscope, &mut scratch)
         .iter()
@@ -72,22 +136,14 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
 
     let fixed = fixed_all_group_lists(params, colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let ilp_model = build_legacy_model(params, &fixed);
+    let spec_ir = build_specialized_ir(params, &fixed);
     let config = build_complete_config(params, colloscope, &fixed_ids)
         .expect("valid state colloscope must be compatible with params");
-    let solver = ColloCbcSolver::new();
-    let sol = ilp_model
-        .checker_solution_from_data_with(&config, |pb| {
-            solver
-                .build_model(pb)
-                .solve_with_callback(|progress| progress.incumbent_info().is_none())
-                .config
-        })
-        .expect("ILP checker reconstruction must succeed");
+    let ilp_minimal = ilp_check_blame_from_ir(&spec_ir, &config);
     let gl_violations = check_group_lists(params, colloscope);
     let mut merged = MinimalBlame::new();
-    for desc in sol.minimal_blame().iter() {
-        merged.push((*desc).clone());
+    for desc in ilp_minimal.iter() {
+        merged.push(desc.clone());
     }
     for violation in &gl_violations {
         merged.push(ConstraintDesc::from(violation.clone()));
@@ -185,7 +241,7 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
         "Oracle 3 Hard incompat mismatch"
     );
 
-    // --- IR Full build + specialize (random subset of fixed group lists) + both ILP lowerings ---
+    // --- IR Full build + specialize (random subset of fixed group lists) + direct ILP lowering ---
     let subset_ids: BTreeSet<GroupListId> = params
         .group_lists
         .group_list_map
@@ -195,8 +251,6 @@ fn check_state_equivalence(rng: &mut ChaCha8Rng, inner: &InnerData) {
     let subset_fixed = fixed_group_lists_subset(params, colloscope, &subset_ids);
     let ir_full = build_ir(params, BuildMode::Full);
     let ir_spec = specialize_for_fixed_group_lists(&ir_full, params, &subset_fixed);
-    let _modeler_model = lower_to_modeler_model(&ir_spec)
-        .expect("lower_to_modeler_model must succeed on every reachable valid state");
     let _ilp_problem = lower_to_ilp_problem(&ir_spec)
         .expect("lower_to_ilp_problem must succeed on every reachable valid state");
 }

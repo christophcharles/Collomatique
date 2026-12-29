@@ -22,15 +22,13 @@ use std::ops::RangeInclusive;
 use collomatique_constraints_colloscopes::convert::{build_colloscope, build_complete_config};
 use collomatique_constraints_colloscopes::ids::{GlobalWeek, GroupNum};
 use collomatique_constraints_colloscopes::{
-    ColloscopeEvaluator, ColloscopeModel, ConfiguredExtra, ConstraintDesc, ConstraintSource,
-    ExtraVarName, GroupListRecompute, GroupListSolveData, GroupListViolation, InternalVar,
-    MinimalBlame, PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SeverityLevel,
-    SolveConfig, StructuralConstraint, Var, check_group_list, check_group_lists,
-    fixed_all_group_lists, fixed_group_lists_subset,
+    ColloscopeEvaluator, ColloscopeIrModel, ConfiguredExtra, ConstraintDesc, ExtraVarName,
+    GroupListRecompute, GroupListSolveData, GroupListViolation, IlpVar, MinimalBlame,
+    PreferenceConstraint, ProgressiveConstraint, QualityConstraint, SeverityLevel, SolveConfig,
+    StructuralConstraint, Var, check_group_list, check_group_lists, fixed_all_group_lists,
+    fixed_group_lists_subset, lower_to_ilp_problem,
 };
 use collomatique_ilp::ConfigData;
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
@@ -129,36 +127,20 @@ fn make_group_list(
     })
 }
 
-/// Evaluate `colloscope` against `model` using `ColloCbcSolver` and return the
-/// full set of violated user constraints (before minimal-blame dedup) and the
-/// minimal blame set.
+/// Evaluate `colloscope` against `ir` via direct ILP lowering + `ColloCbcSolver`
+/// and return the full set of violated user constraints (before minimal-blame dedup)
+/// and the minimal blame set.
 fn ilp_blame(
-    model: &ColloscopeModel,
+    ir: &ColloscopeIrModel,
     params: &Parameters,
     colloscope: &Colloscope,
     fixed_ids: &BTreeSet<GroupListId>,
 ) -> (HashSet<ConstraintDesc>, HashSet<ConstraintDesc>) {
     let config_data = build_complete_config(params, colloscope, fixed_ids)
         .expect("colloscope should be compatible with parameters");
-    let solver = ColloCbcSolver::new();
-    let sol = model
-        .checker_solution_from_data_with(&config_data, |pb| {
-            solver
-                .build_model(pb)
-                .solve_with_callback(|progress| progress.incumbent_info().is_none())
-                .config
-        })
-        .expect("checker solution reconstruction should succeed");
-
-    let all_violated: HashSet<ConstraintDesc> = sol
-        .blame()
-        .filter_map(|(_, src)| match src {
-            ConstraintSource::User(desc) => Some(desc.clone()),
-            _ => None,
-        })
-        .collect();
-    let minimal: HashSet<ConstraintDesc> =
-        sol.minimal_blame().iter().map(|d| (*d).clone()).collect();
+    let (all_violated, minimal_blame) =
+        common::ilp_check_all_and_minimal_blame_from_ir(ir, &config_data);
+    let minimal: HashSet<ConstraintDesc> = minimal_blame.into_vec().into_iter().collect();
     (all_violated, minimal)
 }
 
@@ -349,19 +331,20 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
         .colloscope
         .set_group_list(fx.gl_main, BTreeMap::from([(s0, 0), (s1, 0), (s3, 1)]));
 
-    // (a) Direct `build_model` with all group lists fixed.
+    // (a) Direct IR + ILP lowering with all group lists fixed.
     let fixed = fixed_all_group_lists(&fx.inner.params, &fx.inner.colloscope);
-    let fixed_model = common::build_legacy_model(&fx.inner.params, &fixed);
+    let fixed_ir = common::build_specialized_ir(&fx.inner.params, &fixed);
+    let fixed_pb = lower_to_ilp_problem(&fixed_ir).expect("direct ILP lowering must succeed");
 
-    for var in fixed_model.problem().get_variables().keys() {
+    for var in fixed_pb.get_variables().keys() {
         assert!(
-            !matches!(var, InternalVar::Base(Var::StudentInGroup { .. })),
+            !matches!(var, IlpVar::Base(Var::StudentInGroup { .. })),
             "fixed model must contain no StudentInGroup variable, found {var:?}"
         );
         assert!(
             !matches!(
                 var,
-                InternalVar::Helper {
+                IlpVar::Helper {
                     owner: ExtraVarName::StudentAtInterrogation { .. },
                     ..
                 }
@@ -370,21 +353,23 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
         );
     }
 
-    // (b) `SolveConfig::build_model` with default config (all lists fixed by default).
-    let configured = SolveConfig::default()
+    // (b) `SolveConfig::build_ir` with default config (all lists fixed by default).
+    let configured_ir = SolveConfig::default()
         .sanitize(&fx.inner.params)
-        .build_model(&fx.inner, &mut |_| {})
+        .build_ir(&fx.inner, &mut |_| {})
         .expect("default SolveConfig build must succeed");
+    let configured_pb =
+        lower_to_ilp_problem(&configured_ir).expect("configured ILP lowering must succeed");
 
-    for var in configured.problem().get_variables().keys() {
+    for var in configured_pb.get_variables().keys() {
         assert!(
-            !matches!(var, InternalVar::Base(Var::StudentInGroup { .. })),
+            !matches!(var, IlpVar::Base(Var::StudentInGroup { .. })),
             "default SolveConfig must fix all group lists with no StudentInGroup variable, found {var:?}"
         );
         assert!(
             !matches!(
                 var,
-                InternalVar::Helper {
+                IlpVar::Helper {
                     owner: ConfiguredExtra::Inner(ExtraVarName::StudentAtInterrogation { .. }),
                     ..
                 }
@@ -393,14 +378,15 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
         );
     }
 
-    // (c) Direct `build_model` with all lists FREE: StudentInGroup exists ONLY for S(L).
-    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
+    // (c) Direct IR + ILP lowering with all lists FREE: StudentInGroup exists ONLY for S(L).
+    let free_ir = common::build_specialized_ir(&fx.inner.params, &BTreeMap::new());
+    let free_pb = lower_to_ilp_problem(&free_ir).expect("free ILP lowering must succeed");
     let mut sig_students_by_list: BTreeMap<GroupListId, BTreeSet<StudentId>> = BTreeMap::new();
     let mut has_at_interrog_extra = false;
     let mut has_at_interrog_helper = false;
-    for var in free_model.problem().get_variables().keys() {
+    for var in free_pb.get_variables().keys() {
         match var {
-            InternalVar::Base(Var::StudentInGroup {
+            IlpVar::Base(Var::StudentInGroup {
                 group_list,
                 student,
                 ..
@@ -410,10 +396,10 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
                     .or_default()
                     .insert(*student);
             }
-            InternalVar::Extra(ExtraVarName::StudentAtInterrogation { .. }) => {
+            IlpVar::Extra(ExtraVarName::StudentAtInterrogation { .. }) => {
                 has_at_interrog_extra = true;
             }
-            InternalVar::Helper {
+            IlpVar::Helper {
                 owner: ExtraVarName::StudentAtInterrogation { .. },
                 ..
             } => {
@@ -454,7 +440,7 @@ fn fixed_group_lists_have_no_student_in_group_or_bool_dot_helpers() {
 
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let (all_violated, _) = ilp_blame(
-        &fixed_model,
+        &fixed_ir,
         &fx.inner.params,
         &fx.inner.colloscope,
         &fixed_ids,
@@ -618,7 +604,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Maths enrolls {s0, s1, s2}, Physics enrolls {s0, s1}.
     let fx = build_base_fixture(2, 3, 2, 2, 2, 2, 3);
     let [s0, s1, s2, _s3] = fx.students;
-    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
+    let free_ir = common::build_specialized_ir(&fx.inner.params, &BTreeMap::new());
     let empty_fixed = BTreeSet::new();
 
     // Helper: assert exact set equality between programmatic checker (excluding
@@ -633,7 +619,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
             .map(ConstraintDesc::from)
             .collect();
 
-        let (ilp_all, _) = ilp_blame(&free_model, &fx.inner.params, &colloscope, &empty_fixed);
+        let (ilp_all, _) = ilp_blame(&free_ir, &fx.inner.params, &colloscope, &empty_fixed);
         let ilp_gl = group_list_constraints_only(&ilp_all);
 
         assert_eq!(
@@ -685,7 +671,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Scenario 4: General StudentsPerGroupMax exceeded (using a list with gl_max = 1).
     let fx_small_max = build_base_fixture(1, 1, 1, 2, 1, 2, 3);
     let [a0, a1, a2, _] = fx_small_max.students;
-    let small_free = common::build_legacy_model(&fx_small_max.inner.params, &BTreeMap::new());
+    let small_free = common::build_specialized_ir(&fx_small_max.inner.params, &BTreeMap::new());
     let mut c4 = Colloscope::default();
     c4.set_group_list(
         fx_small_max.gl_main,
@@ -705,7 +691,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
     // Scenario 5: Clean valid placement -> zero group-list violations on both sides.
     let fx_clean = build_base_fixture(1, 3, 1, 3, 1, 3, 2);
     let [c0, c1, c2, _] = fx_clean.students;
-    let clean_free = common::build_legacy_model(&fx_clean.inner.params, &BTreeMap::new());
+    let clean_free = common::build_specialized_ir(&fx_clean.inner.params, &BTreeMap::new());
     let mut c5 = Colloscope::default();
     c5.set_group_list(
         fx_clean.gl_main,
@@ -721,7 +707,7 @@ fn programmatic_checker_matches_free_ilp_across_all_violation_kinds_and_edge_cas
 
     // Scenario 6: Zero-group list -> StudentHasGroup for every concerned student on both sides.
     let fx_zero = build_base_fixture(1, 2, 1, 2, 1, 2, 0);
-    let zero_free = common::build_legacy_model(&fx_zero.inner.params, &BTreeMap::new());
+    let zero_free = common::build_specialized_ir(&fx_zero.inner.params, &BTreeMap::new());
     let c6 = Colloscope::default();
     let prog6: HashSet<ConstraintDesc> = check_group_lists(&fx_zero.inner.params, &c6)
         .into_iter()
@@ -817,9 +803,9 @@ fn minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end
         .set_group_list(fx.gl_main, BTreeMap::from([(s0, 0), (s1, 0), (s2, 0)]));
 
     // Free-mode ILP
-    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
+    let free_ir = common::build_specialized_ir(&fx.inner.params, &BTreeMap::new());
     let (_, free_minimal) = ilp_blame(
-        &free_model,
+        &free_ir,
         &fx.inner.params,
         &fx.inner.colloscope,
         &BTreeSet::new(),
@@ -835,22 +821,14 @@ fn minimal_blame_deduplicates_group_implications_and_matches_free_ilp_end_to_end
     // Fixed-mode ILP + programmatic checker merged into `MinimalBlame`
     let fixed = fixed_all_group_lists(&fx.inner.params, &fx.inner.colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
-    let fixed_model = common::build_legacy_model(&fx.inner.params, &fixed);
+    let fixed_ir = common::build_specialized_ir(&fx.inner.params, &fixed);
     let fixed_config = build_complete_config(&fx.inner.params, &fx.inner.colloscope, &fixed_ids)
         .expect("fixed complete config builds");
-    let solver = ColloCbcSolver::new();
-    let fixed_sol = fixed_model
-        .checker_solution_from_data_with(&fixed_config, |pb| {
-            solver
-                .build_model(pb)
-                .solve_with_callback(|progress| progress.incumbent_info().is_none())
-                .config
-        })
-        .expect("fixed checker solution should succeed");
+    let fixed_blame = common::ilp_check_blame_from_ir(&fixed_ir, &fixed_config);
 
     let mut merged = MinimalBlame::new();
-    for desc in fixed_sol.minimal_blame().iter() {
-        merged.push((*desc).clone());
+    for desc in fixed_blame.iter() {
+        merged.push(desc.clone());
     }
     for violation in check_group_lists(&fx.inner.params, &fx.inner.colloscope) {
         merged.push(ConstraintDesc::from(violation));
@@ -921,24 +899,22 @@ fn solve_config_sanitize_includes_all_group_lists_with_default_fixed() {
         BTreeSet::from([fx.gl_unused])
     );
 
-    // And with `previous_values_as_objective: true` on gl_main, `SolveConfig::build_model`
+    // And with `previous_values_as_objective: true` on gl_main, `SolveConfig::build_ir`
     // must keep the soft anchor objective for gl_main while fixing gl_unused.
     fx.inner.colloscope.set_group_list(
         fx.gl_main,
         BTreeMap::from([(fx.students[0], 0), (fx.students[1], 1)]),
     );
-    let configured = sanitized
-        .build_model(&fx.inner, &mut |_| {})
+    let configured_ir = sanitized
+        .build_ir(&fx.inner, &mut |_| {})
         .expect("mixed fixed/recompute+anchor SolveConfig build must succeed");
+    let configured_pb =
+        lower_to_ilp_problem(&configured_ir).expect("configured ILP lowering must succeed");
     assert!(
-        configured
-            .problem()
-            .get_variables()
-            .keys()
-            .any(|v| matches!(
-                v,
-                InternalVar::Extra(ConfiguredExtra::AnchorGroupList(gl)) if *gl == fx.gl_main
-            )),
+        configured_pb.get_variables().keys().any(|v| matches!(
+            v,
+            IlpVar::Extra(ConfiguredExtra::AnchorGroupList(gl)) if *gl == fx.gl_main
+        )),
         "anchored recomputed list gl_main must carry AnchorGroupList penalty extra"
     );
 }
@@ -1055,13 +1031,14 @@ fn fixed_build_model_handles_unknown_group_list_and_out_of_range_group_without_p
         (unknown_gl, BTreeMap::from([(s0, 0)])),
         (fx.gl_main, BTreeMap::from([(s0, 0), (s1, 99)])),
     ]);
-    let model = common::build_legacy_model(&fx.inner.params, &fixed);
+    let ir = common::build_specialized_ir(&fx.inner.params, &fixed);
+    let pb = lower_to_ilp_problem(&ir).expect("direct ILP lowering must succeed");
 
-    for var in model.problem().get_variables().keys() {
+    for var in pb.get_variables().keys() {
         assert!(
             !matches!(
                 var,
-                InternalVar::Base(Var::StudentInGroup { group_list, .. })
+                IlpVar::Base(Var::StudentInGroup { group_list, .. })
                     if *group_list == fx.gl_main || *group_list == unknown_gl
             ),
             "fixed/unknown lists must declare no StudentInGroup variable, found {var:?}"
@@ -1074,7 +1051,7 @@ fn fixed_build_model_handles_unknown_group_list_and_out_of_range_group_without_p
     colloscope.set_interrogation(fx.maths_slot, fx.week, BTreeSet::from([0]));
     colloscope.set_interrogation(fx.physics_slot, fx.week, BTreeSet::from([0]));
     let fixed_ids = BTreeSet::from([fx.gl_main]);
-    let (all_violated, _) = ilp_blame(&model, &fx.inner.params, &colloscope, &fixed_ids);
+    let (all_violated, _) = ilp_blame(&ir, &fx.inner.params, &colloscope, &fixed_ids);
 
     let missed_maths_students: BTreeSet<StudentId> = all_violated
         .iter()
@@ -1127,6 +1104,6 @@ fn build_complete_config_on_free_list_skips_non_concerned_student_vars() {
     );
 
     // And the resulting ConfigData must be accepted by the free-mode ILP checker.
-    let free_model = common::build_legacy_model(&fx.inner.params, &BTreeMap::new());
-    let _ = ilp_blame(&free_model, &fx.inner.params, &colloscope, &empty_fixed);
+    let free_ir = common::build_specialized_ir(&fx.inner.params, &BTreeMap::new());
+    let _ = ilp_blame(&free_ir, &fx.inner.params, &colloscope, &empty_fixed);
 }
