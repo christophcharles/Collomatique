@@ -613,6 +613,7 @@ dependencies = [
 name = "collomatique-ir-coop"
 version = "0.1.0-alpha.5.99"
 dependencies = [
+ "collo-highs",
  "collomatique-ilp",
  "collomatique-ir-solver",
  "collomatique-model-ir",

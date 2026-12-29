@@ -179,6 +179,12 @@ impl BoundedLogQueue {
         }
     }
 
+    /// Number of buffered log lines currently waiting in the queue.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.lines.len()
+    }
+
     /// Append a normalized log line in O(1) amortized time. If the queue is at
     /// [`MAX_PENDING_LOG_LINES`], drops the oldest pending line and increments `dropped_count`.
     pub(crate) fn push(&mut self, line: String) {

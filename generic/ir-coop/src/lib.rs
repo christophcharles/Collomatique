@@ -1,7 +1,7 @@
 //! Native generic cooperative orchestrator combining `collomatique-ir-solver`
 //! (multi-seed heuristic + LNS portfolio threads) with an exact ILP backend
 //! (CoinCBC isolated in [`collomatique_subprocesses::SolverSubprocess`], or HiGHS
-//! in-process in a subsequent step) around [`collomatique_ir_solver::CooperativeHub`].
+//! in-process via `collo-highs`) around [`collomatique_ir_solver::CooperativeHub`].
 //!
 //! Strictly domain-agnostic with zero direct dependency on `collo-cbc`,
 //! `collomatique-ilp-modeler`, `collomatique-strategies`, or `colloscopes/*`.
@@ -10,6 +10,7 @@ mod cbc_worker;
 pub mod config;
 pub mod error;
 mod exact_common;
+mod highs_worker;
 pub mod telemetry;
 
 use std::hash::Hash;
@@ -43,6 +44,10 @@ pub use telemetry::{CooperativeEvent, ExactPhase, ExactTelemetry};
 ///   ([`collomatique_model_ir::lower_to_ilp_problem_with_desc`]) into the coordinator thread
 ///   after the warm-start wait window so heuristic workers start at `t = 0` and fast
 ///   `FirstSolution` runs pay zero ILP lowering overhead.
+/// - `engine: &EngineExe` is ONLY used to spawn the isolated RPC subprocess when
+///   `config.exact_backend == ExactBackend::CoinCbc` and `config.engine_mode != EngineMode::HeuristicOnly`.
+///   When `config.exact_backend == ExactBackend::Highs` (in-process) or
+///   `config.engine_mode == EngineMode::HeuristicOnly`, `engine` is never inspected or spawned.
 /// - Ordering invariant: the coordinator joins the scoped thread before `hub.finalize()`,
 ///   guaranteeing [`CooperativeEvent::Solver`]`(`[`IrSolverEvent::Finished`]`(_))` is always
 ///   the final event emitted on successful completion.
@@ -105,18 +110,15 @@ where
                     cancel,
                     &emit_telemetry,
                 ),
-                ExactBackend::Highs => {
-                    // Temporary Step 6b.2 placeholder; replaced by `highs_worker` in Step 6b.3.
-                    let mut telemetry = ExactTelemetry::new(ExactBackend::Highs);
-                    telemetry.phase = ExactPhase::Failed;
-                    telemetry.status_detail = Some("Backend HiGHS non encore activé".to_string());
-                    exact_common::emit_status(&mut telemetry, hub, &emit_telemetry);
-                    exact_common::handle_exact_failure(
-                        config.engine_mode,
-                        ExactBackend::Highs,
-                        "HiGHS backend is not yet enabled",
-                    )
-                }
+                ExactBackend::Highs => highs_worker::run_highs_coordinator(
+                    model,
+                    evaluator,
+                    config,
+                    slots.exact_threads,
+                    hub,
+                    cancel,
+                    &emit_telemetry,
+                ),
             }
         },
     );
@@ -302,38 +304,43 @@ mod tests {
         let plan = EpochPlan::single(&model);
         let engine = EngineExe::Explicit(PathBuf::from("/nonexistent/engine"));
 
-        for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
-            let cfg = CooperativeConfig {
-                engine_mode: mode,
+        for backend in [ExactBackend::CoinCbc, ExactBackend::Highs] {
+            for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
+                let cfg = CooperativeConfig {
+                    engine_mode: mode,
+                    exact_backend: backend,
+                    exact_warm_start_wait_ms: 0,
+                    ..Default::default()
+                };
+                let err = solve_ir_cooperative(&model, &plan, &engine, &cfg, &CancelToken::new())
+                    .expect_err("expected IlpLoweringError before launching exact backend");
+                assert!(
+                    matches!(
+                        err,
+                        CooperativeSolveError::IlpLowering(
+                            IlpLoweringError::IntegerPrecisionOverflow { .. }
+                        )
+                    ),
+                    "unexpected error for ({backend:?}, {mode:?}): {err:?}"
+                );
+            }
+
+            // Fast `FirstSolution` in `HybridCooperative` skips deferred ILP lowering completely
+            // once a heuristic worker solves the model within the warm-start window.
+            let mut first_sol_cfg = CooperativeConfig {
+                engine_mode: EngineMode::HybridCooperative,
+                exact_backend: backend,
+                total_threads: Some(2),
+                exact_warm_start_wait_ms: 5_000,
                 ..Default::default()
             };
-            let err = solve_ir_cooperative(&model, &plan, &engine, &cfg, &CancelToken::new())
-                .expect_err("expected IlpLoweringError before spawning subprocess");
-            assert!(
-                matches!(
-                    err,
-                    CooperativeSolveError::IlpLowering(
-                        IlpLoweringError::IntegerPrecisionOverflow { .. }
-                    )
-                ),
-                "unexpected error for {mode:?}: {err:?}"
-            );
+            first_sol_cfg.heuristic.stop_on_first_solution = true;
+            let outcome =
+                solve_ir_cooperative(&model, &plan, &engine, &first_sol_cfg, &CancelToken::new())
+                    .expect("fast FirstSolution must finish before deferred ILP lowering runs");
+            assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+            assert!(outcome.best_solution.is_some());
         }
-
-        // Fast `FirstSolution` in `HybridCooperative` skips deferred ILP lowering completely
-        // once a heuristic worker solves the model within the warm-start window.
-        let mut first_sol_cfg = CooperativeConfig {
-            engine_mode: EngineMode::HybridCooperative,
-            total_threads: Some(2),
-            exact_warm_start_wait_ms: 5_000,
-            ..Default::default()
-        };
-        first_sol_cfg.heuristic.stop_on_first_solution = true;
-        let outcome =
-            solve_ir_cooperative(&model, &plan, &engine, &first_sol_cfg, &CancelToken::new())
-                .expect("fast FirstSolution must finish before deferred ILP lowering runs");
-        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
-        assert!(outcome.best_solution.is_some());
     }
 
     #[test]
@@ -428,9 +435,11 @@ mod tests {
     }
 
     #[test]
-    fn highs_placeholder_behavior_across_engine_modes() {
+    fn highs_backend_runs_in_process_across_engine_modes_without_touching_engine_exe() {
         let model = build_simple_model();
         let plan = EpochPlan::single(&model);
+        let evaluator = CompiledEvaluator::from_model(&model);
+        let mut scratch = evaluator.new_scratch();
         let bogus_engine = EngineExe::Explicit(PathBuf::from(
             "/nonexistent/collomatique-engine-must-never-be-spawned",
         ));
@@ -460,14 +469,18 @@ mod tests {
                 .all(|ev| matches!(ev, CooperativeEvent::Solver(_)))
         );
 
-        // 2. ExactOnly with ExactBackend::Highs emits Failed ExactStatus (Highs) and returns ExactSolverFailed.
-        let cfg_exact = CooperativeConfig {
+        // 2. ExactOnly with ExactBackend::Highs runs in-process without touching EngineExe,
+        //    proves Optimal, and reports Highs telemetry phases cleanly.
+        let mut cfg_exact = CooperativeConfig {
             engine_mode: EngineMode::ExactOnly,
             exact_backend: ExactBackend::Highs,
+            total_threads: Some(1),
+            exact_disable_logging: true,
             ..Default::default()
         };
+        cfg_exact.heuristic.time_limit_ms = Some(10_000);
         let mut exact_events = Vec::new();
-        let err = solve_ir_cooperative_with_telemetry(
+        let exact_out = solve_ir_cooperative_with_telemetry(
             &model,
             &plan,
             &bogus_engine,
@@ -475,8 +488,22 @@ mod tests {
             &CancelToken::new(),
             |ev| exact_events.push(ev),
         )
-        .expect_err("ExactOnly Highs placeholder must fail");
-        assert!(matches!(err, CooperativeSolveError::ExactSolverFailed(_)));
+        .expect("ExactOnly Highs must succeed in-process without touching EngineExe");
+        assert_eq!(exact_out.status, SolveStatus::Optimal);
+        let exact_best = exact_out
+            .best_solution
+            .as_ref()
+            .expect("ExactOnly Optimal must return best_solution");
+        assert_eq!(
+            evaluator.is_feasible(&exact_best.base_values, &mut scratch),
+            Ok(true)
+        );
+        assert!((exact_best.objective - 3.0).abs() < 1e-9);
+        assert!(matches!(
+            exact_events.last(),
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                if out.status == SolveStatus::Optimal
+        ));
         let exact_statuses: Vec<&ExactTelemetry> = exact_events
             .iter()
             .filter_map(|ev| match ev {
@@ -484,23 +511,39 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(exact_statuses.len(), 1);
-        assert_eq!(exact_statuses[0].backend, ExactBackend::Highs);
-        assert_eq!(exact_statuses[0].phase, ExactPhase::Failed);
+        assert!(!exact_statuses.is_empty());
+        assert!(
+            exact_statuses
+                .iter()
+                .all(|t| t.backend == ExactBackend::Highs)
+        );
+        let mut exact_phases = Vec::new();
+        for t in &exact_statuses {
+            if exact_phases.last().copied() != Some(t.phase) {
+                exact_phases.push(t.phase);
+            }
+        }
         assert_eq!(
-            exact_statuses[0].status_detail.as_deref(),
-            Some("Backend HiGHS non encore activé")
+            exact_phases,
+            vec![
+                ExactPhase::LoweringIlp,
+                ExactPhase::Starting,
+                ExactPhase::Running,
+                ExactPhase::Done,
+            ]
         );
 
-        // 3. HybridCooperative with ExactBackend::Highs emits Failed ExactStatus (Highs) and
-        //    degrades gracefully to heuristic workers.
+        // 3. HybridCooperative with ExactBackend::Highs runs heuristic + in-process HiGHS
+        //    cooperatively and proves Optimal without touching EngineExe.
         let mut cfg_hybrid = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             exact_backend: ExactBackend::Highs,
             total_threads: Some(2),
+            exact_warm_start_wait_ms: 100,
+            exact_disable_logging: true,
             ..Default::default()
         };
-        cfg_hybrid.heuristic.stop_on_first_solution = true;
+        cfg_hybrid.heuristic.time_limit_ms = Some(10_000);
         let mut hybrid_events = Vec::new();
         let hybrid_out = solve_ir_cooperative_with_telemetry(
             &model,
@@ -510,12 +553,21 @@ mod tests {
             &CancelToken::new(),
             |ev| hybrid_events.push(ev),
         )
-        .expect("HybridCooperative Highs placeholder must degrade gracefully to heuristic workers");
-        assert_eq!(hybrid_out.status, SolveStatus::FirstSolutionFound);
-        assert!(hybrid_out.best_solution.is_some());
+        .expect("HybridCooperative Highs must succeed in-process without touching EngineExe");
+        assert_eq!(hybrid_out.status, SolveStatus::Optimal);
+        let hybrid_best = hybrid_out
+            .best_solution
+            .as_ref()
+            .expect("HybridCooperative Optimal must return best_solution");
+        assert_eq!(
+            evaluator.is_feasible(&hybrid_best.base_values, &mut scratch),
+            Ok(true)
+        );
+        assert!((hybrid_best.objective - 3.0).abs() < 1e-9);
         assert!(matches!(
             hybrid_events.last(),
-            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                if out.status == SolveStatus::Optimal
         ));
         let hybrid_statuses: Vec<&ExactTelemetry> = hybrid_events
             .iter()
@@ -524,12 +576,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(hybrid_statuses.len(), 1);
-        assert_eq!(hybrid_statuses[0].backend, ExactBackend::Highs);
-        assert_eq!(hybrid_statuses[0].phase, ExactPhase::Failed);
+        assert!(!hybrid_statuses.is_empty());
+        assert!(
+            hybrid_statuses
+                .iter()
+                .all(|t| t.backend == ExactBackend::Highs)
+        );
         assert_eq!(
-            hybrid_statuses[0].status_detail.as_deref(),
-            Some("Backend HiGHS non encore activé")
+            hybrid_statuses.last().map(|t| t.phase),
+            Some(ExactPhase::Done)
         );
     }
 }

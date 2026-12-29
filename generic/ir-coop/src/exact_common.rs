@@ -155,7 +155,6 @@ pub(crate) struct PreparedExactProblem {
     pub(crate) warm_start: Option<Vec<f64>>,
     pub(crate) disable_heuristics: bool,
     pub(crate) cbc_time_limit: TimeLimit,
-    #[allow(dead_code)] // Consumed by `highs_worker` in Step 6b.3.
     pub(crate) highs_time_limit_secs: Option<f64>,
     pub(crate) sync: ExactSyncState,
     pub(crate) scratch: EvalScratch,
