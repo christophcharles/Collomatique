@@ -518,7 +518,7 @@ impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> CallbackSolverModel<'a
 
     fn solve_with_callback<F>(self, mut callback: F) -> CallbackSolution<'a, V, C, P>
     where
-        F: FnMut(&Self::Progress) -> bool,
+        F: FnMut(&Self::Progress) -> bool + Send,
     {
         let result = self.solve_with_time_limits_and_control(
             TimeLimit::none(),
@@ -590,7 +590,7 @@ impl<'a, V: UsableData, C: UsableData, P: ProblemRepr<V>> IncumbentTimeLimitSolv
         mut callback: F,
     ) -> TimeLimitsSolution<'a, V, C, P>
     where
-        F: FnMut(&Self::Progress) -> bool,
+        F: FnMut(&Self::Progress) -> bool + Send,
     {
         let result =
             self.solve_with_time_limits_and_control(time_limit, incumbent_time_limit, |progress| {

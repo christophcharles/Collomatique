@@ -16,7 +16,7 @@ use collomatique_constraints_colloscopes::{
     IlpConstraintSource, IlpVar, MinimalBlame, PeriodSolveData, SolveConfig, StructuralConstraint,
     Var, lower_to_ilp_problem,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver, SolverModel};
 use collomatique_ilp::{ConfigData, LinExpr, ProblemBuilder, Variable};
 use collomatique_state::{AppState, traits::Manager};
@@ -151,7 +151,7 @@ fn lower_checker(ir: &ColloscopeIrModel) -> BaseIlpProblem {
 
 /// Solve `pb` stopping as soon as any feasible incumbent is found.
 fn solve_first_feasible(pb: &BaseIlpProblem) -> Option<ConfigData<IlpVar<Var, ExtraVarName>>> {
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     solver
         .build_model(pb)
         .solve_with_callback(|progress| progress.incumbent_info().is_none())
@@ -200,7 +200,7 @@ fn reconstruct_full_solution(
     let recon_pb = builder
         .build()
         .expect("full reconstruction problem should build");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let recon_sol = solver
         .build_model(&recon_pb)
         .solve()

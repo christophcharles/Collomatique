@@ -20,7 +20,7 @@ use collomatique_constraints_colloscopes::{
     GroupListSolveData, IlpVar, MinimalBlame, ObjectiveTag, PeriodSolveData, SolveConfig, Var,
     check_group_lists, lower_to_ilp_problem,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -167,7 +167,7 @@ fn add_week(
     }
 }
 
-/// Result of running the CoinCBC + `CompiledEvaluator` optimization oracle on a [`SolveConfig`].
+/// Result of running the HiGHS + `CompiledEvaluator` optimization oracle on a [`SolveConfig`].
 struct OracleSolveResult {
     ir: ConfiguredIrModel,
     opt_value: f64,
@@ -176,7 +176,7 @@ struct OracleSolveResult {
 }
 
 /// Assert strict equivalence between:
-/// 1. `lower_to_ilp_problem(&config.build_ir(&data))` solved by CoinCBC, and
+/// 1. `lower_to_ilp_problem(&config.build_ir(&data))` solved by HiGHS, and
 /// 2. `CompiledEvaluator::from_model(&ir)` (`is_feasible`, `eval_objective`,
 ///    `eval_objective_by_tag`).
 ///
@@ -205,7 +205,7 @@ fn run_optimization_oracle(
     let direct_pb = lower_to_ilp_problem(&ir)
         .unwrap_or_else(|e| panic!("[{label}] lower_to_ilp_problem failed: {e}"));
 
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let d_sol = solver.build_model(&direct_pb).solve()?;
     let d_obj = d_sol.eval();
 
@@ -232,7 +232,7 @@ fn run_optimization_oracle(
         .expect("direct eval_objective valid");
     assert!(
         (direct_eval_obj - d_obj).abs() < 1e-6,
-        "[{label}] CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct CBC optimal ({d_obj})"
+        "[{label}] CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct HiGHS optimal ({d_obj})"
     );
 
     let by_tag = eval
@@ -1132,7 +1132,7 @@ fn oracle_without_objectives_checker_mode() {
     );
 
     // Solve checker problem and verify the solution is feasible on the full IR evaluator.
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver
         .build_model(&checker_pb)
         .solve()
@@ -1313,7 +1313,7 @@ fn oracle_hogwarts_build_ir_and_consistency() {
         "hogwarts mixed checker ILP must have strictly fewer variables than full ILP"
     );
 
-    // Verify ConfiguredColloscopeEvaluator::new matches the CoinCBC ILP checker oracle on hogwarts mixed config.
+    // Verify ConfiguredColloscopeEvaluator::new matches the HiGHS ILP checker oracle on hogwarts mixed config.
     let fixed = mixed_cfg.fixed_group_lists(params, &inner.colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let eval = ConfiguredColloscopeEvaluator::new(params, &ir_mixed, &fixed);
@@ -1348,6 +1348,6 @@ fn oracle_hogwarts_build_ir_and_consistency() {
     let eval_blame: HashSet<_> = eval.check(&inner.colloscope).iter().cloned().collect();
     assert_eq!(
         eval_blame, ilp_blame,
-        "hogwarts mixed evaluator must match CoinCBC ILP checker oracle"
+        "hogwarts mixed evaluator must match HiGHS ILP checker oracle"
     );
 }

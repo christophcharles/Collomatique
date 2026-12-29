@@ -19,7 +19,7 @@ collomatique-state = { path = "../../generic/state" }
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-time = { path = "../../generic/time" }
-collomatique-ilp = { path = "../../generic/ilp" }
+collomatique-ilp = { path = "../../generic/ilp", default-features = false }
 collomatique-ops = { path = "../../colloscopes/ops" }
 # Only for the Python version shown in the advanced tools panel. The library is
 # linked into this binary either way, through rpc-engine-colloscopes.

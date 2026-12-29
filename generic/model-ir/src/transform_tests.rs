@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 
 use crate::*;
@@ -52,7 +52,7 @@ where
     let problem = model
         .lower_to_ilp_problem()
         .expect("lower_to_ilp_problem should succeed");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver.build_model(&problem).solve();
 
     match (best_obj, sol) {
@@ -652,7 +652,7 @@ fn filter_term_by_term_objectives_orphan_constant_and_zero_weight() {
 /// Build a model with a single constraint on `(x, y)` (and optional boolean `c`),
 /// objectify it with weight `w`, and verify:
 /// 1. Exact brute-force `CompiledEvaluator::eval_objective` == `w * exact_violation(x)` on EVERY point.
-/// 2. `ColloCbcSolver` ILP matches brute-force minimum (both with and without an auxiliary tie-breaking term).
+/// 2. `ColloHighsSolver` ILP matches brute-force minimum (both with and without an auxiliary tie-breaking term).
 /// 3. Every emitted penalty extra has `Polarity::PosOnly` and generates 0 binary ILP helpers.
 fn verify_objectify_case<F>(
     build_fn: impl FnOnce(&mut IrBuilder<&'static str, String, &'static str, &'static str>),

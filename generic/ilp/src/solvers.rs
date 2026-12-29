@@ -6,13 +6,15 @@
 //!
 //! It also contains the implementations of different solvers as submodules,
 //! each behind its own cargo feature. The default solver for collomatique is
-//! [collo_cbc], the only one enabled by default; `coin_cbc` and `good_lp` are
-//! opt-in.
+//! [collo_highs], the only one enabled by default; `collo_cbc`, `coin_cbc`,
+//! and `good_lp` are opt-in.
 
 #[cfg(feature = "coin_cbc")]
 pub mod coin_cbc;
 #[cfg(feature = "collo_cbc")]
 pub mod collo_cbc;
+#[cfg(feature = "collo_highs")]
+pub mod collo_highs;
 #[cfg(feature = "good_lp")]
 pub mod good_lp;
 
@@ -159,7 +161,7 @@ pub trait CallbackSolverModel<'a, V: UsableData, C: UsableData, P: ProblemRepr<V
     /// and returns `true` to continue, `false` to stop.
     fn solve_with_callback<F>(self, callback: F) -> CallbackSolution<'a, V, C, P>
     where
-        F: FnMut(&Self::Progress) -> bool;
+        F: FnMut(&Self::Progress) -> bool + Send;
 }
 
 /// Why a solve was cut short.
@@ -277,7 +279,7 @@ pub trait IncumbentTimeLimitSolverModel<'a, V: UsableData, C: UsableData, P: Pro
         callback: F,
     ) -> TimeLimitsSolution<'a, V, C, P>
     where
-        F: FnMut(&Self::Progress) -> bool;
+        F: FnMut(&Self::Progress) -> bool + Send;
 }
 
 pub trait ProgressBounds {

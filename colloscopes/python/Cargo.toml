@@ -76,6 +76,6 @@ tokio = { workspace = true, features = [ "rt", "rt-multi-thread", "net", "time" 
 # has none — so a dialog brings its own.
 
 [dev-dependencies]
-# Used by integration tests (`tests/module.rs`) to run CoinCBC optimization
+# Used by integration tests (`tests/module.rs`) to run HiGHS optimization
 # oracles on exported ILP problems.
 collomatique-ilp = { path = "../../generic/ilp" }

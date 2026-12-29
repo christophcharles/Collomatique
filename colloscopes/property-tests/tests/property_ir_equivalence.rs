@@ -22,7 +22,7 @@ use collomatique_constraints_colloscopes::{
     ViolationImplication, build_ir, check_group_list, check_group_lists, fixed_all_group_lists,
     fixed_group_lists_subset, lower_to_ilp_problem, specialize_for_fixed_group_lists,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
 use collomatique_ilp::{ConfigData, LinExpr, ProblemBuilder, UsableData};
 use collomatique_state::traits::Manager;
@@ -91,7 +91,7 @@ where
         let recon_pb = builder
             .build()
             .expect("ILP checker reconstruction problem must build");
-        let solver = ColloCbcSolver::new();
+        let solver = ColloHighsSolver::new();
         let recon_sol = solver
             .build_model(&recon_pb)
             .solve_with_callback(|progress| progress.incumbent_info().is_none())

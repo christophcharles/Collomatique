@@ -15973,16 +15973,16 @@ fn a_model_exports_to_mps() {
 }
 
 /// Direct IR MPS export matches `lower_to_ilp_problem` byte-for-byte and
-/// agrees with `ColloCbcSolver` and `CompiledEvaluator` within `1e-6`.
+/// agrees with `ColloHighsSolver` and `CompiledEvaluator` within `1e-6`.
 #[test]
-fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
+fn a_model_mps_export_preserves_polarity_and_solves_with_highs() {
     use std::collections::HashMap;
 
     use collomatique_constraints_colloscopes::{
         CompiledEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
         lower_to_ilp_problem,
     };
-    use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+    use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
     use collomatique_ilp::solvers::{Solver, SolverModel};
 
     let dir = workspace("export-mps-polarity");
@@ -16064,8 +16064,8 @@ fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
         "Python export_mps(checker=True) must match lower_to_ilp_problem(without_objectives) byte-for-byte"
     );
 
-    // 2. CoinCBC feasibility & CompiledEvaluator objective parity within 1e-6.
-    let solver = ColloCbcSolver::new();
+    // 2. HiGHS feasibility & CompiledEvaluator objective parity within 1e-6.
+    let solver = ColloHighsSolver::new();
     let direct_sol = solver
         .build_model(&direct_pb)
         .solve()
@@ -16111,7 +16111,7 @@ fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
         .expect("direct eval_objective valid");
     assert!(
         (direct_eval_obj - direct_obj).abs() < 1e-6,
-        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct CBC optimal ({direct_obj})"
+        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct HiGHS optimal ({direct_obj})"
     );
 
     let checker_values: HashMap<String, f64> = checker_sol

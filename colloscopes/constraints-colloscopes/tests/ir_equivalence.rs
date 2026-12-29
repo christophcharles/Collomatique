@@ -10,7 +10,7 @@
 //! 3. **Oracle 3**: `ColloscopeEvaluator` vs `state-colloscopes::all_incompat_violations` on
 //!    `IncompatLevel::Hard` (saturated, non-saturated, Soft/NotEnforced overrides, and `examples/*`).
 //! 4. **Oracle 4**: direct `lower_to_ilp_problem` (pure `collomatique_ilp::Problem` path) with
-//!    `ColloCbcSolver` on fixed, free, mixed, invalid-fixed, infeasible, and every soft objective
+//!    `ColloHighsSolver` on fixed, free, mixed, invalid-fixed, infeasible, and every soft objective
 //!    family, verifying `CompiledEvaluator` (`is_feasible`, `eval_objective`, `eval_objective_by_tag`)
 //!    AND `ColloscopeEvaluator::check` / `eval_objective` / `eval_objective_by_tag` parity!
 
@@ -31,7 +31,7 @@ use collomatique_constraints_colloscopes::{
     lower_to_ilp_problem,
 };
 use collomatique_ilp::ConfigData;
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
@@ -404,7 +404,7 @@ fn assert_oracle4_solve_matches(
     fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
     expect_valid_fixed_groups: bool,
 ) -> Option<(f64, Colloscope, HashMap<ObjectiveTag, f64>)> {
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
 
     // Direct `lower_to_ilp_problem` (canonical IR -> specialize -> pure `collomatique_ilp::Problem`).
     let spec = common::build_specialized_ir(params, fixed_group_lists);
@@ -1380,7 +1380,7 @@ fn oracle3_incompats_hard_soft_not_enforced_and_overrides() {
 }
 
 // ===========================================================================
-// Oracle 4: CBC Solve Equivalence (Fixed, Free, Mixed, Invalid-Fixed, All Soft Objectives)
+// Oracle 4: HiGHS Solve Equivalence (Fixed, Free, Mixed, Invalid-Fixed, All Soft Objectives)
 // ===========================================================================
 
 fn build_multi_objective_fixture(

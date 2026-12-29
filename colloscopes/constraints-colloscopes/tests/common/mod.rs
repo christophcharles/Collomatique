@@ -4,7 +4,7 @@ use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeIrModel, IlpConstraintSource, IlpVar, IrModel, MinimalBlame, Var,
     ViolationImplication, build_ir, lower_to_ilp_problem, specialize_for_fixed_group_lists,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
 use collomatique_ilp::{ConfigData, LinExpr, Problem, ProblemBuilder, UsableData};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -31,7 +31,7 @@ pub fn build_specialized_ir(
 /// ILP problem (`lower_to_ilp_problem(&ir.without_objectives())`).
 ///
 /// Reconstructs all extra/helper variables from `base_config` via a pure-feasibility
-/// CoinCBC problem containing only `DefiningExtra` constraints and base variable pins
+/// HiGHS problem containing only `DefiningExtra` constraints and base variable pins
 /// (zero `User` constraints, zero objective), then evaluates every `User` constraint
 /// in `checker_pb` and returns both the full violated set and the [`MinimalBlame`].
 #[allow(dead_code)]
@@ -69,7 +69,7 @@ where
         let recon_pb = builder
             .build()
             .expect("ILP checker reconstruction problem should build");
-        let solver = ColloCbcSolver::new();
+        let solver = ColloHighsSolver::new();
         let recon_sol = solver
             .build_model(&recon_pb)
             .solve_with_callback(|progress| progress.incumbent_info().is_none())

@@ -575,6 +575,7 @@ version = "0.1.0-alpha.5.99"
 dependencies = [
  "coin_cbc",
  "collo-cbc",
+ "collo-highs",
  "collomatique-time",
  "gag",
  "good_lp",

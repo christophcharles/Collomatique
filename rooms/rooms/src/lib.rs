@@ -146,7 +146,9 @@ pub fn run(
             )?;
 
             let solver =
-                collomatique_ilp::solvers::collo_cbc::ColloCbcSolver::with_disable_logging(true);
+                collomatique_ilp::solvers::collo_highs::ColloHighsSolver::with_disable_logging(
+                    true,
+                );
             let solution = model
                 .checker_solution_from_data(&config_data, &solver)
                 .map_err(|e| ScheduleError::CheckReconstructionFailed(e.to_string()))?;
@@ -276,7 +278,7 @@ pub fn run(
                     eprintln!("Warning: {w}");
                 }
                 let recon_solver =
-                    collomatique_ilp::solvers::collo_cbc::ColloCbcSolver::with_disable_logging(
+                    collomatique_ilp::solvers::collo_highs::ColloHighsSolver::with_disable_logging(
                         true,
                     );
                 match model.solution_from_data(&recon.full_config, &recon_solver) {
@@ -383,7 +385,8 @@ fn solve_and_output(
     } else {
         eprintln!("Solving...");
     }
-    let solver = collomatique_ilp::solvers::collo_cbc::ColloCbcSolver::with_disable_logging(false);
+    let solver =
+        collomatique_ilp::solvers::collo_highs::ColloHighsSolver::with_disable_logging(false);
     let solved = if timeout_minutes == 0 {
         if no_objective {
             model

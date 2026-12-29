@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_ilp::{ConfigData, Problem, ProblemBuilder, UsableData, Variable};
 
@@ -61,7 +61,7 @@ fn count_ilp_helpers<B: UsableData, E: UsableData, C: UsableData>(
     (total, binary)
 }
 
-/// Brute-force oracle comparing `lower_to_ilp_problem` + `ColloCbcSolver` against
+/// Brute-force oracle comparing `lower_to_ilp_problem` + `ColloHighsSolver` against
 /// `CompiledEvaluator` on feasibility, optimal objective value, and solution validity.
 fn assert_ilp_matches_evaluator<B, E, C, O>(model: &IrModel<B, E, C, O>)
 where
@@ -87,7 +87,7 @@ where
     let problem = model
         .lower_to_ilp_problem()
         .expect("lower_to_ilp_problem should succeed");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver.build_model(&problem).solve();
 
     match (best_obj, sol) {
@@ -153,7 +153,7 @@ where
     let problem = model
         .lower_to_ilp_problem()
         .expect("lower_to_ilp_problem should succeed");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let extra_name = model.extra_name(extra_id).clone();
 
     for assignment in enumerate_assignments(model) {
@@ -784,11 +784,11 @@ fn integer_precision_overflow_checks() {
 }
 
 // ===========================================================================
-// GROUP 3: ColloCbcSolver brute-force equivalence tests
+// GROUP 3: ColloHighsSolver brute-force equivalence tests
 // ===========================================================================
 
 #[test]
-fn cbc_equivalence_bool_and_all_arities() {
+fn highs_equivalence_bool_and_all_arities() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -833,7 +833,7 @@ fn cbc_equivalence_bool_and_all_arities() {
 }
 
 #[test]
-fn cbc_equivalence_bool_or_all_arities() {
+fn highs_equivalence_bool_or_all_arities() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -874,7 +874,7 @@ fn cbc_equivalence_bool_or_all_arities() {
 }
 
 #[test]
-fn cbc_equivalence_bool_dot_all_cases() {
+fn highs_equivalence_bool_dot_all_cases() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -945,7 +945,7 @@ fn cbc_equivalence_bool_dot_all_cases() {
 }
 
 #[test]
-fn cbc_equivalence_reify_all_operators_and_branches() {
+fn highs_equivalence_reify_all_operators_and_branches() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -2, max: 3 })
@@ -1045,7 +1045,7 @@ fn cbc_equivalence_reify_all_operators_and_branches() {
 }
 
 #[test]
-fn cbc_equivalence_maxzero_and_abs_convex_and_non_convex() {
+fn highs_equivalence_maxzero_and_abs_convex_and_non_convex() {
     // Convex MaxZero & Abs (minimized + <= constraint)
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1117,7 +1117,7 @@ fn cbc_equivalence_maxzero_and_abs_convex_and_non_convex() {
 }
 
 #[test]
-fn cbc_equivalence_int_max_and_int_min_convex_and_non_convex() {
+fn highs_equivalence_int_max_and_int_min_convex_and_non_convex() {
     // Convex: equity constraint IntMax - IntMin <= 2, minimizing 3*IntMax - 2*IntMin - x0
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1209,7 +1209,7 @@ fn cbc_equivalence_int_max_and_int_min_convex_and_non_convex() {
 }
 
 #[test]
-fn cbc_equivalence_implies_and_infeasible() {
+fn highs_equivalence_implies_and_infeasible() {
     // 1. Implies covering Leq, Geq, Eq, Neg cond, cond inside target.expr, tautological.
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1327,7 +1327,7 @@ fn cbc_equivalence_implies_and_infeasible() {
 }
 
 #[test]
-fn cbc_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
+fn highs_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
     // Tiny weight 1/1_000_000 (< TOLERANCE = 1e-5) MUST NOT be stripped!
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1373,7 +1373,7 @@ fn cbc_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
 }
 
 #[test]
-fn cbc_equivalence_nested_extra_dag() {
+fn highs_equivalence_nested_extra_dag() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -2, max: 3 })
@@ -1947,7 +1947,7 @@ fn ilp_column_map_all_extras_all_polarities_and_edge_cases() {
 }
 
 #[test]
-fn ilp_column_map_chained_extras_unused_objective_constant_and_cbc_roundtrip() {
+fn ilp_column_map_chained_extras_unused_objective_constant_and_highs_roundtrip() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -2, max: 2 })
@@ -2046,38 +2046,41 @@ fn ilp_column_map_chained_extras_unused_objective_constant_and_cbc_roundtrip() {
     );
     assert_eq!(col_map.num_cols(), direct_pb.get_variables().len());
 
-    // End-to-end CBC solve on rebuilt ProblemDesc -> extract_base_values -> CompiledEvaluator.
+    // End-to-end HiGHS solve on rebuilt ProblemDesc -> extract_base_values -> CompiledEvaluator.
     let problem =
         ProblemBuilder::<usize, (), collomatique_ilp::DefaultRepr<usize>>::from_desc(desc)
             .build()
             .unwrap();
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver
         .build_model(&problem)
         .solve()
         .expect("chained model should be feasible");
 
     let sol_vec: Vec<f64> = (0..col_map.num_cols())
-        .map(|col| sol.get(col).expect("every column must be in CBC solution"))
+        .map(|col| {
+            sol.get(col)
+                .expect("every column must be in HiGHS solution")
+        })
         .collect();
     let base_vals = col_map
         .extract_base_values(&model, &sol_vec)
-        .expect("CBC solution should extract cleanly");
+        .expect("HiGHS solution should extract cleanly");
 
     let evaluator = model.compile_evaluator();
     let mut scratch = evaluator.new_scratch();
     assert!(
         evaluator.is_feasible(&base_vals, &mut scratch).unwrap(),
-        "CBC base assignment {base_vals:?} should satisfy CompiledEvaluator"
+        "HiGHS base assignment {base_vals:?} should satisfy CompiledEvaluator"
     );
     let eval_obj = evaluator.eval_objective(&base_vals, &mut scratch).unwrap();
     assert!(
         (eval_obj - sol.eval()).abs() < 1e-6,
-        "CBC eval ({}) != CompiledEvaluator ({eval_obj})",
+        "HiGHS eval ({}) != CompiledEvaluator ({eval_obj})",
         sol.eval()
     );
 
-    // Reconstruct from CBC's extracted base_vals and verify feasibility & objective.
+    // Reconstruct from HiGHS's extracted base_vals and verify feasibility & objective.
     let reconstructed = col_map
         .reconstruct_ilp_values(&model, &evaluator, &base_vals, &mut scratch)
         .unwrap();

@@ -6,7 +6,7 @@ authors.workspace = true
 
 [dependencies]
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
-collomatique-ilp = { path = "../../generic/ilp" }
+collomatique-ilp = { path = "../../generic/ilp", default-features = false }
 collomatique-time = { path = "../../generic/time" }
 collomatique-model-ir = { path = "../../generic/model-ir" }
 collomatique-ir-solver = { path = "../../generic/ir-solver" }
@@ -17,6 +17,7 @@ thiserror.workspace = true
 collomatique-ir-coop = { path = "../../generic/ir-coop" }
 
 [dev-dependencies]
+collomatique-ilp = { path = "../../generic/ilp" }
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-state = { path = "../../generic/state" }
 collomatique-rpc-engine = { path = "../../generic/rpc-engine" }

@@ -127,7 +127,7 @@ fn make_group_list(
     })
 }
 
-/// Evaluate `colloscope` against `ir` via direct ILP lowering + `ColloCbcSolver`
+/// Evaluate `colloscope` against `ir` via direct ILP lowering + `ColloHighsSolver`
 /// and return the full set of violated user constraints (before minimal-blame dedup)
 /// and the minimal blame set.
 fn ilp_blame(
