@@ -77,8 +77,7 @@ fn an_opened_document_is_modified_sent_and_written_out() {
         .arg(manifest_path("tests/e2e/scripts/script_document_e2e.py"))
         .arg("--out")
         .arg(&saved)
-        .arg(fixture())
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg(fixture());
 
     succeeds(command);
 
@@ -117,8 +116,7 @@ fn a_new_document_is_built_and_written_out() {
         ))
         .arg("--new")
         .arg("--out")
-        .arg(&saved)
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg(&saved);
 
     succeeds(command);
 
@@ -146,8 +144,7 @@ fn dropped_modifications_are_warned_about() {
         .arg(manifest_path(
             "tests/e2e/scripts/script_document_warn_e2e.py",
         ))
-        .arg(fixture())
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg(fixture());
 
     let output = succeeds(command);
 
@@ -171,8 +168,7 @@ fn a_script_that_only_reads_is_not_warned_at() {
         .arg(manifest_path(
             "tests/e2e/scripts/script_document_read_e2e.py",
         ))
-        .arg(fixture())
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg(fixture());
 
     let output = succeeds(command);
 
@@ -203,8 +199,7 @@ fn script_file_receives_arguments_after_double_dash() {
         .arg("--firstname")
         .arg("Cédric")
         .arg("--surname")
-        .arg("Diggory")
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg("Diggory");
 
     let output = succeeds(command);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -234,8 +229,7 @@ fn script_help_after_double_dash_succeeds_and_prints_script_usage() {
         .arg("--python-file")
         .arg(manifest_path("tests/e2e/scripts/script_args_e2e.py"))
         .arg("--")
-        .arg("--help")
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg("--help");
 
     let output = succeeds(command);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -259,8 +253,7 @@ fn inline_python_sets_dash_c_and_forwards_extra_args() {
         .arg("--")
         .arg("--flag")
         .arg("un argument avec espaces")
-        .arg("élèves_2026.csv")
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg("élèves_2026.csv");
 
     let output = succeeds(command);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -282,8 +275,7 @@ fn script_invalid_args_fail_and_flush_stderr() {
         .arg("Harry")
         .arg("--surname")
         .arg("Potter")
-        .arg("--unknown-flag")
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .arg("--unknown-flag");
 
     let output = command
         .output()

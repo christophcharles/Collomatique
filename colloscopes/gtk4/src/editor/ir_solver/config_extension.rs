@@ -85,32 +85,22 @@ impl SolverConfigWarning {
 
     /// Human-readable French diagnostic message shown in the configuration modal.
     pub fn message(self) -> String {
+        use collomatique_ui_text::solver::{
+            SolverWarning, exceeds_available_cpus_text, solver_warning_text,
+        };
+
         match self {
-            Self::NoActiveThreads => {
-                "Aucun fil de calcul actif : augmentez le nombre de fils heuristiques ou HiGHS pour pouvoir lancer la résolution."
-                    .to_string()
-            }
+            Self::NoActiveThreads => solver_warning_text(SolverWarning::NoActiveThreads).to_owned(),
             Self::FirstSolutionWithExactOnly => {
-                "L'option « S'arrêter à la première solution » ne s'applique pas au solveur exact seul : HiGHS recherche une solution optimale."
-                    .to_string()
+                solver_warning_text(SolverWarning::FirstSolutionWithExactOnly).to_owned()
             }
             Self::SeedIgnoredWithoutHeuristic => {
-                "La graine déterministe n'a pas d'effet lorsqu'aucun fil heuristique n'est actif."
-                    .to_string()
+                solver_warning_text(SolverWarning::SeedIgnoredWithoutHeuristic).to_owned()
             }
             Self::ExceedsAvailableCpus {
                 requested,
                 available,
-            } => {
-                let cpu_noun = if available > 1 {
-                    "fils logiques"
-                } else {
-                    "fil logique"
-                };
-                format!(
-                    "Le nombre total de fils demandé ({requested}) dépasse les {available} {cpu_noun} disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
-                )
-            }
+            } => exceeds_available_cpus_text(requested, available),
         }
     }
 }

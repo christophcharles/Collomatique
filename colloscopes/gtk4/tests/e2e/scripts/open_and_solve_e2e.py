@@ -11,9 +11,9 @@ failing test will show, and they are written to be read.
 
 The document is the frozen hogwarts fixture, and it is opened rather than built:
 what this test is about is the whole road, and a document that came from a file
-is the first stretch of it. The strategy is `ConductorStrategy.search()` -- the
-application's own « Recherche simple », the preset a user meets first -- so what
-runs here is what the solve dialog runs.
+is the first stretch of it. The options use `SolverOptions.search()` -- the
+application's own « Recherche simple », single-thread IR heuristic stopping at
+the first valid colloscope.
 """
 
 import os
@@ -54,12 +54,9 @@ model = doc.build_colloscope_model(clm.ColloscopeSolveConfig(), on_log=lines.app
 assert lines, "the build says something on the way"
 print(f"model: {model!r}")
 
-# No `engine=`: the child running this script *is* collomatique, so the engine
-# is the rung the runner injected -- the ordinary case, and the one the
-# application itself is on.
-run = model.solve(clm.ConductorStrategy.search(), on_log=lines.append)
+run = model.solve(clm.SolverOptions.search())
 outcome = run.wait()
-print(f"outcome: {outcome!r}, {len(lines)} log line(s)")
+print(f"outcome: {outcome!r}, {len(lines)} build log line(s)")
 
 assert outcome.status in (clm.SolveStatus.OPTIMAL, clm.SolveStatus.FEASIBLE), (
     f"the fixture has a colloscope to find, so it is found, not {outcome.status!r}"

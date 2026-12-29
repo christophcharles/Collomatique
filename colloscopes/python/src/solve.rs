@@ -1,219 +1,144 @@
-//! Running a solve, as a script drives it
+//! Running an in-process cooperative IR + HiGHS solve, as a script drives it
 //!
 //! What lives here is everything about *running* a solve rather than about the
-//! document a solve recomputes: the two presets the strategy's classmethods
-//! answer, the warnings a strategy is looked over for before it is handed to
-//! anything, and the run itself — the handle on a live engine, what it reports
-//! while it works, and what it produced when it is over.
+//! document a solve recomputes: the preflight warnings a `SolverOptions` is
+//! checked for, the terminal status vocabulary, live progress snapshots, the
+//! finished outcome, and `SolveRun` — the handle on an in-process cooperative
+//! worker thread running the IR heuristic portfolio alongside HiGHS.
 //!
-//! The strategy value itself is in `data.rs`, with the other value classes —
-//! it is written in python, like all of them, and this module only says what
-//! the application's own two look like. The door that starts a run is
-//! `ColloscopeModel::solve`, in `model.rs`, because a solve is a thing done to
-//! a model.
-//!
-//! A solve does not run here. The engine is its own process, spawned by
-//! `subprocesses`, and everything in [SolveRun] is about talking to it from the
-//! outside: the interpreter is released for every wait, and taken back for the
-//! length of one callback at a time.
+//! The options dataclass itself lives in `data.py` / `data.rs`, and the entry
+//! point that starts a run is `ColloscopeModel::solve` in `model.rs`.
 
-use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use collomatique_constraints_colloscopes::{
-    ConfiguredColloscopeModel, ConfiguredExtra, InternalVar, Var, convert,
+    CooperativeEvent, EngineExe, available_cpus, decode_ir_solution,
+    solve_configured_ir_cooperative_with_telemetry,
 };
-use collomatique_state_colloscopes::colloscope_params::Parameters;
-use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
-use collomatique_strategies::{
-    ConductorPayload, ConductorProgress, ConductorStrategy as RawConductorStrategy,
-    ConductorWarning as RawConductorWarning, IncrementalPayload, SolveVerdict, StrategyOutcome,
+use collomatique_ir_solver::{
+    CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome as IrSolveOutcome,
+    SolveStatus as IrSolveStatus,
 };
-use collomatique_subprocesses::{EngineExe, StrategySubprocess};
+use collomatique_ui_text::solver::{
+    SolveVerdict as UiSolveVerdict, SolverWarning as UiSolverWarning,
+};
 
+use crate::data::ParsedSolverOptions;
 use crate::errors::SolveError;
+use crate::model::ModelSnapshot;
 
-/// The « Recherche simple » preset, as the application builds it
-///
-/// The door `ConductorStrategy.search()` goes through, private to the module
-/// because a script has the classmethod. A preset written out in `data.py`
-/// would be a copy of the application's, and a copy drifts; this hands back
-/// the very structure the application's dialog opens with, converted.
-#[pyfunction]
-fn _conductor_search(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    crate::data::ConductorStrategy::to_py(py, &RawConductorStrategy::default())
+/// Absolute magnitude cutoff above which exact-solver dual bounds are treated as
+/// sentinel/absent values.
+const BOUND_SENTINEL_LIMIT: f64 = 1e30;
+
+/// Filter out non-finite or sentinel exact-solver bounds (`|b| >= 1e30`).
+#[inline]
+fn valid_bound(bound: Option<f64>) -> Option<f64> {
+    bound.filter(|v| v.is_finite() && v.abs() < BOUND_SENTINEL_LIMIT)
 }
 
-/// The « Optimisation complète » preset, sized to this machine
-///
-/// The same door, for `ConductorStrategy.optimize()`. This one could not be
-/// written out in python at all: its worker count is read from the cores the
-/// machine reports, so the number is not known until it is asked for.
-#[pyfunction]
-fn _conductor_optimize(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
-    crate::data::ConductorStrategy::to_py(py, &RawConductorStrategy::with_parallelism_defaults())
+/// Generate a fresh non-deterministic seed when `SolverOptions.seed` is `None`.
+fn fresh_fallback_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    // SplitMix64 mixing so consecutive calls within the same clock tick get distinct seeds.
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let mixed = x ^ (x >> 31);
+    if mixed == 0 { 1 } else { mixed }
 }
 
-/// A misconfiguration the conductor can see before running
+/// A non-blocking configuration warning for `SolverOptions`
 ///
-/// The eight of them are class attributes — `clm.ConductorWarning.NO_SEED` —
-/// the way [crate::values::Weekday]'s days are, and for the same reason: every
-/// variant is payload-less, so there is nothing for a subclass per kind to
-/// carry. `str()` is the French sentence the application's own solve dialog
-/// shows, out of `ui-text`; the identifiers stay English, like every other
-/// name a script writes.
+/// The three warnings are class attributes — e.g.
+/// `clm.SolverWarning.EXCEEDS_AVAILABLE_CPUS`. `str()` returns the exact French
+/// sentence from `collomatique-ui-text` shared with the GTK4 configuration
+/// dialog.
 ///
-/// A warning is a remark, never a refusal. A strategy that warns still runs —
-/// `.warnings()` is there so a script may print what it would have shown the
-/// user, and decide for itself.
-// Handed out only, never taken back in — nothing here reads a warning out of a
-// script — so the extraction the days opt into is skipped rather than declared
-// and left unused.
+/// A warning is a remark, never a refusal: options that warn still run
+/// (whereas `heuristic_threads=0, highs_threads=0` is refused outright with
+/// `ValueError`).
 #[pyclass(module = "collomatique", frozen, eq, hash, skip_from_py_object)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConductorWarning {
-    #[pyo3(name = "NO_STRATEGY_ENABLED")]
-    NoStrategyEnabled,
-    #[pyo3(name = "NO_OPTIMIZING")]
-    NoOptimizing,
-    #[pyo3(name = "NO_SEED")]
-    NoSeed,
-    #[pyo3(name = "STARVED_FUZZY")]
-    StarvedFuzzy,
-    #[pyo3(name = "WONT_FINISH")]
-    WontFinish,
-    #[pyo3(name = "COLD_FUZZY")]
-    ColdFuzzy,
-    #[pyo3(name = "REDUNDANT_WARM_START")]
-    RedundantWarmStart,
-    #[pyo3(name = "OVERWHELMED_CPU")]
-    OverwhelmedCpu,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SolverWarning {
+    #[pyo3(name = "FIRST_SOLUTION_WITH_EXACT_ONLY")]
+    FirstSolutionWithExactOnly,
+    #[pyo3(name = "SEED_IGNORED_WITHOUT_HEURISTIC")]
+    SeedIgnoredWithoutHeuristic,
+    #[pyo3(name = "EXCEEDS_AVAILABLE_CPUS")]
+    ExceedsAvailableCpus,
 }
 
 #[pymethods]
-impl ConductorWarning {
+impl SolverWarning {
     /// The French sentence the application shows for this warning
-    ///
-    /// The dialog's own words, not a second set written here: a script that
-    /// prints a warning prints what the user would have read.
     fn __str__(&self) -> &'static str {
-        collomatique_ui_text::solver::conductor_warning_text(self.to_model())
+        collomatique_ui_text::solver::solver_warning_text(self.to_ui_text())
     }
 }
 
-impl ConductorWarning {
-    /// The python warning for one model warning
-    ///
-    /// A match, like [crate::values::Weekday]'s conversions, so that a ninth
-    /// warning over in `strategies` is a compile error here rather than a
-    /// warning python silently never hears about.
-    fn from_model(warning: RawConductorWarning) -> ConductorWarning {
-        match warning {
-            RawConductorWarning::NoStrategyEnabled => ConductorWarning::NoStrategyEnabled,
-            RawConductorWarning::NoOptimizing => ConductorWarning::NoOptimizing,
-            RawConductorWarning::NoSeed => ConductorWarning::NoSeed,
-            RawConductorWarning::StarvedFuzzy => ConductorWarning::StarvedFuzzy,
-            RawConductorWarning::WontFinish => ConductorWarning::WontFinish,
-            RawConductorWarning::ColdFuzzy => ConductorWarning::ColdFuzzy,
-            RawConductorWarning::RedundantWarmStart => ConductorWarning::RedundantWarmStart,
-            RawConductorWarning::OverwhelmedCpu => ConductorWarning::OverwhelmedCpu,
-        }
-    }
-
-    /// The model warning for one python warning
-    ///
-    /// The reverse of [ConductorWarning::from_model], and what `__str__` asks
-    /// `ui-text` about — so the sentence is looked up by the model's own
-    /// variant and no table is copied over here.
-    fn to_model(self) -> RawConductorWarning {
+impl SolverWarning {
+    /// Map to the shared `collomatique-ui-text` warning enum.
+    fn to_ui_text(self) -> UiSolverWarning {
         match self {
-            ConductorWarning::NoStrategyEnabled => RawConductorWarning::NoStrategyEnabled,
-            ConductorWarning::NoOptimizing => RawConductorWarning::NoOptimizing,
-            ConductorWarning::NoSeed => RawConductorWarning::NoSeed,
-            ConductorWarning::StarvedFuzzy => RawConductorWarning::StarvedFuzzy,
-            ConductorWarning::WontFinish => RawConductorWarning::WontFinish,
-            ConductorWarning::ColdFuzzy => RawConductorWarning::ColdFuzzy,
-            ConductorWarning::RedundantWarmStart => RawConductorWarning::RedundantWarmStart,
-            ConductorWarning::OverwhelmedCpu => RawConductorWarning::OverwhelmedCpu,
+            SolverWarning::FirstSolutionWithExactOnly => {
+                UiSolverWarning::FirstSolutionWithExactOnly
+            }
+            SolverWarning::SeedIgnoredWithoutHeuristic => {
+                UiSolverWarning::SeedIgnoredWithoutHeuristic
+            }
+            SolverWarning::ExceedsAvailableCpus => UiSolverWarning::ExceedsAvailableCpus,
         }
     }
 }
 
-/// The preflight warnings of one strategy, in the variants' declaration order
+/// The preflight warnings of one `SolverOptions`, in fixed declaration order
 ///
-/// The door `ConductorStrategy.warnings()` goes through. The strategy is
-/// extracted first, so a malformed one is refused here with the very sentence
-/// `solve` would refuse it with: asking what is wrong with a strategy that
-/// cannot be read at all would answer about the wrong thing.
-///
-/// The order is the model's, which sorts by declaration — the same order the
-/// dialog lists them in.
+/// The private door `SolverOptions.warnings()` goes through. The options are
+/// validated first, so malformed options (including `0 + 0` threads) raise the
+/// same exception here as they would in `model.solve(...)`.
 #[pyfunction]
-fn _conductor_warnings<'py>(
+fn _solver_warnings<'py>(
     py: Python<'py>,
-    strategy: &Bound<'py, PyAny>,
+    options: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let strategy = crate::data::ConductorStrategy::from_py(strategy)?;
-
-    PyTuple::new(
-        py,
-        strategy
-            // A script's solve never hands the conductor a ready-made solution to start from
-            // (`StrategySubprocess::spawn` below passes no warm start), so the warnings are the
-            // ones of a strategy running on its own.
-            .warnings(false)
-            .into_iter()
-            .map(ConductorWarning::from_model),
-    )
+    let parsed = crate::data::SolverOptions::from_py(options)?;
+    let warnings = parsed.warnings(available_cpus());
+    PyTuple::new(py, warnings)
 }
-
-/// A variable of the configured model, base or added by the configuration
-///
-/// The space a solution comes back in: `SolveConfig::build_model` extends the
-/// colloscope's own variables with the penalty variables its objective needed,
-/// so what the engine solved is wider than what a colloscope is read from.
-type ConfiguredVar = InternalVar<Var, ConfiguredExtra>;
-
-/// One finished solve, as the strategies crate reports it
-type Outcome = StrategyOutcome<ConfiguredVar>;
 
 /// What the run has reported so far, in the two numbers a script can act on
 #[derive(Clone, Copy)]
 struct Snapshot {
     /// The best incumbent's cost, or `None` while there is none
     objective: Option<f64>,
-    /// The best proven bound on any colloscope's cost, or `None`
+    /// The best proven dual bound on any colloscope's cost, or `None`
     bound: Option<f64>,
 }
 
 /// How a solve ended
 ///
-/// The four the application's own solve dialog distinguishes, mirrored from
-/// [SolveVerdict] so that a script and a user are told the same thing about the
-/// same run. This is deliberately *not* what the engine reports: the engine
-/// calls a run « optimal » as soon as it holds any colloscope at all, so a
-/// script handed the raw word would read a promise nobody made.
-///
-/// `OPTIMAL` is always a *proof*: the solver closed the gap between the
-/// colloscope it found and the best any colloscope could be. `FEASIBLE` is a
-/// colloscope in hand with that question still open — which is what a run cut
-/// short almost always gives.
-///
-/// `NO_SOLUTION` is about emptiness and not about how the run ended: a run
-/// stopped before it found anything and a problem no colloscope satisfies are
-/// the same answer to a script, and the engine cannot tell them apart either.
-///
-/// `ERROR` is a status and not an exception, because a run that broke down may
-/// still carry the best colloscope it had found by then: raising would throw it
-/// away.
-// Handed out only, never taken back in — a script compares a status, it never
-// passes one in — so the extraction is skipped, like [ConductorWarning]'s.
+/// `OPTIMAL` means the solver holds a colloscope and proved none is better.
+/// `FEASIBLE` means a colloscope was found (e.g. stopped early, time limit, or
+/// `stop_on_first_solution=True`) without an optimality proof.
+/// `INFEASIBLE` means the solver proved no colloscope satisfies all hard
+/// constraints.
+/// `NO_SOLUTION` means the run ended without finding a colloscope and without
+/// proving infeasibility.
+/// `ERROR` means the solver encountered an error after already finding an
+/// incumbent, preserving that best colloscope on `outcome.colloscope`.
 #[pyclass(module = "collomatique", frozen, eq, hash, skip_from_py_object)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SolveStatus {
     /// A colloscope, and the proof that none is better
     #[pyo3(name = "OPTIMAL")]
@@ -221,10 +146,13 @@ pub enum SolveStatus {
     /// A colloscope, with the question of a better one left open
     #[pyo3(name = "FEASIBLE")]
     Feasible,
-    /// Nothing in hand: stopped before finding one, or none exists
+    /// Proven that no colloscope satisfies all hard constraints
+    #[pyo3(name = "INFEASIBLE")]
+    Infeasible,
+    /// Nothing in hand: stopped before finding one, without infeasibility proof
     #[pyo3(name = "NO_SOLUTION")]
     NoSolution,
-    /// The run broke down
+    /// The run broke down after already capturing an incumbent
     #[pyo3(name = "ERROR")]
     Error,
 }
@@ -232,49 +160,47 @@ pub enum SolveStatus {
 #[pymethods]
 impl SolveStatus {
     /// The French sentence the application shows for this status
-    ///
-    /// The solve dialog's own words, not a second set written here: a script
-    /// that prints a status prints what the user would have read.
     fn __str__(&self) -> &'static str {
-        collomatique_ui_text::solver::solve_verdict_text(self.to_model())
+        collomatique_ui_text::solver::solve_verdict_text(self.to_ui_text())
     }
 }
 
 impl SolveStatus {
     /// The name python knows this status by, for the reprs that spell one out
-    ///
-    /// A match rather than a formatting of the rust variant, so the two names
-    /// cannot drift apart: they are written next to each other above.
     fn name(self) -> &'static str {
         match self {
             SolveStatus::Optimal => "OPTIMAL",
             SolveStatus::Feasible => "FEASIBLE",
+            SolveStatus::Infeasible => "INFEASIBLE",
             SolveStatus::NoSolution => "NO_SOLUTION",
             SolveStatus::Error => "ERROR",
         }
     }
 
-    /// The python status for one verdict
-    ///
-    /// A match, like [ConductorWarning::from_model], so that a fifth verdict
-    /// over in `strategies` is a compile error here rather than an outcome
-    /// python silently cannot describe.
-    fn from_model(verdict: SolveVerdict) -> SolveStatus {
-        match verdict {
-            SolveVerdict::Optimal => SolveStatus::Optimal,
-            SolveVerdict::Feasible => SolveStatus::Feasible,
-            SolveVerdict::NoSolution => SolveStatus::NoSolution,
-            SolveVerdict::Error => SolveStatus::Error,
+    /// Exhaustive mapping from the cooperative IR solver's terminal status and
+    /// incumbent presence to the Python [`SolveStatus`].
+    fn from_ir_outcome(status: IrSolveStatus, has_solution: bool) -> SolveStatus {
+        match (status, has_solution) {
+            (IrSolveStatus::Optimal, true) => SolveStatus::Optimal,
+            (IrSolveStatus::Optimal, false) => SolveStatus::NoSolution,
+            (IrSolveStatus::Exhausted, true) => SolveStatus::Optimal,
+            (IrSolveStatus::Exhausted, false) => SolveStatus::Infeasible,
+            (IrSolveStatus::Infeasible, _) => SolveStatus::Infeasible,
+            (IrSolveStatus::FirstSolutionFound, true) => SolveStatus::Feasible,
+            (IrSolveStatus::FirstSolutionFound, false) => SolveStatus::NoSolution,
+            (IrSolveStatus::Stopped, true) => SolveStatus::Feasible,
+            (IrSolveStatus::Stopped, false) => SolveStatus::NoSolution,
         }
     }
 
-    /// The verdict for one python status, for the sentence `ui-text` keys on it
-    fn to_model(self) -> SolveVerdict {
+    /// Map to the shared `collomatique-ui-text` verdict enum.
+    fn to_ui_text(self) -> UiSolveVerdict {
         match self {
-            SolveStatus::Optimal => SolveVerdict::Optimal,
-            SolveStatus::Feasible => SolveVerdict::Feasible,
-            SolveStatus::NoSolution => SolveVerdict::NoSolution,
-            SolveStatus::Error => SolveVerdict::Error,
+            SolveStatus::Optimal => UiSolveVerdict::Optimal,
+            SolveStatus::Feasible => UiSolveVerdict::Feasible,
+            SolveStatus::Infeasible => UiSolveVerdict::Infeasible,
+            SolveStatus::NoSolution => UiSolveVerdict::NoSolution,
+            SolveStatus::Error => UiSolveVerdict::Error,
         }
     }
 }
@@ -339,10 +265,6 @@ pub struct SolveOutcome {
     bound: Option<f64>,
     /// The solved colloscope as a `ColloscopeData`, or `None` without a
     /// solution
-    ///
-    /// Built once, when the outcome was, and handed out by reference
-    /// afterwards: a value the script mutates is its own business, and the
-    /// next `.colloscope` answers the same object it did before.
     colloscope: Option<Py<PyAny>>,
 }
 
@@ -386,236 +308,242 @@ impl SolveOutcome {
     }
 }
 
-/// One running (or finished) solve
-///
-/// ```python
-/// run = model.solve(collomatique.ConductorStrategy.optimize())
-/// outcome = run.wait()
-/// ```
-///
-/// `model.solve(...)` is the only way to get one. The engine runs in its own
-/// process, so this object is a handle on something really happening
-/// elsewhere: `progress()` asks what it has found, `stop()` asks it to settle
-/// for the best so far, `kill()` ends it outright, and `wait()` blocks until it
-/// is over and hands back the [SolveOutcome].
-///
-/// **Dropping the run kills the engine.** The subprocess belongs to this
-/// object, so a script that means the solve to keep going holds on to it —
-/// `model.solve(...)` on a line of its own starts an engine and kills it in the
-/// same breath.
-///
-/// `wait()` must not be called from inside `on_progress` or `on_log`. The
-/// callback runs on the thread that also answers the engine's progress
-/// round-trips, so waiting there waits for a message that thread is the one
-/// meant to deliver.
-///
-/// A callback that raises stops being called, and its exception comes out of
-/// `wait()` in place of an outcome — the rule `build_colloscope_model` already
-/// follows. The solve itself is left running: stopping it is the script's call,
-/// through `stop()` or `kill()`.
-#[pyclass(module = "collomatique", frozen)]
-pub struct SolveRun {
-    /// The live subprocess. `kill()` takes it out and drops it; every other
-    /// door leaves it in place, and `None` is how they all recognise a run
-    /// that was killed.
-    subprocess: Mutex<Option<StrategySubprocess>>,
-    /// Where the engine's one result arrives
-    ///
-    /// Read only by `wait()`, one 100ms slice at a time and never with the
-    /// interpreter held — so a second thread's `wait()` polls the same channel
-    /// rather than queueing behind the first.
-    receiver: Mutex<mpsc::Receiver<Outcome>>,
-    /// The raw outcome, off the channel and waiting to be built
-    ///
-    /// The step between the two: whoever takes the result out of the channel
-    /// does so without the interpreter, and parks it here until a thread that
-    /// holds the interpreter can turn it into a [SolveOutcome]. That is also
-    /// what makes two concurrent `wait()`s agree — the second finds either
-    /// this slot or [SolveRun::finished] filled, never both empty.
-    arrived: Mutex<Option<Outcome>>,
-    /// The outcome `wait()` built, so a second wait answers the first —
-    /// the same object, not a rebuild.
-    finished: Mutex<Option<Py<SolveOutcome>>>,
-    /// The best objective and bound reported so far, mirrored by the
-    /// progress callback; what `progress()` answers without waiting.
-    progress: Arc<Mutex<Option<Snapshot>>>,
-    /// The first exception a callback raised. Set once; both callbacks go
-    /// quiet afterwards, and `wait()` re-raises it instead of an outcome.
-    failure: Arc<Mutex<Option<PyErr>>>,
-    /// The model's parameters, to read the solution back as a colloscope
-    ///
-    /// The model's own copy, handed over at `start`: the run outlives the call
-    /// that made it, and a solution means nothing without the periods, weeks,
-    /// slots and students it was written against.
-    params: Parameters,
-    /// Fixed group-list placements pinned when the model was built.
-    fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+/// Terminal payload sent from the in-process solver thread to `SolveRun::wait`.
+enum WorkerResult {
+    Completed(IrSolveOutcome),
+    Failed {
+        message: String,
+        last_incumbent: Option<IncumbentSolution>,
+        last_bound: Option<f64>,
+    },
 }
 
 /// What one slice of waiting came back with
-///
-/// The three answers of a `recv_timeout`, named so `wait()`'s loop reads as
-/// what it is: the outcome itself never travels through here, because taking
-/// it out of the channel and building it are two different moments.
 enum Waited {
     /// The result is off the channel and parked in [SolveRun::arrived]
     Arrived,
-    /// Nothing yet — the engine is still working
+    /// Nothing yet — the solver is still working
     Nothing,
-    /// Every sender is gone: the engine process is dead
+    /// Every sender is gone: the worker thread exited unexpectedly
     Gone,
 }
 
+/// One running (or finished) in-process solve
+///
+/// ```python
+/// run = model.solve(collomatique.SolverOptions.optimize())
+/// outcome = run.wait()
+/// ```
+///
+/// `model.solve(...)` is the only way to get one. The cooperative IR + HiGHS
+/// solver runs on native worker threads in-process: `progress()` asks what it
+/// has found so far, `stop()` requests an immediate cooperative stop, and
+/// `wait()` blocks until it finishes and hands back the [SolveOutcome].
+///
+/// **Dropping the run cancels the solve.** A script that means the solve to
+/// keep going holds on to the handle until `wait()`.
+///
+/// `wait()` must not be called from inside `on_progress` or `on_log`.
+///
+/// A callback that raises cancels the solve immediately, stops being called,
+/// and its exception comes out of `wait()` in place of an outcome.
+#[pyclass(module = "collomatique", frozen)]
+pub struct SolveRun {
+    /// Shared cancellation token driving both IR workers and HiGHS user interrupt.
+    cancel: CancelToken,
+    /// Set to `true` in `Drop` so callbacks never acquire the GIL after drop.
+    dropped: Arc<AtomicBool>,
+    /// Where the worker thread's one result arrives.
+    receiver: Mutex<mpsc::Receiver<WorkerResult>>,
+    /// The raw worker result, off the channel and waiting to be turned into a
+    /// Python `SolveOutcome` on the caller thread.
+    arrived: Mutex<Option<WorkerResult>>,
+    /// The outcome `wait()` built, so a second `wait()` answers the same object.
+    finished: Mutex<Option<Py<SolveOutcome>>>,
+    /// Cached fatal error message if `wait()` failed with `SolveError`, so a
+    /// repeated `wait()` answers the same error.
+    failed_message: Mutex<Option<String>>,
+    /// The best objective and bound reported so far; what `progress()` reads.
+    progress: Arc<Mutex<Option<Snapshot>>>,
+    /// The first exception a callback raised. Set once; callbacks go quiet and
+    /// cancel the solve, and `wait()` re-raises it instead of an outcome.
+    failure: Arc<Mutex<Option<PyErr>>>,
+    /// Shared snapshot of `(ir, params, fixed_group_lists)` used to decode the
+    /// final solution back into a `ColloscopeData`.
+    snapshot: Arc<ModelSnapshot>,
+    /// Join handle for the worker thread, joined only inside `wait()` under
+    /// `py.detach(...)` — never in `Drop`.
+    worker_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Set to `true` with Release ordering once `worker_thread` has been joined.
+    joined: AtomicBool,
+}
+
+impl Drop for SolveRun {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Release);
+        self.cancel.cancel();
+        // Never call `JoinHandle::join()` here: `Drop` runs with the Python GIL
+        // held, and a live `on_progress`/`on_log` callback waiting on
+        // `Python::attach` would deadlock.
+    }
+}
+
 impl SolveRun {
-    /// Spawns the engine and hands back the handle on it
-    ///
-    /// Called by `ColloscopeModel::solve`, which is where the refusal order
-    /// lives: the strategy is read first, then the engine is resolved, and only
-    /// then is anything started.
+    /// Spawns the in-process cooperative IR + HiGHS worker thread and returns
+    /// the handle on it.
     pub(crate) fn start(
-        py: Python<'_>,
-        model: &ConfiguredColloscopeModel,
-        params: &Parameters,
-        fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
-        strategy: &RawConductorStrategy,
-        engine: &EngineExe,
+        snapshot: Arc<ModelSnapshot>,
+        options: ParsedSolverOptions,
         on_progress: Option<Py<PyAny>>,
         on_log: Option<Py<PyAny>>,
     ) -> PyResult<SolveRun> {
-        // The staggered order the application solves in: the group assignment
-        // first, then one week at a time on top of it. Built from the model
-        // rather than asked for, because it is a fact about this problem and
-        // not a choice a script makes.
-        let payload = ConductorPayload {
-            incremental: IncrementalPayload {
-                epochs: collomatique_constraints_colloscopes::build_incremental_epochs(model),
-            },
-        };
+        let coop_cfg = options.to_cooperative_config(fresh_fallback_seed(), on_log.is_none());
+        if let Err(err) = coop_cfg.validate() {
+            return Err(SolveError::new_err(format!(
+                "invalid solver configuration: {err}"
+            )));
+        }
 
+        let cancel = CancelToken::new();
+        let dropped = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
         let progress: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(None));
         let failure: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
 
-        let result_callback = move |outcome: Outcome| {
-            // The receiver may already be gone — the run was dropped in
-            // mid-flight. There is then nobody to tell, and nothing to do
-            // about it.
-            let _ = sender.send(outcome);
-        };
+        let worker_snapshot = Arc::clone(&snapshot);
+        let worker_cancel = cancel.clone();
+        let worker_dropped = Arc::clone(&dropped);
+        let worker_progress = Arc::clone(&progress);
+        let worker_failure = Arc::clone(&failure);
 
-        let mirror = Arc::clone(&progress);
-        let progress_failure = Arc::clone(&failure);
-        let progress_callback = move |update: Result<ConductorProgress<ConfiguredVar>, String>| {
-            // Only the conductor's own status is this API's progress. The
-            // per-worker union and an undecodable line are the application
-            // panel's vocabulary, and publishing them would make the strategy
-            // kinds public API.
-            let Ok(ConductorProgress::Conductor(status)) = update else {
-                return;
-            };
-            let snapshot = Snapshot {
-                objective: status
-                    .best_solution
-                    .as_ref()
-                    .map(|solution| solution.objective),
-                bound: status.best_bound,
-            };
-            *mirror.lock().unwrap() = Some(snapshot);
+        let handle = std::thread::Builder::new()
+            .name("collomatique-py-solve".into())
+            .spawn(move || {
+                let mut last_incumbent: Option<IncumbentSolution> = None;
 
-            let Some(callback) = on_progress.as_ref() else {
-                return;
-            };
-            if progress_failure.lock().unwrap().is_some() {
-                return;
-            }
-
-            // This is a worker thread with no interpreter of its own, so each
-            // event takes it back for the length of one call and gives it up
-            // again (`build_colloscope_model`'s own pattern).
-            Python::attach(|py| {
-                let called = Py::new(
-                    py,
-                    SolveProgress {
-                        objective: snapshot.objective,
-                        bound: snapshot.bound,
+                // `ExactBackend::Highs` runs 100% in-process and never inspects
+                // or spawns `EngineExe::Current`.
+                let res = solve_configured_ir_cooperative_with_telemetry(
+                    &worker_snapshot.params,
+                    &worker_snapshot.ir,
+                    &EngineExe::Current,
+                    &coop_cfg,
+                    &worker_cancel,
+                    |ev| match ev {
+                        CooperativeEvent::Solver(IrSolverEvent::Incumbent(sol)) => {
+                            last_incumbent = Some(sol.clone());
+                            let next = {
+                                let mut guard = worker_progress.lock().unwrap();
+                                let prev_bound = guard.and_then(|s| s.bound);
+                                let next = Snapshot {
+                                    objective: Some(sol.objective),
+                                    bound: valid_bound(sol.stats.best_bound).or(prev_bound),
+                                };
+                                *guard = Some(next);
+                                next
+                            };
+                            notify_progress(
+                                on_progress.as_ref(),
+                                next,
+                                &worker_dropped,
+                                &worker_failure,
+                                &worker_cancel,
+                            );
+                        }
+                        CooperativeEvent::ExactStatus(tel) => {
+                            if let Some(bound) = valid_bound(tel.dual_bound) {
+                                let changed = {
+                                    let mut guard = worker_progress.lock().unwrap();
+                                    let prev = *guard;
+                                    if prev.and_then(|s| s.bound) != Some(bound) {
+                                        let next = Snapshot {
+                                            objective: prev.and_then(|s| s.objective),
+                                            bound: Some(bound),
+                                        };
+                                        *guard = Some(next);
+                                        Some(next)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(next) = changed {
+                                    notify_progress(
+                                        on_progress.as_ref(),
+                                        next,
+                                        &worker_dropped,
+                                        &worker_failure,
+                                        &worker_cancel,
+                                    );
+                                }
+                            }
+                        }
+                        CooperativeEvent::ExactLogLines(lines) => {
+                            if let Some(callback) = on_log.as_ref()
+                                && !worker_dropped.load(Ordering::Acquire)
+                                && worker_failure.lock().unwrap().is_none()
+                            {
+                                Python::attach(|py| {
+                                    for line in lines {
+                                        if worker_dropped.load(Ordering::Acquire)
+                                            || worker_failure.lock().unwrap().is_some()
+                                        {
+                                            break;
+                                        }
+                                        if let Err(error) = callback.call1(py, (line,)) {
+                                            let mut slot = worker_failure.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(error);
+                                            }
+                                            worker_cancel.cancel();
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        CooperativeEvent::Solver(
+                            IrSolverEvent::Snapshot(_) | IrSolverEvent::Finished(_),
+                        ) => {}
                     },
-                )
-                .and_then(|progress| callback.call1(py, (progress,)));
+                );
 
-                if let Err(error) = called {
-                    let mut slot = progress_failure.lock().unwrap();
-                    if slot.is_none() {
-                        *slot = Some(error);
+                let payload = match res {
+                    Ok(outcome) => WorkerResult::Completed(outcome),
+                    Err(err) => {
+                        let last_bound = worker_progress.lock().unwrap().and_then(|s| s.bound);
+                        WorkerResult::Failed {
+                            message: err.to_string(),
+                            last_incumbent,
+                            last_bound,
+                        }
                     }
-                }
-            });
-        };
-
-        let log_failure = Arc::clone(&failure);
-        let log_callback = move |line: &str| {
-            let Some(callback) = on_log.as_ref() else {
-                return;
-            };
-            if log_failure.lock().unwrap().is_some() {
-                return;
-            }
-
-            Python::attach(|py| {
-                if let Err(error) = callback.call1(py, (line,)) {
-                    let mut slot = log_failure.lock().unwrap();
-                    if slot.is_none() {
-                        *slot = Some(error);
-                    }
-                }
-            });
-        };
-
-        // Released for the duration: `spawn` serializes the whole model and
-        // starts a process, over a second of blocking work — the application
-        // runs it on a worker pool for the same reason.
-        //
-        // No warm start, like the application's own solve: « start from what
-        // the document holds » is the configuration's anchoring, and that is
-        // already inside the model.
-        let subprocess = py
-            .detach(|| {
-                StrategySubprocess::spawn(
-                    engine,
-                    model,
-                    strategy,
-                    None,
-                    payload,
-                    result_callback,
-                    progress_callback,
-                    log_callback,
-                )
+                };
+                let _ = sender.send(payload);
             })
-            .map_err(|e| SolveError::new_err(format!("the engine could not be started: {e}")))?;
+            .map_err(|e| SolveError::new_err(format!("failed to start solver thread: {e}")))?;
 
         Ok(SolveRun {
-            subprocess: Mutex::new(Some(subprocess)),
+            cancel,
+            dropped,
             receiver: Mutex::new(receiver),
             arrived: Mutex::new(None),
             finished: Mutex::new(None),
+            failed_message: Mutex::new(None),
             progress,
             failure,
-            params: params.clone(),
-            fixed_group_lists: fixed_group_lists.clone(),
+            snapshot,
+            worker_thread: Mutex::new(Some(handle)),
+            joined: AtomicBool::new(false),
         })
     }
 
-    /// One slice of waiting, with the interpreter released
-    ///
-    /// Everything that blocks happens in here, and nothing that needs the
-    /// interpreter does: the result is parked in [SolveRun::arrived] rather
-    /// than built, so the thread that finally builds it is one that holds the
-    /// interpreter already.
+    /// One slice of waiting, with the Python GIL released.
     fn wait_a_slice(&self, py: Python<'_>) -> Waited {
         py.detach(|| {
             let receiver = self.receiver.lock().unwrap();
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(outcome) => {
-                    *self.arrived.lock().unwrap() = Some(outcome);
+                Ok(result) => {
+                    *self.arrived.lock().unwrap() = Some(result);
                     Waited::Arrived
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => Waited::Nothing,
@@ -624,62 +552,125 @@ impl SolveRun {
         })
     }
 
-    /// The solved colloscope, and the two numbers that describe it
+    /// Join the worker thread if it has not been joined yet, with the GIL released.
     ///
-    /// Runs on the python thread, because what it builds is a python value.
-    fn build_outcome(&self, py: Python<'_>, outcome: Outcome) -> PyResult<SolveOutcome> {
+    /// Keeps the `worker_thread` mutex guard held across `handle.join()` so a
+    /// concurrent `wait()` blocks until the thread has actually exited, and
+    /// sets `joined` with Release ordering before releasing the lock.
+    fn join_worker(&self, py: Python<'_>) {
+        py.detach(|| {
+            let mut guard = self.worker_thread.lock().unwrap();
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+            self.joined.store(true, Ordering::Release);
+        });
+    }
+
+    /// Decode a verified IR base assignment into a Python `ColloscopeData`.
+    fn decode_colloscope(&self, py: Python<'_>, base_values: &[i64]) -> PyResult<Py<PyAny>> {
         use crate::data::Value as _;
 
-        let colloscope = match &outcome.solution {
-            None => None,
-            Some(solution) => {
-                // The solved configuration is over the *configured* model's
-                // variables; the conversion wants the base ones, so they are
-                // stripped straight out rather than rebuilt through a full
-                // `Solution` (the application's own shortcut).
-                let base = solution.filter_transmute(|var| match var {
-                    InternalVar::Base(base) => Some(base.clone()),
-                    _ => None,
-                });
+        let colloscope = decode_ir_solution(
+            &self.snapshot.params,
+            &self.snapshot.ir,
+            &self.snapshot.fixed_group_lists,
+            base_values,
+        )
+        .ok_or_else(|| {
+            SolveError::new_err("the solver returned a solution that does not form a colloscope")
+        })?;
 
-                let colloscope =
-                    convert::build_colloscope(&self.params, &base, &self.fixed_group_lists)
-                        .ok_or_else(|| {
-                            // `build_colloscope` only answers `None` for a
-                            // malformed configuration, which is the engine's bug
-                            // and not the script's: said out loud rather than
-                            // shrugged into `colloscope=None`.
-                            SolveError::new_err(
-                                "the engine returned a solution that does not form a colloscope",
-                            )
-                        })?;
-
-                let contents = collomatique_ops::ColloscopeContents::from(&colloscope);
-                Some(crate::data::ColloscopeData::to_py(py, &contents)?.unbind())
-            }
-        };
-
-        Ok(SolveOutcome {
-            status: SolveStatus::from_model(collomatique_strategies::verdict(&outcome)),
-            objective: outcome.objective,
-            bound: outcome.best_bound,
-            colloscope,
-        })
+        let contents = collomatique_ops::ColloscopeContents::from(&colloscope);
+        Ok(crate::data::ColloscopeData::to_py(py, &contents)?.unbind())
     }
+
+    /// Build the Python [`SolveOutcome`] from the raw worker result.
+    fn build_outcome(&self, py: Python<'_>, result: WorkerResult) -> PyResult<SolveOutcome> {
+        match result {
+            WorkerResult::Completed(outcome) => {
+                let has_solution = outcome.best_solution.is_some();
+                let status = SolveStatus::from_ir_outcome(outcome.status, has_solution);
+                let (objective, colloscope) = match &outcome.best_solution {
+                    Some(sol) => (
+                        Some(sol.objective),
+                        Some(self.decode_colloscope(py, &sol.base_values)?),
+                    ),
+                    None => (None, None),
+                };
+                let bound = valid_bound(outcome.stats.best_bound)
+                    .or_else(|| self.progress.lock().unwrap().and_then(|s| s.bound));
+
+                Ok(SolveOutcome {
+                    status,
+                    objective,
+                    bound,
+                    colloscope,
+                })
+            }
+            WorkerResult::Failed {
+                message,
+                last_incumbent,
+                last_bound,
+            } => match last_incumbent {
+                Some(sol) => {
+                    let colloscope = self.decode_colloscope(py, &sol.base_values)?;
+                    Ok(SolveOutcome {
+                        status: SolveStatus::Error,
+                        objective: Some(sol.objective),
+                        bound: valid_bound(sol.stats.best_bound).or(last_bound),
+                        colloscope: Some(colloscope),
+                    })
+                }
+                None => Err(SolveError::new_err(message)),
+            },
+        }
+    }
+}
+
+/// Forward a progress snapshot to `on_progress`, cancelling immediately on Python exception.
+fn notify_progress(
+    callback: Option<&Py<PyAny>>,
+    snapshot: Snapshot,
+    dropped: &AtomicBool,
+    failure: &Mutex<Option<PyErr>>,
+    cancel: &CancelToken,
+) {
+    let Some(callback) = callback else {
+        return;
+    };
+    if dropped.load(Ordering::Acquire) || failure.lock().unwrap().is_some() {
+        return;
+    }
+
+    Python::attach(|py| {
+        if dropped.load(Ordering::Acquire) || failure.lock().unwrap().is_some() {
+            return;
+        }
+        let called = Py::new(
+            py,
+            SolveProgress {
+                objective: snapshot.objective,
+                bound: snapshot.bound,
+            },
+        )
+        .and_then(|progress| callback.call1(py, (progress,)));
+
+        if let Err(error) = called {
+            let mut slot = failure.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(error);
+            }
+            cancel.cancel();
+        }
+    });
 }
 
 #[pymethods]
 impl SolveRun {
     /// The best the run has found so far, or `None` before its first report
     ///
-    /// ```python
-    /// while (progress := run.progress()) is None or progress.objective is None:
-    ///     time.sleep(1)
-    /// ```
-    ///
-    /// Never blocks and never raises: it reads what the engine last said, and
-    /// says it. A run that has finished, or been killed, still answers with the
-    /// last thing it reported.
+    /// Never blocks and never raises: it reads the latest reported snapshot.
     fn progress(&self) -> Option<SolveProgress> {
         (*self.progress.lock().unwrap()).map(|snapshot| SolveProgress {
             objective: snapshot.objective,
@@ -687,42 +678,11 @@ impl SolveRun {
         })
     }
 
-    /// Asks the engine to settle for the best colloscope it has
+    /// Requests an immediate cooperative stop, keeping the best colloscope found so far.
     ///
-    /// Cooperative, and therefore not immediate: the engine notices at its next
-    /// progress round-trip, finishes what it is doing and reports the best it
-    /// found. `wait()` then collects that as an ordinary outcome — which is the
-    /// whole difference from `kill()`.
-    ///
-    /// Stopping a run that has already finished on its own does nothing, which
-    /// is the honest answer: the two race by design. Stopping a run that was
-    /// killed raises `SolveError` — there is no longer an engine to ask.
-    fn stop(&self) -> PyResult<()> {
-        match self.subprocess.lock().unwrap().as_ref() {
-            Some(subprocess) => {
-                subprocess.stop();
-                Ok(())
-            }
-            None => Err(SolveError::new_err(
-                "this run was killed; there is nothing left to stop",
-            )),
-        }
-    }
-
-    /// Ends the engine outright, keeping nothing
-    ///
-    /// The process is killed where it stands, so whatever it had found is lost
-    /// and `wait()` afterwards raises rather than inventing an outcome.
-    /// `stop()` is the door that keeps the best so far.
-    ///
-    /// Safe to call twice, and safe on a run that already finished — a
-    /// `finally:` that tidies up does not have to ask first.
-    fn kill(&self) {
-        // Taken out of the lock and dropped after it: the `Worker`'s own `Drop`
-        // is what kills the child, and there is no reason to hold the mutex
-        // while it does.
-        let killed = self.subprocess.lock().unwrap().take();
-        drop(killed);
+    /// Infallible and idempotent (safe to call multiple times or after completion).
+    fn stop(&self) {
+        self.cancel.cancel();
     }
 
     /// Waits for the solve to end, and hands back what it produced
@@ -733,15 +693,9 @@ impl SolveRun {
     ///     doc.colloscope.install(outcome.colloscope)
     /// ```
     ///
-    /// Blocks until the engine reports, Ctrl-C still interrupting the wait —
-    /// which interrupts the *waiting* and not the solve, since the engine is
-    /// its own process and keeps going.
-    ///
-    /// Waiting twice answers the very same `SolveOutcome` object, because a
-    /// finished run has one outcome and not two. A run that was killed has
-    /// none at all, and raises `SolveError`; so does an engine that exits
-    /// without reporting. An exception raised by `on_progress` or `on_log`
-    /// comes out here in place of the outcome, every time this is asked.
+    /// Releases the GIL while waiting so Ctrl-C and other Python threads remain
+    /// responsive. Waiting twice returns the exact same `SolveOutcome` object.
+    /// An exception raised by `on_progress` or `on_log` is re-raised here.
     fn wait(&self, py: Python<'_>) -> PyResult<Py<SolveOutcome>> {
         loop {
             // A second wait answers the first: the same object, not a rebuild.
@@ -749,61 +703,86 @@ impl SolveRun {
                 return Ok(outcome.clone_ref(py));
             }
 
-            // The callbacks' exception wins over the outcome, as it wins over
-            // the model in `build_colloscope_model`: the script asked for the
-            // lines and one of them was refused, so nothing is handed back.
-            if let Some(error) = self.failure.lock().unwrap().as_ref() {
+            // If the worker already terminated with a fatal SolveError, repeat it.
+            if let Some(message) = self.failed_message.lock().unwrap().as_ref() {
+                return Err(SolveError::new_err(message.clone()));
+            }
+
+            // If the worker thread has already been joined and a callback raised,
+            // re-raise that exception immediately on repeated `wait()`.
+            if self.joined.load(Ordering::Acquire)
+                && let Some(error) = self.failure.lock().unwrap().as_ref()
+            {
                 return Err(error.clone_ref(py));
             }
 
-            // Whoever holds the interpreter builds what the channel gave up.
-            // Both halves of this happen without letting go of it, which is
-            // what stops a concurrent `wait()` from seeing neither.
-            if let Some(outcome) = self.arrived.lock().unwrap().take() {
-                let outcome = Py::new(py, self.build_outcome(py, outcome)?)?;
-                *self.finished.lock().unwrap() = Some(outcome.clone_ref(py));
-                return Ok(outcome);
+            // Once the worker's result has arrived on the channel, join the
+            // thread cleanly with the GIL released BEFORE taking `arrived`.
+            // After re-acquiring the GIL, re-check terminal slots so concurrent
+            // `wait()` callers never race on `arrived.take()` vs `finished`.
+            if self.arrived.lock().unwrap().is_some() {
+                self.join_worker(py);
+
+                if let Some(outcome) = self.finished.lock().unwrap().as_ref() {
+                    return Ok(outcome.clone_ref(py));
+                }
+                if let Some(message) = self.failed_message.lock().unwrap().as_ref() {
+                    return Err(SolveError::new_err(message.clone()));
+                }
+                if let Some(error) = self.failure.lock().unwrap().as_ref() {
+                    return Err(error.clone_ref(py));
+                }
+
+                if let Some(result) = self.arrived.lock().unwrap().take() {
+                    match self.build_outcome(py, result) {
+                        Ok(built) => {
+                            let outcome = Py::new(py, built)?;
+                            *self.finished.lock().unwrap() = Some(outcome.clone_ref(py));
+                            return Ok(outcome);
+                        }
+                        Err(err) => {
+                            if err.is_instance_of::<SolveError>(py) {
+                                *self.failed_message.lock().unwrap() =
+                                    Some(err.value(py).to_string());
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                continue;
             }
 
             match self.wait_a_slice(py) {
-                // Parked, and built by the top of the next turn.
                 Waited::Arrived => {}
-                // Woken every 100ms so Ctrl-C reaches the script.
                 Waited::Nothing => py.check_signals()?,
                 Waited::Gone => {
-                    // A result that raced ahead of the death was parked by the
-                    // `Ok` arm, here or in another thread's wait, so one more
-                    // turn answers it. Reaching this twice means there really
-                    // is nothing.
+                    self.join_worker(py);
+
                     if self.arrived.lock().unwrap().is_some()
                         || self.finished.lock().unwrap().is_some()
+                        || self.failed_message.lock().unwrap().is_some()
                     {
                         continue;
                     }
+                    if let Some(error) = self.failure.lock().unwrap().as_ref() {
+                        return Err(error.clone_ref(py));
+                    }
 
-                    return Err(if self.subprocess.lock().unwrap().is_none() {
-                        SolveError::new_err(
-                            "this run was killed, so it has no outcome; \
-                             stop() is the door that keeps the best so far",
-                        )
-                    } else {
-                        SolveError::new_err("the engine exited without an outcome")
-                    });
+                    let message = "the solver exited without an outcome".to_owned();
+                    *self.failed_message.lock().unwrap() = Some(message.clone());
+                    return Err(SolveError::new_err(message));
                 }
             }
         }
     }
 
-    /// What the run looks like from outside
-    ///
-    /// Best-effort, and honest about it: a run that has finished but has not
-    /// been waited on still says « running », because nothing has collected its
-    /// outcome yet.
+    /// Best-effort status representation: `"<SolveRun: finished>"` or `"<SolveRun: running>"`.
     fn __repr__(&self) -> &'static str {
-        if self.finished.lock().unwrap().is_some() {
+        if self.finished.lock().unwrap().is_some()
+            || self.failed_message.lock().unwrap().is_some()
+            || self.joined.load(Ordering::Acquire)
+        {
             "<SolveRun: finished>"
-        } else if self.subprocess.lock().unwrap().is_none() {
-            "<SolveRun: killed>"
         } else {
             "<SolveRun: running>"
         }
@@ -812,7 +791,7 @@ impl SolveRun {
 
 /// Puts what a script drives a solve with in the module
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<ConductorWarning>()?;
+    m.add_class::<SolverWarning>()?;
     // Registered so `isinstance` and `repr` say something useful, like the
     // model class is; `model.solve(...)` is the only way to get a run, and a
     // run is the only way to get the other three.
@@ -821,9 +800,70 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SolveRun>()?;
     m.add_class::<SolveStatus>()?;
 
-    m.add_function(wrap_pyfunction!(_conductor_search, m)?)?;
-    m.add_function(wrap_pyfunction!(_conductor_optimize, m)?)?;
-    m.add_function(wrap_pyfunction!(_conductor_warnings, m)?)?;
+    m.add_function(wrap_pyfunction!(_solver_warnings, m)?)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_status_from_ir_outcome_covers_exhaustive_matrix() {
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Optimal, true),
+            SolveStatus::Optimal
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Optimal, false),
+            SolveStatus::NoSolution
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Exhausted, true),
+            SolveStatus::Optimal
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Exhausted, false),
+            SolveStatus::Infeasible
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Infeasible, false),
+            SolveStatus::Infeasible
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Infeasible, true),
+            SolveStatus::Infeasible
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::FirstSolutionFound, true),
+            SolveStatus::Feasible
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::FirstSolutionFound, false),
+            SolveStatus::NoSolution
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Stopped, true),
+            SolveStatus::Feasible
+        );
+        assert_eq!(
+            SolveStatus::from_ir_outcome(IrSolveStatus::Stopped, false),
+            SolveStatus::NoSolution
+        );
+    }
+
+    #[test]
+    fn valid_bound_filters_non_finite_and_sentinel_values() {
+        assert_eq!(valid_bound(None), None);
+        assert_eq!(valid_bound(Some(0.0)), Some(0.0));
+        assert_eq!(valid_bound(Some(-42.5)), Some(-42.5));
+        assert_eq!(valid_bound(Some(1e29)), Some(1e29));
+        assert_eq!(valid_bound(Some(1e30)), None);
+        assert_eq!(valid_bound(Some(-1e30)), None);
+        assert_eq!(valid_bound(Some(1e50)), None);
+        assert_eq!(valid_bound(Some(f64::INFINITY)), None);
+        assert_eq!(valid_bound(Some(f64::NEG_INFINITY)), None);
+        assert_eq!(valid_bound(Some(f64::NAN)), None);
+    }
 }

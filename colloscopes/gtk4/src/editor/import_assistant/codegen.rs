@@ -2773,7 +2773,6 @@ mod tests {
             "import_test.py",
             args,
             Some(host.clone() as Arc<dyn Host>),
-            None,
         );
 
         let stdout = std::fs::read_to_string(&capture_path).unwrap_or_default();

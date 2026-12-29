@@ -1,75 +1,76 @@
 //! The words the application speaks about a solve.
 //!
-//! One French sentence per [`collomatique_strategies::ConductorWarning`]
-//! variant, phrased the way the application's own solve dialog shows it
-//! (`colloscopes/gtk4/src/editor/run_solver/conductor_config.rs`), kept here so the python
-//! module's warnings say what the dialog says. The match is exhaustive with no
-//! wildcard arm, so a new warning over there is a compile error here — the
-//! [`crate::caveats::caveat_text`] shape.
-//!
-//! [`solve_verdict_text`] does the same for the one sentence that same dialog
-//! writes once a solve has finished, and [`fixed_pin_violation_text`] for the
-//! one piece of blame that comes from the solve configuration rather than from
-//! the model.
+//! Shared French vocabulary for solver configuration warnings
+//! ([`solver_warning_text`], [`exceeds_available_cpus_text`]), terminal run
+//! verdicts ([`solve_verdict_text`]), and solve-configuration pin violations
+//! ([`fixed_pin_violation_text`]), consumed by both the GTK4 UI and the Python
+//! module so they speak the exact same sentences.
 
 use collomatique_constraints_colloscopes::Var;
 use collomatique_constraints_colloscopes::ids::GroupNum;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::ids::{GroupListId, SlotId, StudentId};
-use collomatique_strategies::{ConductorWarning, SolveVerdict};
 
-/// The sentence a conductor warning is shown as
+/// High-level verdict describing how a solve run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SolveVerdict {
+    Optimal,
+    Feasible,
+    Infeasible,
+    NoSolution,
+    Error,
+}
+
+/// Configuration warning shared between the GTK4 solver configuration dialog
+/// and the Python `SolverOptions` API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SolverWarning {
+    NoActiveThreads,
+    FirstSolutionWithExactOnly,
+    SeedIgnoredWithoutHeuristic,
+    ExceedsAvailableCpus,
+}
+
+/// The sentence a solver configuration warning is shown as.
 ///
 /// Flat, one line, no bullet: the dialog's list layout is its own, so a script
 /// printing a warning gets a single sentence.
-pub fn conductor_warning_text(warning: ConductorWarning) -> &'static str {
+pub fn solver_warning_text(warning: SolverWarning) -> &'static str {
     match warning {
-        ConductorWarning::NoStrategyEnabled => {
-            "Aucune stratégie n'est activée : rien ne sera exécuté."
+        SolverWarning::NoActiveThreads => {
+            "Aucun fil de calcul actif : augmentez le nombre de fils heuristiques ou HiGHS pour pouvoir lancer la résolution."
         }
-        ConductorWarning::NoOptimizing => {
-            "Aucune stratégie d'optimisation n'est activée : le solveur cherchera une solution \
-             réalisable sans tenter de l'améliorer."
+        SolverWarning::FirstSolutionWithExactOnly => {
+            "L'option « S'arrêter à la première solution » ne s'applique pas au solveur exact seul : HiGHS recherche une solution optimale."
         }
-        ConductorWarning::NoSeed => {
-            "L'exploration aléatoire est activée mais aucune stratégie ne produit de solution \
-             initiale (démarrage à chaud ou résolution incrémentale) : elle ne démarrera jamais et \
-             le solveur s'arrêtera immédiatement."
+        SolverWarning::SeedIgnoredWithoutHeuristic => {
+            "La graine déterministe n'a pas d'effet lorsqu'aucun fil heuristique n'est actif."
         }
-        ConductorWarning::StarvedFuzzy => {
-            "L'exploration aléatoire est activée mais l'unique tâche est occupée par la stratégie \
-             par défaut : elle n'aura jamais de créneau libre. Augmentez le nombre de tâches en \
-             parallèle."
-        }
-        ConductorWarning::WontFinish => {
-            "La stratégie par défaut est désactivée : sans elle, aucune borne ne prouve \
-             l'optimalité et le solveur tournera indéfiniment."
-        }
-        ConductorWarning::ColdFuzzy => {
-            "L'exploration aléatoire est activée sans solution initiale (démarrage à chaud ou \
-             résolution incrémentale) : elle ne se déclenchera qu'une fois la stratégie par défaut \
-             bien avancée et sera donc souvent inutile."
-        }
-        ConductorWarning::RedundantWarmStart => {
-            "Le démarrage à chaud et la résolution incrémentale sont tous deux activés : la \
-             résolution incrémentale fournit généralement un meilleur point de départ ; le \
-             démarrage à chaud n'est utile que pour obtenir rapidement une solution."
-        }
-        ConductorWarning::OverwhelmedCpu => {
-            "Le nombre de tâches en parallèle dépasse le nombre de cœurs du processeur."
+        SolverWarning::ExceedsAvailableCpus => {
+            "Le nombre total de fils demandé dépasse le nombre de fils logiques disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
         }
     }
 }
 
-/// The sentence the application shows for a finished solve
-///
-/// The solve dialog's own words (`colloscopes/gtk4/src/editor/run_solver.rs`), down to the
-/// punctuation, so a script printing a status prints what the user would have
-/// read.
+/// The parameterized French sentence shown when the requested thread count
+/// exceeds the host's available logical CPU count.
+pub fn exceeds_available_cpus_text(requested: usize, available: usize) -> String {
+    let cpu_noun = if available > 1 {
+        "fils logiques"
+    } else {
+        "fil logique"
+    };
+    format!(
+        "Le nombre total de fils demandé ({requested}) dépasse les {available} {cpu_noun} disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
+    )
+}
+
+/// The sentence the application shows for a finished solve.
 pub fn solve_verdict_text(verdict: SolveVerdict) -> &'static str {
     match verdict {
         SolveVerdict::Optimal => "Solution optimale trouvée !",
         SolveVerdict::Feasible => "Solution trouvée !",
+        SolveVerdict::Infeasible => "Problème infaisable !",
         SolveVerdict::NoSolution => "Pas de solution !",
         SolveVerdict::Error => "Erreur pendant l'exécution",
     }

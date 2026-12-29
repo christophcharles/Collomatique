@@ -116,7 +116,6 @@ fn run_python_repl() -> Result<(), anyhow::Error> {
     collomatique_python_runner::initialize();
     collomatique_python_runner::run_python_repl(
         Some(std::sync::Arc::new(ReplHost)),
-        Some(collomatique_python_runner::EngineExe::Current),
         std::sync::Arc::new(RpcReplIo),
     )
 }
@@ -139,16 +138,7 @@ fn run_python_script(
 
     eprintln!("Running Python script...");
     collomatique_python_runner::initialize();
-    // A hosted process is a collomatique binary, so the running executable is
-    // an engine a script's solve may re-execute — hosted or not, since a script
-    // may solve a document it loaded itself.
-    collomatique_python_runner::run_python_script(
-        script,
-        &script_name,
-        &args,
-        Some(host),
-        Some(collomatique_python_runner::EngineExe::Current),
-    )?;
+    collomatique_python_runner::run_python_script(script, &script_name, &args, Some(host))?;
 
     // Nothing is sent back here: a script sends when it says so, through the
     // `send` of `RpcHost` above.
@@ -157,9 +147,9 @@ fn run_python_script(
 
 /// Main RPC Engine function, for the colloscope application
 ///
-/// The generic engine answers the ILP and strategy jobs on its own; this half
-/// adds the hosted python script and the interactive console, the two jobs that
-/// need a colloscope document.
+/// The generic engine answers ILP jobs on its own; this half adds the hosted
+/// python script and the interactive console, the two jobs that need a
+/// colloscope document.
 pub fn run_rpc_engine() -> Result<(), anyhow::Error> {
     collomatique_rpc_engine::run_engine::<ColloProtocol, _>(|app| match app {
         AppInitMsg::RunPythonScript {

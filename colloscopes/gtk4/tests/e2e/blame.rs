@@ -47,8 +47,7 @@ fn a_colloscope_is_blamed_and_a_solved_one_is_not() {
         .env(
             "E2E_SOLVED",
             manifest_path("tests/e2e/fixtures/hogwarts_solved.collomatique"),
-        )
-        .env_remove("COLLOMATIQUE_ENGINE");
+        );
 
     succeeds(command);
 }

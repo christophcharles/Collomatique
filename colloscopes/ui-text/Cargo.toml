@@ -7,7 +7,6 @@ authors.workspace = true
 [dependencies]
 collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-colloscopes" }
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
-collomatique-strategies = { path = "../../generic/strategies" }
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-time = { path = "../../generic/time" }
 chrono.workspace = true
