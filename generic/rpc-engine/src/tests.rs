@@ -48,7 +48,7 @@ fn progress_throttle_never_drops_a_fresh_incumbent() {
     assert!(throttle.should_send(start, false));
 
     // Well inside the interval: a heartbeat is dropped, an incumbent is not.
-    // The strategies act on incumbents, so losing one to a rate limiter would
+    // The host acts on incumbents, so losing one to a rate limiter would
     // change what the solve produces, not just how often it reports.
     assert!(!throttle.should_send(start, false));
     assert!(throttle.should_send(start, true));
@@ -63,7 +63,7 @@ fn progress_throttle_incumbent_resets_the_interval() {
     assert!(throttle.should_send(start, false));
 
     // An incumbent halfway through the interval is sent, and counts as the
-    // last report: the conductor has just heard from us, so the heartbeat that
+    // last report: the host has just heard from us, so the heartbeat that
     // would have been due at `start + MIN_INTERVAL` is not.
     let half = start + ProgressThrottle::MIN_INTERVAL / 2;
     assert!(throttle.should_send(half, true));
@@ -173,11 +173,6 @@ fn decode_control_response_handles_all_variants() {
     let unexpected = decode_control_response::<NoApp>(Ok(ResultMsg::Ack), &var_indices);
     assert!(!unexpected.keep_going);
     assert!(unexpected.inject_incumbent.is_none());
-
-    let wrong_control =
-        decode_control_response::<NoApp>(Ok(ResultMsg::StrategyControl(true)), &var_indices);
-    assert!(!wrong_control.keep_going);
-    assert!(wrong_control.inject_incumbent.is_none());
 
     let err = decode_control_response::<NoApp>(Err(RpcError::Closed), &var_indices);
     assert!(!err.keep_going);

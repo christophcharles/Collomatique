@@ -4,7 +4,7 @@
 //! as well as the necessary RCP messages
 //!
 //! What lives here is the half of the protocol that knows nothing about any
-//! particular problem: the transport, the ILP and strategy jobs, and the
+//! particular problem: the transport, the ILP jobs, and the
 //! envelopes that carry them. An application plugs its own messages in through
 //! [`AppProtocol`].
 
@@ -21,12 +21,6 @@ pub mod solver_msg;
 pub use solver_msg::{
     IlpSolveRequest, SerializedIlpProblem, SolverIncumbentInfo, SolverMsg, SolverProgressData,
     SolverResultData, SolverStatus,
-};
-
-pub mod strategy_msg;
-pub use strategy_msg::{
-    SerializedStrategyProgress, SerializedStrategyRequest, StrategyMsg, StrategyProgressRaw,
-    StrategyResultData, StrategyStatus,
 };
 
 /// Failure to decode an RPC message from its wire form.
@@ -53,7 +47,7 @@ impl RpcDecodeError {
 /// The application half of the protocol, plugged into the generic envelopes.
 ///
 /// A channel carries exactly one job from start to finish, so this parameter also
-/// records what kind of job it is. A channel that runs an ILP or a strategy and
+/// records what kind of job it is. A channel that runs an ILP and
 /// nothing else uses [`NoApp`], whose message type is uninhabited.
 ///
 /// The two ends of a channel need not agree on `P`, and in practice they do not:
@@ -114,7 +108,6 @@ impl<'de> Deserialize<'de> for NoAppMsg {
 #[serde(bound = "")]
 pub enum InitMsg<P: AppProtocol> {
     SolveIlp(SerializedIlpProblem),
-    RunStrategy(SerializedStrategyRequest),
     App(P::Init),
 }
 
@@ -122,7 +115,6 @@ pub enum InitMsg<P: AppProtocol> {
 #[serde(bound = "")]
 pub enum CmdMsg<P: AppProtocol> {
     Solver(SolverMsg),
-    Strategy(StrategyMsg),
     App(P::Cmd),
 }
 
@@ -137,7 +129,6 @@ pub enum ResultMsg<P: AppProtocol> {
         keep_going: bool,
         incumbent: Vec<OrderedFloat<f64>>,
     },
-    StrategyControl(bool),
     App(P::Answer),
 }
 

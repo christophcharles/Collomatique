@@ -259,9 +259,7 @@ where
                         (self.result_callback)(result);
                     }
                 }
-                _ => {
-                    (self.send_response)(ResultMsg::<NoApp>::InvalidMsg);
-                }
+                collomatique_rpc::CmdMsg::App(never) => match never {},
             },
             WorkerEvent::RpcCommand(Err(_)) => {
                 (self.send_response)(ResultMsg::<NoApp>::InvalidMsg);
@@ -639,9 +637,7 @@ mod tests {
 
     #[test]
     fn undecodable_and_unexpected_rpc_commands_reply_with_invalid_msg() {
-        use collomatique_rpc::{
-            RpcDecodeError, SerializedStrategyProgress, StrategyMsg, StrategyProgressRaw,
-        };
+        use collomatique_rpc::{CompleteCmdMsg, RpcDecodeError};
 
         let sent = Arc::new(Mutex::new(Vec::new()));
         let sent_cb = sent.clone();
@@ -659,12 +655,10 @@ mod tests {
             "not-json".into(),
         ))));
 
-        // Valid RPC frame for a non-Solver command -> replies with InvalidMsg
-        handler.handle_event(WorkerEvent::RpcCommand(Ok(CmdMsg::Strategy(
-            StrategyMsg::Progress(StrategyProgressRaw {
-                progress: SerializedStrategyProgress::from("{}".to_string()),
-            }),
-        ))));
+        // App frame on a NoApp channel fails to decode -> replies with InvalidMsg
+        let app_err = CompleteCmdMsg::<NoApp>::from_text_msg(r#"{"CmdMsg":{"App":null}}"#)
+            .expect_err("App frame must be rejected on a NoApp channel");
+        handler.handle_event(WorkerEvent::RpcCommand(Err(app_err)));
 
         assert_eq!(
             *sent.lock().unwrap(),

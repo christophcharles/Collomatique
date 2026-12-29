@@ -1,8 +1,7 @@
 use anyhow::anyhow;
 use collomatique_rpc::{
-    AppProtocol, CmdMsg, InitMsg, ResultMsg, SerializedIlpProblem, SerializedStrategyRequest,
-    SolverIncumbentInfo, SolverMsg, SolverProgressData, SolverResultData, SolverStatus,
-    StrategyMsg, StrategyResultData, StrategyStatus, send_command,
+    AppProtocol, CmdMsg, InitMsg, ResultMsg, SerializedIlpProblem, SolverIncumbentInfo, SolverMsg,
+    SolverProgressData, SolverResultData, SolverStatus, send_command,
 };
 
 #[cfg(test)]
@@ -10,10 +9,10 @@ mod tests;
 
 /// Rate limiter for the solver's progress reports.
 ///
-/// Each report is a blocking RPC round trip up to the conductor, and a solve
+/// Each report is a blocking RPC round trip up to the host, and a solve
 /// whose tree search restarts fires tens of thousands of events — around 19600
 /// in the epoch that motivated this. Everything downstream of a report (the
-/// strategies' distance cutoff, the debug view) is fine at 10 Hz.
+/// host's progress handling, the debug view) is fine at 10 Hz.
 ///
 /// This throttles reporting only. The solver's own time limits are checked on
 /// every event, inside the solver and above the closure this guards, so they
@@ -32,7 +31,7 @@ impl ProgressThrottle {
     /// Whether to report the event happening at `now`.
     ///
     /// `fresh_incumbent` must be true exactly when the event brought an
-    /// incumbent that has not been reported yet. A strategy acts on those, so
+    /// incumbent that has not been reported yet. The host acts on those, so
     /// they are never dropped, however fast they arrive.
     fn should_send(&mut self, now: std::time::Instant, fresh_incumbent: bool) -> bool {
         let due = self
@@ -322,123 +321,10 @@ fn solve_ilp<P: AppProtocol>(serialized: SerializedIlpProblem) -> Result<(), any
     Ok(())
 }
 
-// `P` is carried for the same reason as in `solve_ilp` above.
-fn run_strategy<P: AppProtocol>(
-    serialized: SerializedStrategyRequest,
-) -> Result<(), anyhow::Error> {
-    use collomatique_ilp_modeler::InternalVar;
-    use collomatique_rpc::{SerializedStrategyProgress, StrategyProgressRaw};
-    use collomatique_strategies::{
-        Strategy, StrategyContext, StrategyPayload, StrategyProgress, StrategyRequest,
-        VarOrderSerializable,
-    };
-    use collomatique_subprocesses::{EngineExe, SubprocessSolveBackend};
-    use ordered_float::OrderedFloat;
-    use std::sync::Arc;
-
-    let request_str: String = serialized.into();
-    let t_decode = std::time::Instant::now();
-    let request = StrategyRequest::deserialize(&request_str)
-        .map_err(|e| anyhow!("Failed to deserialize strategy request: {e}"))?;
-    eprintln!(
-        "Strategy request decoded: {} bytes ({:.2?})",
-        request_str.len(),
-        t_decode.elapsed()
-    );
-
-    eprintln!("Building model from desc...");
-    let t_model = std::time::Instant::now();
-    let (model, var_order) = request.model_desc.to_model();
-    eprintln!("Model built from desc ({:.2?})", t_model.elapsed());
-
-    let warm_start = request
-        .warm_start
-        .as_ref()
-        .map(|raw| collomatique_ilp::solution_to_config_data(raw, &var_order));
-
-    // Reconstruct the typed payload from its erased form against this subprocess's var_order,
-    // mirroring how progress is erased on the way back out.
-    let payload = <StrategyPayload<usize, usize> as VarOrderSerializable<
-        InternalVar<usize, usize>,
-    >>::from_data(&request.payload, &var_order)
-    .unwrap_or_else(|e| match e {});
-
-    // Nested workers spawned from inside the engine process: `Current` is right even when
-    // this engine was itself launched by explicit path, since `current_exe()` here is the
-    // very binary that was named.
-    //
-    // Each one binds its own listener and sets COLLOMATIQUE_RPC_CHANNEL for the child it
-    // spawns, overriding the value this process inherited. So a nested worker talks to this
-    // engine, not past it to the GUI.
-    let backend = Arc::new(SubprocessSolveBackend::new(EngineExe::Current));
-    let strategy_name = request.strategy.name();
-    let on_echo: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |line: String| {
-        eprint!("[{strategy_name} strategy] {}", line);
-    });
-    let ctx = StrategyContext::with_echo(backend, on_echo);
-
-    let progress_callback = |progress: StrategyProgress<InternalVar<usize, usize>>| -> bool {
-        // Erase the typed progress to its serializable form for the IPC barrier.
-        let data =
-            VarOrderSerializable::into_data(&progress, &var_order).unwrap_or_else(|e| match e {});
-        eprintln!("[{strategy_name} strategy progress] {data}");
-        let serialized_progress = data.serialize();
-        let progress_raw = StrategyProgressRaw {
-            progress: SerializedStrategyProgress::from(serialized_progress),
-        };
-        let response = send_command(CmdMsg::<P>::Strategy(StrategyMsg::Progress(progress_raw)));
-        match response {
-            Ok(ResultMsg::StrategyControl(cont)) => cont,
-            _ => false,
-        }
-    };
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    eprintln!("Running strategy...");
-    let outcome = rt
-        .block_on(request.strategy.run_with_callback(
-            &ctx,
-            &model,
-            warm_start,
-            payload,
-            &progress_callback,
-        ))
-        .map_err(|e| anyhow!("Strategy failed: {e}"))?;
-
-    let status = match outcome.status {
-        collomatique_strategies::SolveStatus::Optimal => StrategyStatus::Optimal,
-        collomatique_strategies::SolveStatus::Infeasible => StrategyStatus::Infeasible,
-        collomatique_strategies::SolveStatus::Stopped(reason) => StrategyStatus::Stopped(reason),
-        collomatique_strategies::SolveStatus::Error => StrategyStatus::Error,
-    };
-
-    let solution = outcome.solution.map(|config| {
-        var_order
-            .iter()
-            .map(|iv: &InternalVar<usize, usize>| {
-                OrderedFloat(config.get(iv.clone()).unwrap_or(0.0))
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let result_data = StrategyResultData {
-        status,
-        objective: outcome.objective.map(OrderedFloat),
-        best_bound: outcome.best_bound.map(OrderedFloat),
-        solution,
-    };
-
-    eprintln!("Sending strategy result...");
-    send_command(CmdMsg::<P>::Strategy(StrategyMsg::Result(result_data)))
-        .map_err(|e| anyhow!("Error sending StrategyResult: {e}"))?;
-
-    Ok(())
-}
-
 /// Main RPC Engine function
 ///
 /// Runs the RPC engine on the channel named in the environment by whoever
-/// spawned it. `SolveIlp` and `RunStrategy` are answered here; an `App` init
+/// spawned it. `SolveIlp` is answered here; an `App` init
 /// message is handed to `app_handler`, which is the application's half of the
 /// engine.
 ///
@@ -477,9 +363,6 @@ where
     match init_msg {
         InitMsg::SolveIlp(serialized) => {
             solve_ilp::<P>(serialized)?;
-        }
-        InitMsg::RunStrategy(serialized) => {
-            run_strategy::<P>(serialized)?;
         }
         InitMsg::App(app) => {
             app_handler(app)?;

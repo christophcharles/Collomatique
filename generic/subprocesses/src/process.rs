@@ -430,10 +430,7 @@ impl Process {
                 let mut buf = Vec::new();
                 match buf_reader.read_until(b'\n', &mut buf) {
                     Ok(0) => {
-                        let exit_code = match child.lock().unwrap().wait() {
-                            Ok(code) => code,
-                            Err(_) => None,
-                        };
+                        let exit_code = child.lock().unwrap().wait().unwrap_or_default();
                         on_exit(exit_code);
                         break;
                     }

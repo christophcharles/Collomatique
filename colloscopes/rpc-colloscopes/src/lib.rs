@@ -1,6 +1,6 @@
 //! The colloscope application's half of the RPC protocol.
 //!
-//! [`collomatique_rpc`] owns the transport, the ILP and strategy jobs, and the
+//! [`collomatique_rpc`] owns the transport, the ILP jobs, and the
 //! envelopes that carry them. Everything below mentions a colloscope document,
 //! which is exactly why it is not there.
 //!

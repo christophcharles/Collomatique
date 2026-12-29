@@ -775,13 +775,9 @@ version = "0.1.0-alpha.5.99"
 dependencies = [
  "anyhow",
  "collomatique-ilp",
- "collomatique-ilp-modeler",
  "collomatique-rpc",
- "collomatique-strategies",
- "collomatique-subprocesses",
  "libc",
  "ordered-float",
- "tokio",
 ]
 
 [[package]]
@@ -870,33 +866,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "collomatique-strategies"
-version = "0.1.0-alpha.5.99"
-dependencies = [
- "async-trait",
- "collomatique-ilp",
- "collomatique-ilp-modeler",
- "collomatique-time",
- "futures",
- "rand 0.9.5",
- "rand_distr",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
-]
-
-[[package]]
 name = "collomatique-subprocesses"
 version = "0.1.0-alpha.5.99"
 dependencies = [
- "async-trait",
  "collomatique-ilp",
- "collomatique-ilp-modeler",
  "collomatique-rpc",
- "collomatique-strategies",
  "collomatique-time",
- "futures",
  "libc",
  "ordered-float",
  "portable-pty",
@@ -2738,16 +2713,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rand_distr"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
-dependencies = [
- "num-traits",
- "rand 0.9.5",
-]
-
-[[package]]
 name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3413,20 +3378,8 @@ dependencies = [
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
- "tokio-macros",
  "tracing",
  "windows-link 0.101.0",
-]
-
-[[package]]
-name = "tokio-macros"
-version = "2.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]

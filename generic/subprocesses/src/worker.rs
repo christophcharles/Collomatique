@@ -96,7 +96,7 @@ pub enum WorkerEvent<P: AppProtocol> {
 /// delivered before it can do anything else.
 ///
 /// `P` is the application half of the protocol this channel speaks; a channel
-/// that only runs an ILP or a strategy uses [`collomatique_rpc::NoApp`]. It is
+/// that only runs an ILP uses [`collomatique_rpc::NoApp`]. It is
 /// fixed at spawn time by the init message, so nothing but the marker itself
 /// needs to be stored.
 pub struct Worker<P: AppProtocol> {
@@ -219,7 +219,7 @@ impl<P: AppProtocol + 'static> Worker<P> {
 /// Write one answer to the worker.
 ///
 /// The slot is untyped, so nothing here ties `P` to the worker it belongs to;
-/// the two callers outside this module both hold a `NoApp` worker.
+/// the caller outside this module holds a `NoApp` worker.
 pub(crate) fn send_via_rpc<P: AppProtocol>(
     writer: &RpcWriter,
     msg: ResultMsg<P>,
