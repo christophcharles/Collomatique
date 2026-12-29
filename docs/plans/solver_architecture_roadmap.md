@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 28 décembre 2026 — État de référence : branche `new_solver` (commit `95343234`, post-Plan 5 + lowering ILP différé).*
+*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6 : tableau de bord GTK4 multi-moteurs & télémétrie complète).*
 
 ### État d'avancement global
 
@@ -14,8 +14,8 @@
 | **Plan 4c** — Optimisation *anytime* par LNS (*Ruin & Recreate*) post-incumbent dans `generic/ir-solver` | `docs/plans/plan4c_ir_solver_lns.md` | ✅ Terminé |
 | **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ✅ Terminé |
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
-| **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | *À rédiger* | ⏳ Prochaine étape |
-| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | 📋 Planifié |
+| **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
+| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | ⏳ Prochaine étape |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -51,8 +51,8 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 | `generic/model-ir/src/ilp.rs` (`lower_to_ilp_problem`, `lower_to_ilp_problem_with_desc`, `IlpColumnMap`) + `polarity.rs` | Compilateur pur `IrModel → collomatique_ilp::Problem` avec analyse de polarité complète et reconstruction exacte des MIP starts (`Base`/`Extra`/`Helper`) | **Pérenne** — en production sur l'export MPS (Plan 3 ✅) et sur le backend CoinCBC coopératif (Plan 5 ✅) |
 | `colloscopes/constraints-colloscopes/src/ir_builder.rs` + `ir_builder/*` + `config.rs` (`SolveConfig::build_ir`) | Traduction canonique `Parameters → ColloscopeIrModel → ConfiguredIrModel` | **Pérenne** — source unique de vérité métier (Plans 1 & 3 ✅) |
 | `colloscopes/constraints-colloscopes/src/evaluator.rs` (`ColloscopeEvaluator`, `ConfiguredColloscopeEvaluator`, `GroupListsCore`) | Vérification complète + listes de groupes + calcul du score/tags sans reconstruction d'IR sur édition | **Pérenne** — en production dans GTK4 & Python (Plans 2 & 3 ✅) |
-| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) + orchestrateur natif coopératif bidirectionnel avec CoinCBC en sous-processus (`ir-coop`) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d & 5 ✅) |
-| `colloscopes/gtk4/src/editor/ir_solver/*` (`ColloscopeMinimap`, `Dialog`, `ConfigExtension`) | Fenêtre non-modale, miniature temps réel GPU (~15 Hz, < 1 ms/frame), sélecteur de moteur et affichage borne duale / écart / `Optimal prouvé` | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–5 ✅) |
+| `generic/ir-solver` (`collomatique-ir-solver`) + `generic/ir-coop` (`collomatique-ir-coop`) + `colloscopes/constraints-colloscopes/src/ir_solve.rs` | Solveur heuristique incrémental 100 % Rust/WASM (`ir-solver`) avec télémétrie multi-fils (`worker_id`, `worker_stats`, `first_solution_ms`, `IncumbentSource`) + orchestrateur natif coopératif bidirectionnel avec CoinCBC en sous-processus (`ir-coop` : `CbcPhase`, `CbcTelemetry`, flux de logs borné) | **Pérenne** — complet (Plans 4, 4b, 4c, 4d, 5 & 6 ✅) |
+| `colloscopes/gtk4/src/editor/ir_solver/*` (`Dialog`, `ColloscopeMinimap`, `ConvergenceChart`, `CbcConsoleView`, `worker_views`, `CandidateStore`, `ScoreBreakdown`, `ConfigExtension`) | Tableau de bord non-modal multi-moteurs (`adw::ViewStack` + `adw::ViewSwitcher`, 0 bouton console) : KPIs permanents, grande miniature GPU + décomposition du score par `ConfiguredObjectiveTag`, courbe vectorielle primal/dual (`Globale` / `Locale`), bandeau vivant de mini-cartes cliquables, onglets par fil `Heuristique 1..N` et onglet `CoinCBC` avec console scrollable bornée | **Pérenne** — en place en parallèle de l'ancien solveur (Plans 4–6 ✅) |
 | `colloscopes/constraints-colloscopes/src/group_list_checker.rs` | Façade historique de vérification des groupes (délègue à `GroupListsCore`) | **Pérenne / simplifiable** (déjà unifié sur l'IR) |
 | `generic/ilp` + `generic/collo-cbc` | Représentation matricielle ILP et binding CoinCBC | **Pérenne** (backend ILP de référence ; CoinCBC reste prioritaire devant HiGHS au vu des résultats terrain) |
 | `generic/mps` | Sérialisation d'un `collomatique_ilp::Problem` vers `.mps` | **Pérenne** (outil de diagnostic/benchmark externe) |
@@ -76,7 +76,7 @@ En résumé, il en reste **un peu plus que la seule résolution**, parce que le 
 Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4) sur l'IR *pour ensuite le remplacer*, on adopte une **stratégie Strangler** :
 - Au **Plan 3** (✅ terminé), `SolveConfig::build_ir` a posé la frontière unique `ConfiguredIrModel` devant l'ancien moteur de résolution (qui reste intact via un unique pont `SolveConfig::build_model` / `ColloscopeModel::legacy_model`).
 - Aux **Plans 4 et 5** (✅ terminés), le nouveau moteur natif IR (heuristique + miniature, puis CoinCBC direct coopératif) a été construit **en parallèle**, déclenché par un petit bouton dédié à côté de *Générer le colloscope*.
-- Au **Plan 6**, l'interface du nouveau solveur est refondue en un vrai tableau de bord multi-moteurs (courbe de convergence, miniatures par fil, console CoinCBC, décomposition du score) pour égaler et dépasser l'ancienne UI avant bascule.
+- Au **Plan 6** (✅ terminé), l'interface du nouveau solveur a été refondue en un véritable tableau de bord multi-moteurs (télémétrie par fil heuristique, cycle de vie & console CoinCBC, courbe de convergence primal/dual, décomposition par famille `ConfiguredObjectiveTag`, stockage `CandidateStore` prêt pour le Plan 8) afin d'égaler et dépasser l'ancienne UI avant bascule.
 - Au **Plan 7**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
@@ -433,26 +433,20 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 6 — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs — ⏳ Prochaine étape
+### Plan 6 — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs — ✅ Terminé
 
-**Objectif** : adapter la fenêtre du solveur (`ir_solver::Dialog`) à la résolution multi-moteurs (plusieurs threads heuristiques/LNS + sous-processus CoinCBC), rendre l'avancement ILP et la convergence parfaitement lisibles, et préparer la porte d'entrée vers l'archive multi-critères (Plan 8).
+*Plan détaillé : `docs/plans/plan6_solver_dashboard_telemetry.md`.*
 
-- **Télémétrie multi-fils & flux CoinCBC (`generic/ir-solver`, `generic/ir-coop`)** :
-  - Identifier les snapshots et statistiques par fil heuristique (`worker_id`) dans `generic/ir-solver` (tout en restant 100 % pur Rust / WASM) pour observer chaque worker individuellement sans surcoût.
-  - Exposer dans `generic/ir-coop` le cycle de vie explicite de CoinCBC (`WaitingWarmStart`, `LoweringIlp`, `Running`, `Done`), ses métriques de coopération (warm-start, injections à chaud, solutions reçues, borne duale, nœuds) et le **flux de logs console CoinCBC** (jusqu'ici jeté via `cbc_disable_logging: true` et `|_| {}`).
-- **Tableau de bord principal épuré (`colloscopes/gtk4/src/editor/ir_solver/`)** :
-  - **Grande miniature permanente** de la solution sélectionnée (par défaut la meilleure solution trouvée) + **décomposition du score par famille (`ConfiguredObjectiveTag`)** calculée sur nouvel incumbent (~2 ms).
-  - **Courbe temporelle du score** depuis `t = 0` (widget vectoriel léger sur `gtk::DrawingArea` / `gtk::Snapshot`), montrant le temps jusqu'à la 1re solution, l'évolution en escalier du meilleur score et la superposition de la **borne inférieure (duale)** dès que CoinCBC la publie, avec **échelle Y automatique** et bascule **Échelle globale** (depuis `t = 0`) / **Échelle locale** (ajustée aux valeurs récentes affichées).
-  - **Statistiques synthétiques permanentes** (temps écoulé, meilleur score, borne & écart, temps de 1re solution, solutions explorées / améliorations) — sans surcharger la vue principale avec les compteurs internes (`Nœuds`, `Backtracks`, `Rollbacks`, `Restarts`).
-  - **Bandeau vivant de miniatures cliquables** sur la vue principale : une petite miniature dynamique par fil heuristique/LNS + une petite carte/mini-console en direct pour CoinCBC ; cliquer sur une carte ouvre la vue détaillée du fil.
-- **Vues détaillées par fil (onglets / navigation)** :
-  - Un onglet par fil heuristique : grande minimap en direct + statistiques techniques détaillées.
-  - Un onglet CoinCBC : état, métriques ILP / coopération et **console CoinCBC complète scrollable** (tampon borné). **Aucun bouton « console » de bascule** (ni pour cacher des stats debug, ni ailleurs) : la console est directement intégrée à l'onglet CoinCBC et résumée dans sa carte miniature.
-- **Ouverture Plan 8** : structurer l'état du `Dialog` autour d'une « solution sélectionnée » (dans une liste de candidates, initialement réduite à la meilleure) afin que l'archive multi-critères s'y branche sans refonte.
+- **Télémétrie multi-fils pure Rust / `wasm32` (`6.1`)** : ajout de `IncumbentSource`, `SolverStats::first_solution_ms` et `VisualSnapshot::{worker_id, worker_stats, local_stats()}` (rétrocompatibles `serde`) dans `generic/ir-solver`, et streaming bridé (~15 Hz hors boucle chaude) de tous les workers heuristiques dans `SharedEliteHub::relay_snapshot` et `finalize` (zéro nouvelle dépendance, `wasm32-unknown-unknown` vérifié).
+- **Cycle de vie, métriques & logs CoinCBC (`6.2`)** : ajout de `CbcPhase`, `CbcTelemetry`, `CooperativeEvent::{Solver, CbcStatus, CbcLogLines}`, normalisation CR/LF + ANSI CSI et file bornée non bloquante `BoundedLogQueue` dans `generic/ir-coop`, hiérarchie de verrous acyclique garantissant `Finished` en dernier, et façades `solve_ir_cooperative_with_telemetry` / `solve_configured_ir_cooperative_with_telemetry`.
+- **Briques métier & `ColloscopeMinimap` compacte (`6.3`)** : module `score_breakdown.rs` (décomposition sur les 10 familles `ConfiguredObjectiveTag` dans l'ordre français canonique via `CompiledEvaluator::eval_objective_by_tag`), module `candidates.rs` (`CandidateStore` prêt pour l'archive multi-critères du Plan 8), mode `MinimapDensity::Compact` sur `ColloscopeMinimap`, et activation des logs CoinCBC côté GTK4 (`cbc_disable_logging: false` dans `IrSolveOptions::to_cooperative_config`).
+- **Widget vectoriel `ConvergenceChart` (`6.4`)** : courbe en escalier primal + borne duale depuis `t = 0` (`gtk::Widget` + `append_cairo` + Pango, zéro nouvelle dépendance), filtrage des sentinelles `±1e50`, décimation bornée (`≤ 2 048` points préservant exactement `t_1st` et les `256` derniers points), bascule **Échelle globale** / **Échelle locale** avec indicateur de pic initial hors échelle et infobulle au survol.
+- **Refonte complète de `ir_solver::Dialog` (`6.5`)** : navigation `adw::ViewStack` + `adw::ViewSwitcher`, suppression définitive de `ToggleDebug` / `utilities-terminal-symbolic` (zéro bouton console dans toute l'UI), KPIs synthétiques permanents, grande minimap de la candidate sélectionnée + décomposition par famille + `ConvergenceChart` + bandeau vivant de mini-cartes cliquables, onglets dynamiques `Heuristique 1..N` (grande minimap live + stats techniques complètes) et onglet `CoinCBC` avec console scrollable bornée (`ConsoleRingBuffer`, auto-scroll intelligent).
+- **Validation bout-en-bout (`6.6`)** : tests headless multi-fils et simulation hybride `Optimal` complète dans `dialog.rs`, test sous-processus réel `telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture` dans `ir_coop_real.rs`, vérification `wasm32` de `generic/ir-solver`, et suite complète `--workspace` + `clippy`.
 
 ---
 
-### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
+### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — ⏳ Prochaine étape
 
 **Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire, une fois la nouvelle UI (Plan 6) validée sur des cas réels.
 

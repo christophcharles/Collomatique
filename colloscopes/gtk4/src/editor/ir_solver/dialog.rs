@@ -2059,12 +2059,16 @@ impl Component for Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
 
+    use collomatique_constraints_colloscopes::{ConfiguredObjectiveTag, ObjectiveTag};
     use collomatique_ir_solver::{BaseVarVisualState, IncumbentSource};
     use collomatique_storage::deserialize_data;
 
+    use crate::editor::ir_solver::convergence_chart::{
+        ConvergenceSeries, compute_viewport, format_chart_tooltip,
+    };
     use crate::editor::ir_solver::minimap::{MinimapCellKind, MinimapCellState};
 
     fn load_hogwarts() -> InnerData {
@@ -2389,32 +2393,53 @@ mod tests {
             );
         });
 
-        let mut saw_ready = false;
-        let mut decoded_incumbents: Vec<(Colloscope, ScoreBreakdown, CandidateOrigin)> = Vec::new();
+        let mut layout_opt: Option<Arc<MinimapLayout>> = None;
+        let mut ir_stats_opt: Option<IrStats> = None;
+        let mut root_fixed_mask: Option<Vec<bool>> = None;
+        let mut store = CandidateStore::new();
+        let mut series = ConvergenceSeries::new();
+        let mut worker_state = HeuristicWorkerState::new(0, true);
+        let mut decoded_incumbents: Vec<(f64, ScoreBreakdown, CandidateOrigin)> = Vec::new();
         let mut cbc_events = 0usize;
         let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
+            assert!(
+                finished.is_none(),
+                "zero messages may follow WorkerMsg::Finished, got {msg:?}"
+            );
             match msg {
                 WorkerMsg::Ready { layout, ir_stats } => {
-                    assert!(!saw_ready, "Ready must be emitted once");
+                    assert!(layout_opt.is_none(), "Ready must be emitted once");
                     assert!(!layout.is_empty());
                     assert!(ir_stats.num_base_vars > 0);
-                    saw_ready = true;
+                    layout_opt = Some(layout);
+                    ir_stats_opt = Some(ir_stats);
                 }
                 WorkerMsg::Snapshot(snap) => {
-                    assert!(saw_ready, "Snapshots must follow Ready");
+                    assert!(layout_opt.is_some(), "Snapshots must follow Ready");
                     assert_eq!(snap.worker_id, Some(0));
+                    assert!(
+                        snap.worker_stats.is_none(),
+                        "single-thread snapshots must leave worker_stats = None"
+                    );
+                    assert_eq!(snap.local_stats(), &snap.stats);
+                    if root_fixed_mask.is_none() {
+                        root_fixed_mask = Some(extract_root_fixed_mask(&snap));
+                    }
+                    series.set_elapsed_ms(snap.stats.elapsed_ms);
+                    worker_state.latest_snapshot = Some(*snap);
                 }
                 WorkerMsg::Incumbent {
                     solution,
                     colloscope,
                     breakdown,
                     origin,
-                    ..
+                    found_at_ms,
                 } => {
-                    assert!(saw_ready, "Incumbent must follow Ready");
+                    assert!(layout_opt.is_some(), "Incumbent must follow Ready");
                     assert!(solution.objective.is_finite());
+                    assert!(solution.stats.first_solution_ms.is_some());
                     assert!(!breakdown.is_empty(), "ScoreBreakdown must be populated");
                     assert!(
                         (breakdown.items_sum() - solution.objective).abs() < 1e-6,
@@ -2423,7 +2448,16 @@ mod tests {
                         solution.objective
                     );
                     assert_eq!(origin, CandidateOrigin::HeuristicWorker(0));
-                    decoded_incumbents.push((*colloscope, *breakdown, origin));
+                    let obj = solution.objective;
+                    series.push_primal(found_at_ms, obj);
+                    decoded_incumbents.push((obj, (*breakdown).clone(), origin));
+                    store.upsert_global_best(
+                        *solution,
+                        *colloscope,
+                        *breakdown,
+                        found_at_ms,
+                        origin,
+                    );
                 }
                 WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {
                     cbc_events += 1;
@@ -2432,7 +2466,21 @@ mod tests {
                     outcome,
                     final_snapshots,
                 } => {
-                    assert!(saw_ready, "Finished must follow Ready");
+                    assert!(layout_opt.is_some(), "Finished must follow Ready");
+                    for snap in &final_snapshots {
+                        assert_eq!(snap.worker_id, Some(0));
+                        assert!(
+                            snap.worker_stats.is_none(),
+                            "single-thread final_snapshots must leave worker_stats = None"
+                        );
+                        assert_eq!(snap.local_stats(), &snap.stats);
+                        if root_fixed_mask.is_none() {
+                            root_fixed_mask = Some(extract_root_fixed_mask(snap));
+                        }
+                        worker_state.latest_snapshot = Some(snap.clone());
+                    }
+                    series.set_elapsed_ms(outcome.stats.elapsed_ms);
+                    series.set_finished(true);
                     finished = Some((*outcome, final_snapshots));
                 }
                 WorkerMsg::Failed(err) => {
@@ -2443,7 +2491,7 @@ mod tests {
 
         handle.join().expect("worker thread should not panic");
 
-        assert!(saw_ready, "expected Ready message");
+        let layout = layout_opt.expect("expected Ready message");
         assert_eq!(cbc_events, 0, "HeuristicOnly must emit 0 CBC events");
         assert!(
             !decoded_incumbents.is_empty(),
@@ -2451,10 +2499,801 @@ mod tests {
         );
         let (outcome, final_snapshots) = finished.expect("expected Finished message");
         assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
-        assert!(outcome.best_solution.is_some());
+        assert!(
+            outcome.stats.first_solution_ms.is_some(),
+            "outcome.stats.first_solution_ms must be recorded"
+        );
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("FirstSolutionFound must carry best_solution");
         assert!(
             !final_snapshots.is_empty(),
             "Finished must carry final snapshots for visual consistency"
+        );
+
+        let selected = store
+            .selected()
+            .expect("CandidateStore must hold global best candidate");
+        assert!((selected.objective() - best.objective).abs() < 1e-9);
+        assert!(
+            (selected.breakdown.items_sum() - best.objective).abs() < 1e-6,
+            "stored breakdown sum {} != best objective {}",
+            selected.breakdown.items_sum(),
+            best.objective
+        );
+        assert!(
+            series.first_solution_ms.is_some(),
+            "ConvergenceSeries must record first_solution_ms"
+        );
+        assert!(
+            !series.primal.is_empty(),
+            "ConvergenceSeries must record at least one primal point"
+        );
+        assert!(
+            series.dual.is_empty(),
+            "HeuristicOnly must leave dual series empty"
+        );
+        assert!(worker_state.latest_snapshot.is_some());
+        let metrics = worker_state.detail_metrics(ir_stats_opt);
+        assert_ne!(metrics.solutions_found, "0");
+
+        let frame = select_dashboard_minimap_frame(
+            &layout,
+            store.selected(),
+            worker_state.latest_snapshot.as_ref(),
+            root_fixed_mask.as_deref(),
+        );
+        assert_eq!(frame.highlighted_week, None);
+    }
+
+    #[test]
+    fn run_worker_two_threads_continuous_drives_full_dashboard_pipeline() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let options = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
+            stop_mode: IrSolveStopMode::Continuous,
+            time_limit_secs: Some(1),
+            fixed_seed: Some(42),
+            epoch_backtrack_budget: 128,
+            threads: Some(2),
+        };
+        let cancel = CancelToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
+
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
+        let handle = std::thread::spawn(move || {
+            run_worker(
+                config,
+                options,
+                params,
+                colloscope,
+                EngineExe::Current,
+                1,
+                cancel,
+                tx,
+            );
+        });
+
+        let mut msg_count = 0usize;
+        let mut layout_opt: Option<Arc<MinimapLayout>> = None;
+        let mut ir_stats_opt: Option<IrStats> = None;
+        let mut root_fixed_mask: Option<Vec<bool>> = None;
+        let mut store = CandidateStore::new();
+        let mut series = ConvergenceSeries::new();
+        let mut worker_states = [
+            HeuristicWorkerState::new(0, true),
+            HeuristicWorkerState::new(1, false),
+        ];
+        let mut leader_worker_id = 0usize;
+        let mut console_buf = ConsoleRingBuffer::default();
+        let mut live_snapshot_workers: HashSet<usize> = HashSet::new();
+        let mut incumbent_objs: Vec<f64> = Vec::new();
+        let mut cbc_status_events = 0usize;
+        let mut cbc_log_batches = 0usize;
+        let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
+
+        while let Some(msg) = rx.blocking_recv() {
+            assert!(
+                finished.is_none(),
+                "zero messages may follow WorkerMsg::Finished, got {msg:?}"
+            );
+            let idx = msg_count;
+            msg_count += 1;
+
+            match msg {
+                WorkerMsg::Ready { layout, ir_stats } => {
+                    assert_eq!(idx, 0, "WorkerMsg::Ready must be the very first message");
+                    assert!(!layout.is_empty());
+                    assert!(ir_stats.num_base_vars > 0);
+                    layout_opt = Some(layout);
+                    ir_stats_opt = Some(ir_stats);
+                }
+                WorkerMsg::Snapshot(snap) => {
+                    assert!(layout_opt.is_some(), "Snapshots must follow Ready");
+                    let wid = snap
+                        .worker_id
+                        .expect("2T portfolio snapshot must identify worker_id");
+                    assert!(wid < 2, "unexpected worker_id {wid}");
+                    assert!(
+                        snap.worker_stats.is_some(),
+                        "2T portfolio live snapshot must carry worker_stats"
+                    );
+                    assert!(
+                        snap.stats.nodes >= snap.local_stats().nodes,
+                        "aggregated nodes ({}) < local nodes ({})",
+                        snap.stats.nodes,
+                        snap.local_stats().nodes
+                    );
+                    live_snapshot_workers.insert(wid);
+                    if root_fixed_mask.is_none() {
+                        root_fixed_mask = Some(extract_root_fixed_mask(&snap));
+                    }
+                    series.set_elapsed_ms(snap.stats.elapsed_ms);
+                    worker_states[wid].latest_snapshot = Some(*snap);
+                }
+                WorkerMsg::Incumbent {
+                    solution,
+                    colloscope,
+                    breakdown,
+                    origin,
+                    found_at_ms,
+                } => {
+                    assert!(layout_opt.is_some(), "Incumbent must follow Ready");
+                    assert!(solution.objective.is_finite());
+                    assert!(!breakdown.is_empty(), "ScoreBreakdown must be populated");
+                    assert!(
+                        (breakdown.items_sum() - solution.objective).abs() < 1e-6,
+                        "breakdown sum {} != objective {}",
+                        breakdown.items_sum(),
+                        solution.objective
+                    );
+                    if let Some(&prev) = incumbent_objs.last() {
+                        assert!(
+                            solution.objective < prev - 1e-9,
+                            "incumbents must strictly decrease: {} >= {prev}",
+                            solution.objective
+                        );
+                    }
+                    incumbent_objs.push(solution.objective);
+
+                    match origin {
+                        CandidateOrigin::HeuristicWorker(wid) if wid < 2 => {
+                            if wid != leader_worker_id {
+                                worker_states[leader_worker_id].is_leader = false;
+                                leader_worker_id = wid;
+                                worker_states[wid].is_leader = true;
+                            }
+                        }
+                        other => panic!("unexpected incumbent origin in HeuristicOnly: {other:?}"),
+                    }
+
+                    series.push_primal(found_at_ms, solution.objective);
+                    store.upsert_global_best(
+                        *solution,
+                        *colloscope,
+                        *breakdown,
+                        found_at_ms,
+                        origin,
+                    );
+                }
+                WorkerMsg::CbcStatus(_) => {
+                    cbc_status_events += 1;
+                }
+                WorkerMsg::CbcLogBatch(lines) => {
+                    cbc_log_batches += 1;
+                    console_buf.push_batch(lines);
+                }
+                WorkerMsg::Finished {
+                    outcome,
+                    final_snapshots,
+                } => {
+                    assert!(layout_opt.is_some(), "Finished must follow Ready");
+                    for snap in &final_snapshots {
+                        let wid = snap
+                            .worker_id
+                            .expect("2T portfolio final snapshot must identify worker_id");
+                        assert!(wid < 2, "unexpected final worker_id {wid}");
+                        assert!(
+                            snap.worker_stats.is_some(),
+                            "2T portfolio final snapshot must carry worker_stats"
+                        );
+                        worker_states[wid].latest_snapshot = Some(snap.clone());
+                    }
+                    series.set_elapsed_ms(outcome.stats.elapsed_ms);
+                    series.set_finished(true);
+                    finished = Some((*outcome, final_snapshots));
+                }
+                WorkerMsg::Failed(err) => {
+                    panic!("unexpected 2T continuous worker failure on hogwarts: {err}");
+                }
+            }
+        }
+
+        handle.join().expect("worker thread should not panic");
+
+        let layout = layout_opt.expect("expected Ready message");
+        assert_eq!(cbc_status_events, 0, "HeuristicOnly must emit 0 CbcStatus");
+        assert_eq!(cbc_log_batches, 0, "HeuristicOnly must emit 0 CbcLogBatch");
+        assert!(console_buf.is_empty());
+
+        assert!(
+            live_snapshot_workers.contains(&0) && live_snapshot_workers.contains(&1),
+            "expected live snapshots from both workers 0 and 1, got {live_snapshot_workers:?}"
+        );
+        assert!(
+            !incumbent_objs.is_empty(),
+            "expected at least one incumbent during 1s continuous run on hogwarts"
+        );
+
+        let (outcome, final_snapshots) = finished.expect("expected Finished message");
+        assert_eq!(outcome.status, SolveStatus::Stopped);
+        assert!(outcome.stats.first_solution_ms.is_some());
+
+        let final_worker_ids: HashSet<Option<usize>> =
+            final_snapshots.iter().map(|s| s.worker_id).collect();
+        assert!(
+            final_worker_ids.contains(&Some(0)) && final_worker_ids.contains(&Some(1)),
+            "expected both workers 0 and 1 in final_snapshots, got {final_worker_ids:?}"
+        );
+
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("1s continuous hogwarts solve must carry best_solution");
+        let last_inc = *incumbent_objs.last().unwrap();
+        assert!((last_inc - best.objective).abs() < 1e-9);
+
+        let selected = store
+            .selected()
+            .expect("CandidateStore must hold global best");
+        assert_eq!(store.len(), 1);
+        assert!((selected.objective() - best.objective).abs() < 1e-9);
+        assert!((selected.breakdown.items_sum() - best.objective).abs() < 1e-6);
+
+        assert!(series.first_solution_ms.is_some());
+        assert!(!series.primal.is_empty());
+        assert!(series.dual.is_empty());
+        assert!((series.primal.last().unwrap().value - best.objective).abs() < 1e-9);
+
+        for ws in &worker_states {
+            assert!(ws.latest_snapshot.is_some());
+            assert_ne!(ws.card_status_line(), "Initialisation…");
+            let metrics = ws.detail_metrics(ir_stats_opt);
+            assert_ne!(metrics.nodes_and_rate, "0");
+        }
+
+        let frame = select_dashboard_minimap_frame(
+            &layout,
+            store.selected(),
+            worker_states[leader_worker_id].latest_snapshot.as_ref(),
+            root_fixed_mask.as_deref(),
+        );
+        assert_eq!(frame.highlighted_week, None);
+        let assigned_cells = (0..layout.num_rows)
+            .flat_map(|r| (0..layout.num_cols).map(move |c| (r, c)))
+            .filter(|&(r, c)| {
+                matches!(
+                    frame.cell_state(&layout, r, c),
+                    Some(
+                        MinimapCellState::Assigned { .. } | MinimapCellState::FixedAssigned { .. }
+                    )
+                )
+            })
+            .count();
+        assert!(
+            assigned_cells > 0,
+            "dashboard minimap frame for best candidate must render assigned cells"
+        );
+    }
+
+    #[test]
+    fn dashboard_headless_pipeline_simulates_full_hybrid_optimal_lifecycle() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let ir = config
+            .build_ir(&inner, &mut |_| {})
+            .expect("hogwarts IR should build");
+        let ir_stats = ir.stats();
+        let layout = Arc::new(MinimapLayout::build(&inner.params, &ir));
+
+        let active_cells: Vec<(usize, usize, Vec<collomatique_model_ir::BaseVarId>)> = (0..layout
+            .num_rows)
+            .flat_map(|r| (0..layout.num_cols).map(move |c| (r, c)))
+            .filter_map(|(r, c)| match layout.cell_kind(r, c)? {
+                MinimapCellKind::Active { .. } => Some((r, c, layout.cell_vars(r, c).to_vec())),
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        assert!(active_cells.len() >= 3);
+        let (r0, c0, ref vars0) = active_cells[0];
+        let (r1, c1, ref vars1) = active_cells[1];
+        let (r2, c2, ref vars2) = active_cells[2];
+
+        // Dashboard headless state matching `Dialog`.
+        let mut phase = DialogPhase::Running;
+        let mut store = CandidateStore::new();
+        let mut series = ConvergenceSeries::new();
+        let mut worker_states = [
+            HeuristicWorkerState::new(0, true),
+            HeuristicWorkerState::new(1, false),
+        ];
+        let mut leader_worker_id = 0usize;
+        let mut console_buf = ConsoleRingBuffer::default();
+        let mut first_solution_ms: Option<u64> = None;
+        let mut incumbent_count = 0u64;
+
+        let make_snapshot = |worker_id: usize,
+                             solver_phase: SolverPhase,
+                             epoch: usize,
+                             local_stats: SolverStats,
+                             agg_stats: SolverStats| {
+            let mut base_states = vec![BaseVarVisualState::Unassigned; ir.num_base_vars()];
+            for &v in vars0 {
+                base_states[v.index()] = BaseVarVisualState::FixedRootZero;
+            }
+            base_states[vars0[0].index()] = BaseVarVisualState::FixedRootPositive;
+            for &v in vars1 {
+                base_states[v.index()] = BaseVarVisualState::FixedRootZero;
+            }
+            for &v in vars2 {
+                base_states[v.index()] = BaseVarVisualState::Zero;
+            }
+            base_states[vars2[0].index()] = BaseVarVisualState::Positive;
+            VisualSnapshot {
+                base_states,
+                current_epoch: epoch,
+                num_epochs: 30,
+                current_visual_week: Some(c2),
+                current_epoch_label: format!("Semaine {}", epoch + 1),
+                conflict_vars: if solver_phase == SolverPhase::Constructive {
+                    vec![vars2[0]]
+                } else {
+                    Vec::new()
+                },
+                phase: solver_phase,
+                stats: agg_stats,
+                worker_id: Some(worker_id),
+                worker_stats: Some(local_stats),
+            }
+        };
+
+        let make_breakdown = |teacher: f64, slot: f64, cost: f64| -> ScoreBreakdown {
+            let mut map = HashMap::new();
+            map.insert(
+                ConfiguredObjectiveTag::Inner(ObjectiveTag::TeacherRotation),
+                teacher,
+            );
+            map.insert(
+                ConfiguredObjectiveTag::Inner(ObjectiveTag::SlotRotation),
+                slot,
+            );
+            map.insert(
+                ConfiguredObjectiveTag::Inner(ObjectiveTag::InterrogationCost),
+                cost,
+            );
+            map.insert(ConfiguredObjectiveTag::Inner(ObjectiveTag::Incompat), 0.0);
+            ScoreBreakdown::from_tag_map(&map, teacher + slot + cost)
+        };
+
+        let make_base_values = || {
+            let mut bv = vec![0i64; ir.num_base_vars()];
+            bv[vars0[0].index()] = 1;
+            bv[vars2[0].index()] = 1;
+            bv
+        };
+
+        // --- Phase 1: Pre-solution WaitingWarmStart + Constructive snapshots ---
+        let mut cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::WaitingWarmStart,
+            elapsed_ms: 40,
+            ..CbcTelemetry::default()
+        });
+        let pre_cbc_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), None);
+        assert_eq!(pre_cbc_metrics.phase_label, "Attente warm-start");
+        assert_eq!(pre_cbc_metrics.ilp_dimensions, "-");
+        assert_eq!(pre_cbc_metrics.dual_bound, "-");
+        assert!(
+            format_cbc_card_preview(&console_buf, cbc_telemetry.as_ref(), CBC_CARD_PREVIEW_LINES)
+                .contains("première solution")
+        );
+
+        let w0_constr = make_snapshot(
+            0,
+            SolverPhase::Constructive,
+            7,
+            SolverStats {
+                nodes: 420,
+                backtracks: 12,
+                elapsed_ms: 80,
+                max_epoch_reached: 7,
+                original_constraints: 1_000,
+                presolved_constraints: 650,
+                ..SolverStats::default()
+            },
+            SolverStats {
+                nodes: 420,
+                elapsed_ms: 80,
+                ..SolverStats::default()
+            },
+        );
+        let root_fixed_mask = Some(extract_root_fixed_mask(&w0_constr));
+        worker_states[0].latest_snapshot = Some(w0_constr);
+        series.set_elapsed_ms(80);
+
+        let w1_constr = make_snapshot(
+            1,
+            SolverPhase::Constructive,
+            11,
+            SolverStats {
+                nodes: 610,
+                backtracks: 9,
+                elapsed_ms: 120,
+                max_epoch_reached: 11,
+                original_constraints: 1_000,
+                presolved_constraints: 650,
+                ..SolverStats::default()
+            },
+            SolverStats {
+                nodes: 1_030,
+                elapsed_ms: 120,
+                ..SolverStats::default()
+            },
+        );
+        worker_states[1].latest_snapshot = Some(w1_constr);
+        series.set_elapsed_ms(120);
+
+        assert_eq!(worker_states[0].card_status_line(), "Constr. · S8/30");
+        assert_eq!(worker_states[1].card_status_line(), "Constr. · S12/30");
+        assert!(series.is_empty());
+        assert_eq!(format_first_solution_kpi(first_solution_ms), "-");
+        assert_eq!(
+            format_candidate_header(store.selected(), &phase),
+            "Recherche de la première solution…"
+        );
+
+        let pre_frame = select_dashboard_minimap_frame(
+            &layout,
+            store.selected(),
+            worker_states[leader_worker_id].latest_snapshot.as_ref(),
+            root_fixed_mask.as_deref(),
+        );
+        assert_eq!(pre_frame.highlighted_week, Some(c2));
+        assert!(pre_frame.is_conflict(&layout, r2, c2));
+
+        // --- Phase 2: High-spike 1st incumbent from worker 1 (t = 200 ms, obj = 35 000.0) ---
+        let bd_1 = make_breakdown(20_000.0, 12_000.0, 3_000.0);
+        assert!((bd_1.items_sum() - 35_000.0).abs() < 1e-9);
+        assert_eq!(bd_1.non_zero_count(), 3);
+        let inc_1 = IncumbentSolution {
+            base_values: make_base_values(),
+            objective: 35_000.0,
+            stats: SolverStats {
+                elapsed_ms: 200,
+                first_solution_ms: Some(200),
+                solutions_found: 1,
+                best_objective: Some(35_000.0),
+                ..SolverStats::default()
+            },
+            source: IncumbentSource::HeuristicWorker(1),
+        };
+        let origin_1 = CandidateOrigin::from(inc_1.source);
+        assert_eq!(origin_1, CandidateOrigin::HeuristicWorker(1));
+        store.upsert_global_best(inc_1, Colloscope::default(), bd_1, 200, origin_1);
+        first_solution_ms.get_or_insert(200);
+        incumbent_count += 1;
+        worker_states[leader_worker_id].is_leader = false;
+        leader_worker_id = 1;
+        worker_states[1].is_leader = true;
+        series.push_primal(200, 35_000.0);
+
+        assert_eq!(series.first_solution_ms, Some(200));
+        assert_eq!(format_first_solution_kpi(first_solution_ms), "0,2 s");
+        assert_eq!(
+            format_candidate_header(store.selected(), &phase),
+            "Meilleure solution · 35\u{202f}000,0 · Heuristique 2"
+        );
+        let post_inc1_frame = select_dashboard_minimap_frame(
+            &layout,
+            store.selected(),
+            worker_states[leader_worker_id].latest_snapshot.as_ref(),
+            root_fixed_mask.as_deref(),
+        );
+        assert_eq!(post_inc1_frame.highlighted_week, None);
+        assert!(!post_inc1_frame.is_conflict(&layout, r2, c2));
+        assert!(matches!(
+            post_inc1_frame.cell_state(&layout, r0, c0),
+            Some(MinimapCellState::FixedAssigned { count: 1, .. })
+        ));
+        assert_eq!(
+            post_inc1_frame.cell_state(&layout, r1, c1),
+            Some(MinimapCellState::FixedEmpty)
+        );
+
+        // --- Phase 3: CoinCBC LoweringIlp -> Starting -> Running (-1e50 sentinel + valid dual + logs) ---
+        cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::LoweringIlp,
+            elapsed_ms: 320,
+            ..CbcTelemetry::default()
+        });
+        assert_eq!(
+            format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0)).phase_label,
+            "Traduction ILP"
+        );
+
+        cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::Starting,
+            ilp_cols: Some(4_200),
+            ilp_rows: Some(2_800),
+            warm_start_sent: true,
+            warm_start_objective: Some(35_000.0),
+            elapsed_ms: 500,
+            ..CbcTelemetry::default()
+        });
+        let starting_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0));
+        assert_eq!(starting_metrics.phase_label, "Démarrage");
+        assert_eq!(
+            starting_metrics.ilp_dimensions,
+            "4\u{202f}200 var. / 2\u{202f}800 contr."
+        );
+        assert_eq!(starting_metrics.warm_start, "Oui (35\u{202f}000,0)");
+
+        // Running with -1e50 sentinel bound: must be rejected everywhere.
+        cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::Running,
+            ilp_cols: Some(4_200),
+            ilp_rows: Some(2_800),
+            warm_start_sent: true,
+            warm_start_objective: Some(35_000.0),
+            dual_bound: Some(-1e50),
+            cbc_best_objective: Some(1e50),
+            elapsed_ms: 800,
+            ..CbcTelemetry::default()
+        });
+        series.push_dual(800, -1e50);
+        assert!(
+            series.dual.is_empty(),
+            "-1e50 sentinel must be rejected by ConvergenceSeries::push_dual"
+        );
+        assert_eq!(valid_dual_bound(Some(-1e50)), None);
+        assert_eq!(
+            format_bound_and_gap_kpi(&phase, Some(35_000.0), Some(-1e50)),
+            "-"
+        );
+        let sentinel_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0));
+        assert_eq!(sentinel_metrics.dual_bound, "-");
+        assert_eq!(sentinel_metrics.cbc_best_objective, "-");
+
+        // Console log batches streamed into ConsoleRingBuffer.
+        console_buf.push_batch([
+            "Welcome to the CBC MILP Solver".to_string(),
+            "Presolve 1200 (-1600) rows, 2100 (-2100) columns".to_string(),
+        ]);
+        console_buf.push_batch([
+            "Cbc0010I After 0 nodes, 1 on tree, 35000 best solution, best possible 3400"
+                .to_string(),
+            "Cbc0010I After 200 nodes, 45 on tree, 4000 best solution, best possible 3520"
+                .to_string(),
+            "Cbc0010I After 400 nodes, 30 on tree, 3850 best solution, best possible 3620"
+                .to_string(),
+        ]);
+        assert_eq!(console_buf.len(), 5);
+        assert_eq!(console_buf.total_received(), 5);
+        let preview =
+            format_cbc_card_preview(&console_buf, cbc_telemetry.as_ref(), CBC_CARD_PREVIEW_LINES);
+        assert_eq!(preview.lines().count(), CBC_CARD_PREVIEW_LINES);
+        assert!(preview.starts_with("Presolve 1200"));
+        assert!(preview.contains("After 400 nodes"));
+
+        // Valid CoinCBC dual bounds arrive monotonically.
+        series.push_dual(1_200, 3_400.0);
+        series.push_dual(3_000, 3_520.0);
+        series.push_dual(5_000, 3_620.0);
+        assert_eq!(series.dual.len(), 3);
+
+        // --- Phase 4: LNS improvements + worker 0 taking lead ---
+        worker_states[0].latest_snapshot = Some(make_snapshot(
+            0,
+            SolverPhase::Lns,
+            13,
+            SolverStats {
+                nodes: 18_500,
+                backtracks: 1_240,
+                propagations: 210_000,
+                solutions_found: 7,
+                lns_iterations: 48,
+                lns_improvements: 5,
+                elapsed_ms: 4_000,
+                max_epoch_reached: 29,
+                current_objective: Some(3_850.0),
+                best_objective: Some(3_850.0),
+                original_constraints: 1_000,
+                presolved_constraints: 650,
+                ..SolverStats::default()
+            },
+            SolverStats {
+                nodes: 34_000,
+                solutions_found: 11,
+                elapsed_ms: 4_000,
+                first_solution_ms: Some(200),
+                best_objective: Some(3_850.0),
+                ..SolverStats::default()
+            },
+        ));
+        assert_eq!(worker_states[0].card_status_line(), "LNS · S14/30");
+        let w0_metrics = worker_states[0].detail_metrics(Some(ir_stats));
+        assert_eq!(w0_metrics.phase, "Amélioration locale (LNS)");
+        assert_eq!(w0_metrics.lns_summary, "5 / 48");
+
+        for (t_ms, obj, teacher, slot, cost) in [
+            (2_000u64, 4_000.0, 2_100.0, 1_400.0, 500.0),
+            (4_000u64, 3_850.0, 2_000.0, 1_350.0, 500.0),
+        ] {
+            let bd = make_breakdown(teacher, slot, cost);
+            let inc = IncumbentSolution {
+                base_values: make_base_values(),
+                objective: obj,
+                stats: SolverStats {
+                    elapsed_ms: t_ms,
+                    first_solution_ms: Some(200),
+                    best_objective: Some(obj),
+                    ..SolverStats::default()
+                },
+                source: IncumbentSource::HeuristicWorker(0),
+            };
+            let origin = CandidateOrigin::from(inc.source);
+            store.upsert_global_best(inc, Colloscope::default(), bd, t_ms, origin);
+            incumbent_count += 1;
+            if leader_worker_id != 0 {
+                worker_states[leader_worker_id].is_leader = false;
+                leader_worker_id = 0;
+                worker_states[0].is_leader = true;
+            }
+            series.push_primal(t_ms, obj);
+        }
+        assert!(worker_states[0].is_leader && !worker_states[1].is_leader);
+        assert_eq!(
+            store.selected().unwrap().origin,
+            CandidateOrigin::HeuristicWorker(0)
+        );
+
+        // --- Phase 5: CoinCBC incumbent + Global vs Local scale clipping & tooltips ---
+        let bd_cbc = make_breakdown(1_900.0, 1_300.0, 500.0);
+        let inc_cbc = IncumbentSolution {
+            base_values: make_base_values(),
+            objective: 3_700.0,
+            stats: SolverStats {
+                elapsed_ms: 6_000,
+                first_solution_ms: Some(200),
+                best_objective: Some(3_700.0),
+                best_bound: Some(3_650.0),
+                ..SolverStats::default()
+            },
+            source: IncumbentSource::ExternalExact,
+        };
+        store.upsert_global_best(
+            inc_cbc,
+            Colloscope::default(),
+            bd_cbc,
+            6_000,
+            CandidateOrigin::from(IncumbentSource::ExternalExact),
+        );
+        incumbent_count += 1;
+        series.push_primal(6_000, 3_700.0);
+        series.push_dual(6_000, 3_650.0);
+        series.set_elapsed_ms(7_000);
+
+        cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::Running,
+            ilp_cols: Some(4_200),
+            ilp_rows: Some(2_800),
+            warm_start_sent: true,
+            warm_start_objective: Some(35_000.0),
+            live_injections_sent: 2,
+            cbc_incumbents_received: 1,
+            cbc_incumbents_accepted: 1,
+            dual_bound: Some(3_650.0),
+            cbc_best_objective: Some(3_700.0),
+            nodes: 640,
+            elapsed_ms: 6_000,
+            status_detail: None,
+        });
+        let running_cbc = format_cbc_metrics(cbc_telemetry.as_ref(), Some(3_700.0));
+        assert_eq!(running_cbc.live_injections, "2");
+        assert_eq!(running_cbc.cbc_solutions, "1 reçue / 1 retenue");
+        assert_eq!(running_cbc.dual_bound, "3\u{202f}650,0");
+        assert_eq!(
+            format_candidate_header(store.selected(), &phase),
+            "Meilleure solution · 3\u{202f}700,0 · CoinCBC"
+        );
+
+        let global_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Global)
+            .expect("global viewport must compute");
+        assert!(!global_vp.has_clipped_high);
+        assert!(global_vp.y_hi >= 35_000.0);
+        assert!(global_vp.y_lo <= 3_400.0);
+
+        let local_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Local)
+            .expect("local viewport must compute");
+        assert!(
+            local_vp.has_clipped_high,
+            "Local scale must clip initial 35 000 spike"
+        );
+        assert!(
+            local_vp.y_hi < 10_000.0,
+            "Local scale y_hi ({}) should frame recent window tightly, not include 35 000",
+            local_vp.y_hi
+        );
+        assert!(local_vp.y_lo <= 3_520.0 && local_vp.y_lo >= 3_000.0);
+        assert_eq!(local_vp.x_max_ms, 7_000);
+
+        let mid_y = local_vp.plot_y + local_vp.plot_h * 0.5;
+        let tip_before = format_chart_tooltip(&local_vp, &series, local_vp.time_to_x(100), mid_y)
+            .expect("hover inside plot must return tooltip");
+        assert!(
+            tip_before.contains("Aucune solution"),
+            "pre-solution tooltip should state Aucune solution, got: {tip_before}"
+        );
+        let tip_running =
+            format_chart_tooltip(&local_vp, &series, local_vp.time_to_x(6_500), mid_y)
+                .expect("hover inside plot must return tooltip");
+        assert!(tip_running.contains("Meilleur score : 3\u{202f}700,0"));
+        assert!(tip_running.contains("Borne duale : 3\u{202f}650,0"));
+        assert!(tip_running.contains("écart"));
+
+        // --- Phase 6: Terminal Done + Optimal with 0,0 % gap ---
+        cbc_telemetry = Some(CbcTelemetry {
+            phase: CbcPhase::Done,
+            ilp_cols: Some(4_200),
+            ilp_rows: Some(2_800),
+            warm_start_sent: true,
+            warm_start_objective: Some(35_000.0),
+            live_injections_sent: 2,
+            cbc_incumbents_received: 1,
+            cbc_incumbents_accepted: 1,
+            dual_bound: Some(3_700.0),
+            cbc_best_objective: Some(3_700.0),
+            nodes: 810,
+            elapsed_ms: 8_000,
+            status_detail: Some("Solution optimale prouvée".to_string()),
+        });
+        phase = DialogPhase::Finished(SolveStatus::Optimal);
+        series.mark_optimal(8_000);
+        series.set_finished(true);
+
+        let done_cbc = format_cbc_metrics(cbc_telemetry.as_ref(), Some(3_700.0));
+        assert_eq!(done_cbc.phase_label, "Terminé");
+        assert_eq!(done_cbc.gap, "0,0 %");
+        assert_eq!(format_status_kpi(&phase, true), "Optimal prouvé");
+        assert_eq!(status_icon(&phase, true), StatusIcon::Success);
+        assert_eq!(
+            format_bound_and_gap_kpi(&phase, Some(3_700.0), Some(3_700.0)),
+            "3\u{202f}700,0 (0,0 %)"
+        );
+        assert_eq!(format_solutions_kpi(12, incumbent_count), "12 (4 amél.)");
+
+        let opt_sample = series.sample_at_time_ms(8_000);
+        assert_eq!(opt_sample.primal, Some(3_700.0));
+        assert_eq!(opt_sample.dual, Some(3_700.0));
+        assert_eq!(opt_sample.abs_gap, Some(0.0));
+        assert_eq!(opt_sample.gap_pct, Some(0.0));
+
+        let final_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Local)
+            .expect("final viewport must compute");
+        let tip_opt = format_chart_tooltip(
+            &final_vp,
+            &series,
+            final_vp.time_to_x(8_000),
+            final_vp.plot_y + final_vp.plot_h * 0.5,
+        )
+        .expect("optimal hover tooltip must exist");
+        assert!(tip_opt.contains("0,0 %"), "expected 0,0 % in {tip_opt}");
+        assert!(
+            tip_opt.contains("Optimum prouvé"),
+            "expected Optimum prouvé in {tip_opt}"
         );
     }
 

@@ -15,7 +15,7 @@
 //! cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real -- --bench
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -23,12 +23,15 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
-    BuildMode, ColloscopeEvaluator, CompiledEvaluator, ConfiguredColloscopeEvaluator,
-    ConfiguredIrModel, CooperativeConfig, EngineExe, EngineMode, GroupListRecompute, SolveConfig,
-    build_ir_epoch_plan, decode_ir_solution, solve_configured_ir_cooperative,
-    solve_configured_ir_cooperative_with_events,
+    BuildMode, CbcPhase, CbcTelemetry, ColloscopeEvaluator, CompiledEvaluator,
+    ConfiguredColloscopeEvaluator, ConfiguredIrModel, CooperativeConfig, CooperativeEvent,
+    EngineExe, EngineMode, GroupListRecompute, SolveConfig, build_ir_epoch_plan,
+    decode_ir_solution, solve_configured_ir_cooperative,
+    solve_configured_ir_cooperative_with_events, solve_configured_ir_cooperative_with_telemetry,
 };
-use collomatique_ir_solver::{CancelToken, IrSolverEvent, SolveOutcome, SolveStatus};
+use collomatique_ir_solver::{
+    CancelToken, IncumbentSource, IrSolverEvent, SolveOutcome, SolveStatus,
+};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
@@ -71,6 +74,10 @@ const TESTS: &[TestCase] = &[
     TestCase {
         name: "synthetics_48s_and_tight_33s_hybrid_cooperation",
         run: synthetics_48s_and_tight_33s_hybrid_cooperation,
+    },
+    TestCase {
+        name: "telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture",
+        run: telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture,
     },
 ];
 
@@ -1438,6 +1445,392 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
             any_out.stats.best_bound,
             any_out.stats.nodes,
             any_out.stats.exact_nodes,
+        );
+    }
+}
+
+fn dedup_phases(statuses: &[CbcTelemetry]) -> Vec<CbcPhase> {
+    let mut seq = Vec::new();
+    for st in statuses {
+        if seq.last().copied() != Some(st.phase) {
+            seq.push(st.phase);
+        }
+    }
+    seq
+}
+
+fn assert_normalized_non_empty_cbc_logs(label: &str, events: &[CooperativeEvent]) -> usize {
+    let log_lines: Vec<&str> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            CooperativeEvent::CbcLogLines(lines) => Some(lines.iter().map(String::as_str)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        !log_lines.is_empty(),
+        "{label}: expected non-empty CbcLogLines when cbc_disable_logging == false"
+    );
+    assert!(
+        log_lines.iter().any(|l| !l.trim().is_empty()),
+        "{label}: expected at least one non-blank CBC console line"
+    );
+    for line in &log_lines {
+        assert!(
+            !line.contains('\r') && !line.contains('\n'),
+            "{label}: normalized log line must not contain CR/LF: {line:?}"
+        );
+        assert!(
+            !line.contains("\x1b["),
+            "{label}: normalized log line must not contain ANSI CSI: {line:?}"
+        );
+    }
+    log_lines.len()
+}
+
+fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
+    // Subcase 1: Optimal fixture in CbcOnly with live CoinCBC logging enabled.
+    {
+        let fixture_name = "consecutive_teachers_recursive.collomatique";
+        let inner = attach_default_group_list_if_empty(load_fixture(fixture_name));
+        let params = &inner.params;
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+        let ir = solve_cfg
+            .build_ir(&inner, &mut |_| {})
+            .unwrap_or_else(|e| panic!("{fixture_name}: build_ir failed: {e}"));
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::CbcOnly,
+            cbc_disable_logging: false,
+            ..Default::default()
+        };
+        cfg.heuristic.time_limit_ms = Some(15_000);
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            params,
+            &ir,
+            &EngineExe::Current,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .unwrap_or_else(|e| panic!("{fixture_name} CbcOnly telemetry solve failed: {e}"));
+
+        assert_eq!(
+            outcome.status,
+            SolveStatus::Optimal,
+            "{fixture_name}: expected Optimal, got {:?}",
+            outcome.status
+        );
+        assert!(
+            outcome.stats.first_solution_ms.is_some(),
+            "{fixture_name}: expected first_solution_ms to be recorded"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
+                    if out.status == SolveStatus::Optimal
+            ),
+            "{fixture_name}: Finished(Optimal) must be strictly the last event"
+        );
+
+        let solver_events: Vec<IrSolverEvent> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::Solver(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_event_stream_invariants(
+            "telemetry_optimal_fixture CbcOnly",
+            &solver_events,
+            &outcome,
+        );
+
+        let sol = outcome
+            .best_solution
+            .as_ref()
+            .expect("CbcOnly Optimal must carry best_solution");
+        assert_eq!(
+            sol.source,
+            IncumbentSource::ExternalExact,
+            "{fixture_name}: CbcOnly incumbent source must be ExternalExact"
+        );
+        for ev in &solver_events {
+            if let IrSolverEvent::Incumbent(inc) = ev {
+                assert_eq!(
+                    inc.source,
+                    IncumbentSource::ExternalExact,
+                    "{fixture_name}: every CbcOnly incumbent event must carry ExternalExact"
+                );
+            }
+        }
+
+        let statuses: Vec<CbcTelemetry> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let phases = dedup_phases(&statuses);
+        assert_eq!(
+            phases,
+            vec![
+                CbcPhase::LoweringIlp,
+                CbcPhase::Starting,
+                CbcPhase::Running,
+                CbcPhase::Done,
+            ],
+            "{fixture_name}: unexpected CbcOnly phase sequence: {phases:?}"
+        );
+
+        let final_tel = statuses
+            .last()
+            .expect("CbcOnly must emit terminal CbcStatus");
+        assert!(
+            final_tel.ilp_cols.is_some_and(|c| c > 0),
+            "{fixture_name}: expected positive ilp_cols, got {:?}",
+            final_tel.ilp_cols
+        );
+        assert!(
+            final_tel.ilp_rows.is_some_and(|r| r > 0),
+            "{fixture_name}: expected positive ilp_rows, got {:?}",
+            final_tel.ilp_rows
+        );
+        assert!(
+            final_tel.cbc_incumbents_received >= 1,
+            "{fixture_name}: expected cbc_incumbents_received >= 1, got {}",
+            final_tel.cbc_incumbents_received
+        );
+        assert!(
+            final_tel.cbc_incumbents_accepted >= 1,
+            "{fixture_name}: expected cbc_incumbents_accepted >= 1, got {}",
+            final_tel.cbc_incumbents_accepted
+        );
+        let dual_bound = final_tel
+            .dual_bound
+            .expect("CbcOnly Optimal must report dual_bound");
+        assert!(dual_bound.is_finite() && dual_bound.abs() < 1e30);
+        assert!(
+            (dual_bound - sol.objective).abs() < 1e-4,
+            "{fixture_name}: dual_bound ({dual_bound}) != optimal objective ({})",
+            sol.objective
+        );
+
+        let num_logs = assert_normalized_non_empty_cbc_logs(fixture_name, &events);
+
+        verify_colloscope_solution(
+            "telemetry_optimal_fixture CbcOnly",
+            params,
+            &ir,
+            &fixed_groups,
+            &sol.base_values,
+            sol.objective,
+            outcome.stats.best_bound,
+        );
+
+        let compiled = CompiledEvaluator::from_model(&ir);
+        let mut scratch = compiled.new_scratch();
+        let by_tag = compiled
+            .eval_objective_by_tag(&sol.base_values, &mut scratch)
+            .expect("eval_objective_by_tag must succeed on optimal fixture");
+        let tag_sum: f64 = by_tag.values().sum();
+        assert!(
+            (tag_sum - sol.objective).abs() < 1e-6,
+            "{fixture_name}: eval_objective_by_tag sum ({tag_sum}) != objective ({})",
+            sol.objective
+        );
+
+        println!(
+            "  [telemetry fixture {fixture_name}] status={:?} obj={:.1} dual={dual_bound:.1} ilp={}x{} logs={num_logs}",
+            outcome.status,
+            sol.objective,
+            final_tel.ilp_cols.unwrap(),
+            final_tel.ilp_rows.unwrap(),
+        );
+    }
+
+    // Subcase 2: Hogwarts in HybridCooperative (3 threads = 2 heuristic + 1 CBC) with live logs.
+    {
+        let inner = load_hogwarts();
+        let params = &inner.params;
+        let solve_cfg = SolveConfig::default().sanitize(params);
+        let fixed_groups = solve_cfg.fixed_group_lists(params, &inner.colloscope);
+        let ir = solve_cfg
+            .build_ir(&inner, &mut |_| {})
+            .expect("Hogwarts build_ir succeeds");
+
+        let mut cfg = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            total_threads: Some(3),
+            cbc_warm_start_wait_ms: 1_500,
+            cbc_live_injection: true,
+            cbc_disable_logging: false,
+            ..Default::default()
+        };
+        cfg.heuristic.stop_on_first_solution = false;
+        cfg.heuristic.time_limit_ms = Some(5_000);
+
+        let mut events = Vec::new();
+        let outcome = solve_configured_ir_cooperative_with_telemetry(
+            params,
+            &ir,
+            &EngineExe::Current,
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("Hogwarts HybridCooperative telemetry solve must succeed");
+
+        assert!(
+            matches!(outcome.status, SolveStatus::Stopped | SolveStatus::Optimal),
+            "Hogwarts hybrid expected Stopped or Optimal, got {:?}",
+            outcome.status
+        );
+        assert!(
+            outcome.stats.first_solution_ms.is_some(),
+            "Hogwarts hybrid must record first_solution_ms"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
+            ),
+            "Hogwarts hybrid: Finished must be strictly the last event"
+        );
+
+        let solver_events: Vec<IrSolverEvent> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::Solver(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_event_stream_invariants("telemetry_hogwarts hybrid 5s", &solver_events, &outcome);
+
+        let mut snapshot_workers_with_stats = HashSet::new();
+        for ev in &solver_events {
+            if let IrSolverEvent::Snapshot(snap) = ev {
+                let wid = snap
+                    .worker_id
+                    .expect("Hogwarts 2-worker hybrid snapshot must carry worker_id");
+                assert!(wid < 2, "unexpected heuristic worker_id {wid}");
+                assert!(
+                    snap.worker_stats.is_some(),
+                    "Hogwarts 2-worker hybrid snapshot must carry worker_stats"
+                );
+                assert!(snap.stats.nodes >= snap.local_stats().nodes);
+                snapshot_workers_with_stats.insert(wid);
+            }
+        }
+        assert!(
+            snapshot_workers_with_stats.contains(&0) && snapshot_workers_with_stats.contains(&1),
+            "expected snapshots with worker_stats from both workers 0 and 1, got {snapshot_workers_with_stats:?}"
+        );
+
+        let statuses: Vec<CbcTelemetry> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let phases = dedup_phases(&statuses);
+        assert_eq!(
+            phases,
+            vec![
+                CbcPhase::WaitingWarmStart,
+                CbcPhase::LoweringIlp,
+                CbcPhase::Starting,
+                CbcPhase::Running,
+                CbcPhase::Done,
+            ],
+            "Hogwarts hybrid: unexpected CBC phase sequence: {phases:?}"
+        );
+
+        let final_tel = statuses
+            .last()
+            .expect("Hogwarts hybrid must emit terminal CbcStatus");
+        assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
+        assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
+        assert!(
+            final_tel.warm_start_sent,
+            "Hogwarts hybrid expected warm_start_sent == true, got {final_tel:?}"
+        );
+
+        let sol = outcome
+            .best_solution
+            .as_ref()
+            .expect("Hogwarts hybrid must carry best_solution");
+        // Verify every reported CoinCBC dual bound is finite, non-sentinel, and a valid lower bound.
+        // In unoptimized debug builds CoinCBC may still be in presolve/root LP at t = 5s (`None`),
+        // whereas if Optimal is proven or a bound is published it must satisfy `dual_bound <= obj`.
+        for st in &statuses {
+            if let Some(b) = st.dual_bound {
+                assert!(
+                    b.is_finite() && b.abs() < 1e30,
+                    "Hogwarts hybrid dual_bound must be finite and non-sentinel, got {b}"
+                );
+                assert!(
+                    b <= sol.objective + 1e-6,
+                    "Hogwarts hybrid dual_bound ({b}) > best objective ({})",
+                    sol.objective
+                );
+            }
+        }
+        if outcome.status == SolveStatus::Optimal {
+            let b = final_tel
+                .dual_bound
+                .expect("Hogwarts hybrid Optimal must report a valid CoinCBC dual_bound");
+            assert!(
+                (b - sol.objective).abs() < 1e-4,
+                "Hogwarts hybrid Optimal dual_bound ({b}) != objective ({})",
+                sol.objective
+            );
+        }
+
+        let num_logs = assert_normalized_non_empty_cbc_logs("hogwarts hybrid 5s", &events);
+
+        verify_colloscope_solution(
+            "telemetry_hogwarts hybrid 5s",
+            params,
+            &ir,
+            &fixed_groups,
+            &sol.base_values,
+            sol.objective,
+            outcome.stats.best_bound,
+        );
+
+        let compiled = CompiledEvaluator::from_model(&ir);
+        let mut scratch = compiled.new_scratch();
+        let by_tag = compiled
+            .eval_objective_by_tag(&sol.base_values, &mut scratch)
+            .expect("eval_objective_by_tag must succeed on hogwarts");
+        assert!(
+            !by_tag.is_empty(),
+            "Hogwarts eval_objective_by_tag must be non-empty"
+        );
+        let tag_sum: f64 = by_tag.values().sum();
+        assert!(
+            (tag_sum - sol.objective).abs() < 1e-6,
+            "Hogwarts eval_objective_by_tag sum ({tag_sum}) != objective ({})",
+            sol.objective
+        );
+
+        println!(
+            "  [telemetry hogwarts hybrid 5s] status={:?} obj={:.1} dual={:?} t_1st={:?}ms warm_start={} ilp={}x{} logs={num_logs}",
+            outcome.status,
+            sol.objective,
+            final_tel.dual_bound,
+            outcome.stats.first_solution_ms,
+            final_tel.warm_start_sent,
+            final_tel.ilp_cols.unwrap(),
+            final_tel.ilp_rows.unwrap(),
         );
     }
 }
