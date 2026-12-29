@@ -7,10 +7,10 @@
 //!     bounded monotone primal & dual time series (preserving exact `t_1st` and the
 //!     recent tail under decimation), sentinel/NaN/Inf filtering, and $O(\log N)$
 //!     step-function evaluation.
-//!   - [`ChartViewport`], [`compute_viewport`]: X axis always starting at `t = 0` so
-//!     `[0, t_1st]` remains visible; Y axis supporting [`ScaleMode::Global`] and
-//!     [`ScaleMode::Local`] (recent active half-window with initial spike clipping);
-//!     Cairo 24.8 coordinate clamping.
+//!   - [`ChartViewport`], [`compute_viewport`]: [`ScaleMode::Global`] shows the full
+//!     history `[0, t_now]` (keeping `[0, t_1st]` visible), while [`ScaleMode::Local`]
+//!     shows a sliding window of the last [`LOCAL_WINDOW_MS`] (5 minutes) with Y
+//!     auto-scaled strictly to values visible inside that window.
 //!   - [`compute_nice_ticks`], [`compute_time_ticks`], [`format_time_label`],
 //!     [`format_score_fr`], [`format_axis_score`], [`format_chart_tooltip`].
 //!   - [`ChartColorScheme`]: Adwaita light/dark palette derived from
@@ -50,6 +50,9 @@ pub const IMPROVEMENT_EPS: f64 = 1e-9;
 /// Minimum horizontal axis span in milliseconds so `t = 0` is never degenerate.
 pub const MIN_X_SPAN_MS: u64 = 1_000;
 
+/// Sliding time-window duration in milliseconds for [`ScaleMode::Local`] (5 minutes).
+pub const LOCAL_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
 /// Plot area margins (in logical pixels).
 pub const MARGIN_LEFT: f64 = 62.0;
 pub const MARGIN_RIGHT: f64 = 14.0;
@@ -76,14 +79,14 @@ fn sanitize_zero(v: f64) -> f64 {
 // Pure model & bounded monotone time series (100 % headless-testable)
 // ---------------------------------------------------------------------------
 
-/// Vertical axis auto-scaling strategy for [`ConvergenceChart`].
+/// Axis auto-scaling and time-window strategy for [`ConvergenceChart`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScaleMode {
-    /// Y axis auto-scaled across all points since `t = 0`.
+    /// Full timeline `[0, t_now]` with Y auto-scaled across all points since `t = 0`.
     #[default]
     Global,
-    /// Y axis auto-scaled to the active recent improvement window so late fine-grained
-    /// improvements are not crushed by the initial high-score spike.
+    /// Sliding time window of the last [`LOCAL_WINDOW_MS`] (5 minutes) with Y auto-scaled
+    /// strictly to values visible inside that window.
     Local,
 }
 
@@ -334,10 +337,10 @@ pub struct ChartViewport {
     pub plot_y: f64,
     pub plot_w: f64,
     pub plot_h: f64,
+    pub x_min_ms: u64,
     pub x_max_ms: u64,
     pub y_lo: f64,
     pub y_hi: f64,
-    pub has_clipped_high: bool,
 }
 
 impl ChartViewport {
@@ -350,19 +353,21 @@ impl ChartViewport {
             && y <= self.plot_y + self.plot_h
     }
 
-    /// Map a timestamp `t_ms` in `[0, x_max_ms]` to an X pixel coordinate inside the plot.
+    /// Map a timestamp `t_ms` in `[x_min_ms, x_max_ms]` to an X pixel coordinate inside the plot.
     #[inline]
     pub fn time_to_x(&self, t_ms: u64) -> f64 {
-        let denom = self.x_max_ms.max(1) as f64;
-        let frac = (t_ms as f64 / denom).clamp(0.0, 1.0);
+        let span = self.x_max_ms.saturating_sub(self.x_min_ms).max(1) as f64;
+        let rel = t_ms.saturating_sub(self.x_min_ms) as f64;
+        let frac = (rel / span).clamp(0.0, 1.0);
         self.plot_x + frac * self.plot_w
     }
 
-    /// Map an X pixel coordinate to a timestamp in `[0, x_max_ms]`.
+    /// Map an X pixel coordinate to a timestamp in `[x_min_ms, x_max_ms]`.
     #[inline]
     pub fn x_to_time_ms(&self, x: f64) -> u64 {
+        let span = self.x_max_ms.saturating_sub(self.x_min_ms) as f64;
         let frac = ((x - self.plot_x) / self.plot_w.max(1e-9)).clamp(0.0, 1.0);
-        (frac * self.x_max_ms as f64).round() as u64
+        self.x_min_ms.saturating_add((frac * span).round() as u64)
     }
 
     /// Map an objective/bound value to an unclamped Y pixel coordinate (higher values at top).
@@ -418,6 +423,10 @@ pub fn compute_viewport(
         .max(series.dual.last().map(|p| p.t_ms).unwrap_or(0));
     let effective_elapsed = series.elapsed_ms.max(max_point_t);
     let x_max_ms = effective_elapsed.max(MIN_X_SPAN_MS);
+    let x_min_ms = match scale_mode {
+        ScaleMode::Global => 0,
+        ScaleMode::Local => x_max_ms.saturating_sub(LOCAL_WINDOW_MS),
+    };
 
     if series.is_empty() {
         return Some(ChartViewport {
@@ -427,10 +436,10 @@ pub fn compute_viewport(
             plot_y,
             plot_w,
             plot_h,
+            x_min_ms,
             x_max_ms,
             y_lo: 0.0,
             y_hi: 100.0,
-            has_clipped_high: false,
         });
     }
 
@@ -457,36 +466,21 @@ pub fn compute_viewport(
             }
         }
         ScaleMode::Local => {
-            let first_t = match (series.primal.first(), series.dual.first()) {
-                (Some(p), Some(d)) => p.t_ms.min(d.t_ms),
-                (Some(p), None) => p.t_ms,
-                (None, Some(d)) => d.t_ms,
-                (None, None) => 0,
-            };
-            let t_window_start =
-                first_t.saturating_add(effective_elapsed.saturating_sub(first_t) / 2);
-
-            if let Some(v) = ConvergenceSeries::value_at(&series.primal, t_window_start) {
+            if let Some(v) = ConvergenceSeries::value_at(&series.primal, x_min_ms) {
                 include_val(v);
             }
-            if let Some(v) = ConvergenceSeries::value_at(&series.dual, t_window_start) {
+            if let Some(v) = ConvergenceSeries::value_at(&series.dual, x_min_ms) {
                 include_val(v);
             }
             for p in &series.primal {
-                if p.t_ms >= t_window_start {
+                if p.t_ms >= x_min_ms && p.t_ms <= x_max_ms {
                     include_val(p.value);
                 }
             }
             for d in &series.dual {
-                if d.t_ms >= t_window_start {
+                if d.t_ms >= x_min_ms && d.t_ms <= x_max_ms {
                     include_val(d.value);
                 }
-            }
-            if let Some(last) = series.primal.last() {
-                include_val(last.value);
-            }
-            if let Some(last) = series.dual.last() {
-                include_val(last.value);
             }
         }
     }
@@ -499,10 +493,10 @@ pub fn compute_viewport(
             plot_y,
             plot_w,
             plot_h,
+            x_min_ms,
             x_max_ms,
             y_lo: 0.0,
             y_hi: 100.0,
-            has_clipped_high: false,
         });
     }
 
@@ -544,19 +538,6 @@ pub fn compute_viewport(
     let y_lo = sanitize_zero(y_lo);
     let y_hi = sanitize_zero(y_hi);
 
-    let has_clipped_high = match scale_mode {
-        ScaleMode::Global => false,
-        ScaleMode::Local => {
-            let max_all = series
-                .primal
-                .iter()
-                .chain(series.dual.iter())
-                .map(|p| p.value)
-                .fold(f64::NEG_INFINITY, f64::max);
-            max_all.is_finite() && max_all > y_hi + IMPROVEMENT_EPS
-        }
-    };
-
     Some(ChartViewport {
         width,
         height,
@@ -564,10 +545,10 @@ pub fn compute_viewport(
         plot_y,
         plot_w,
         plot_h,
+        x_min_ms,
         x_max_ms,
         y_lo,
         y_hi,
-        has_clipped_high,
     })
 }
 
@@ -582,12 +563,12 @@ struct GapSegment {
 }
 
 /// Two-pointer $O(|P| + |D|)$ decomposition of the region between primal and dual step curves
-/// over their shared time domain `[max(primal[0].t, dual[0].t), t_end]`.
-fn compute_gap_segments(series: &ConvergenceSeries, t_end: u64) -> Vec<GapSegment> {
+/// over their shared visible time domain `[max(primal[0].t, dual[0].t, t_min), t_end]`.
+fn compute_gap_segments(series: &ConvergenceSeries, t_min: u64, t_end: u64) -> Vec<GapSegment> {
     let (Some(first_p), Some(first_d)) = (series.primal.first(), series.dual.first()) else {
         return Vec::new();
     };
-    let t_start = first_p.t_ms.max(first_d.t_ms);
+    let t_start = first_p.t_ms.max(first_d.t_ms).max(t_min);
     if t_end <= t_start {
         return Vec::new();
     }
@@ -696,14 +677,15 @@ pub fn compute_nice_ticks(lo: f64, hi: f64, target_count: usize) -> Vec<f64> {
     ticks
 }
 
-/// Compute clean time tick timestamps in `[0, max_ms]` using a human-friendly ladder
+/// Compute clean time tick timestamps in `[min_ms, max_ms]` using a human-friendly ladder
 /// from `500 ms` up to hourly multiples.
-pub fn compute_time_ticks(max_ms: u64, target_count: usize) -> Vec<u64> {
-    if max_ms == 0 {
-        return vec![0];
+pub fn compute_time_ticks(min_ms: u64, max_ms: u64, target_count: usize) -> Vec<u64> {
+    if max_ms <= min_ms {
+        return vec![min_ms];
     }
+    let span_ms = max_ms - min_ms;
     let target = target_count.clamp(2, 12);
-    let desired = max_ms as f64 / (target.saturating_sub(1).max(1) as f64);
+    let desired = span_ms as f64 / (target.saturating_sub(1).max(1) as f64);
 
     let step = TIME_LADDER_MS
         .iter()
@@ -714,8 +696,9 @@ pub fn compute_time_ticks(max_ms: u64, target_count: usize) -> Vec<u64> {
             hours.saturating_mul(3_600_000)
         });
 
+    let first_k = min_ms.div_ceil(step);
+    let mut t = first_k.saturating_mul(step);
     let mut ticks = Vec::with_capacity(target + 2);
-    let mut t = 0u64;
     for _ in 0..32 {
         if t > max_ms {
             break;
@@ -725,6 +708,9 @@ pub fn compute_time_ticks(max_ms: u64, target_count: usize) -> Vec<u64> {
             Some(next) if next > t => t = next,
             _ => break,
         }
+    }
+    if ticks.is_empty() {
+        ticks.push(min_ms);
     }
     ticks
 }
@@ -978,8 +964,6 @@ pub struct ChartColorScheme {
     pub optimal_stroke: gdk::RGBA,
     pub optimal_badge_bg: gdk::RGBA,
     pub optimal_badge_fg: gdk::RGBA,
-    pub clipped_badge_bg: gdk::RGBA,
-    pub clipped_badge_fg: gdk::RGBA,
     pub crosshair: gdk::RGBA,
 }
 
@@ -1007,8 +991,6 @@ impl ChartColorScheme {
                 optimal_stroke: rgba_u8(51, 209, 122, 1.0),
                 optimal_badge_bg: rgba_u8(38, 162, 105, 0.26),
                 optimal_badge_fg: rgba_u8(143, 240, 164, 1.0),
-                clipped_badge_bg: rgba_u8(229, 165, 10, 0.24),
-                clipped_badge_fg: rgba_u8(249, 240, 107, 0.96),
                 crosshair: rgba_u8(255, 255, 255, 0.32),
             }
         } else {
@@ -1028,8 +1010,6 @@ impl ChartColorScheme {
                 optimal_stroke: rgba_u8(38, 162, 105, 1.0),
                 optimal_badge_bg: rgba_u8(38, 162, 105, 0.16),
                 optimal_badge_fg: rgba_u8(22, 114, 72, 1.0),
-                clipped_badge_bg: rgba_u8(229, 165, 10, 0.18),
-                clipped_badge_fg: rgba_u8(152, 92, 0, 1.0),
                 crosshair: rgba_u8(30, 34, 46, 0.32),
             }
         }
@@ -1059,21 +1039,36 @@ impl ChartColorScheme {
 // Cairo vector helpers
 // ---------------------------------------------------------------------------
 
-/// Stroke a step-function curve extended horizontally to `t_end`.
+/// Stroke a step-function curve over `[vp.x_min_ms, t_end]`, extended horizontally to `t_end`.
 fn stroke_step_curve(cr: &cairo::Context, vp: &ChartViewport, points: &[TimePoint], t_end: u64) {
-    let Some(first) = points.first() else {
+    if points.is_empty() || t_end < vp.x_min_ms {
         return;
+    }
+    let idx = points.partition_point(|p| p.t_ms <= vp.x_min_ms);
+    let (mut prev_y, mut last_t, rest) = if idx > 0 {
+        let y = vp.value_to_y_clamped(points[idx - 1].value);
+        cr.move_to(vp.time_to_x(vp.x_min_ms), y);
+        (y, vp.x_min_ms, &points[idx..])
+    } else {
+        let first = points[0];
+        if first.t_ms > t_end {
+            return;
+        }
+        let y = vp.value_to_y_clamped(first.value);
+        cr.move_to(vp.time_to_x(first.t_ms), y);
+        (y, first.t_ms, &points[1..])
     };
-    let mut prev_y = vp.value_to_y_clamped(first.value);
-    cr.move_to(vp.time_to_x(first.t_ms), prev_y);
-    for pt in &points[1..] {
+    for pt in rest {
+        if pt.t_ms > t_end {
+            break;
+        }
         let x = vp.time_to_x(pt.t_ms);
         let y = vp.value_to_y_clamped(pt.value);
         cr.line_to(x, prev_y);
         cr.line_to(x, y);
         prev_y = y;
+        last_t = pt.t_ms;
     }
-    let last_t = points.last().map(|p| p.t_ms).unwrap_or(first.t_ms);
     if t_end > last_t {
         cr.line_to(vp.time_to_x(t_end), prev_y);
     }
@@ -1363,7 +1358,7 @@ impl ConvergenceChart {
         } else {
             compute_nice_ticks(vp.y_lo, vp.y_hi, 5)
         };
-        let x_ticks = compute_time_ticks(vp.x_max_ms, 5);
+        let x_ticks = compute_time_ticks(vp.x_min_ms, vp.x_max_ms, 5);
 
         let primal_color = if series.proven_optimal {
             scheme.optimal_stroke
@@ -1401,18 +1396,6 @@ impl ConvergenceChart {
             (None, None, p_swatch_x, p_text_x)
         };
 
-        let clipped_badge = (!series.is_empty() && vp.has_clipped_high).then(|| {
-            let layout = self.make_text_layout("▲ pic initial hors échelle", &badge_font);
-            let (tw, th) = layout.pixel_size();
-            let pad_x = 7.0;
-            let pad_y = 2.5;
-            let bw = tw as f64 + 2.0 * pad_x;
-            let bh = th as f64 + 2.0 * pad_y;
-            let bx = vp.plot_x + 6.0;
-            let by = vp.plot_y + 6.0;
-            (layout, bx, by, bw, bh, pad_x, pad_y)
-        });
-
         let optimal_badge = (!series.is_empty() && series.proven_optimal).then(|| {
             let layout = self.make_text_layout("Optimal", &badge_font);
             let (tw, th) = layout.pixel_size();
@@ -1421,14 +1404,7 @@ impl ConvergenceChart {
             let bw = tw as f64 + 2.0 * pad_x;
             let bh = th as f64 + 2.0 * pad_y;
             let bx = (vp.plot_x + vp.plot_w - bw - 6.0).max(vp.plot_x + 6.0);
-            let by = match &clipped_badge {
-                Some((_, clip_bx, clip_by, clip_bw, clip_bh, _, _))
-                    if bx < clip_bx + clip_bw + 6.0 =>
-                {
-                    clip_by + clip_bh + 4.0
-                }
-                _ => vp.plot_y + 6.0,
-            };
+            let by = vp.plot_y + 6.0;
             (layout, bx, by, bw, bh, pad_x, pad_y)
         });
 
@@ -1456,7 +1432,7 @@ impl ConvergenceChart {
                 }
             }
             for &t_ms in &x_ticks {
-                if t_ms == 0 {
+                if t_ms <= vp.x_min_ms {
                     continue;
                 }
                 let x = vp.time_to_x(t_ms).round() + 0.5;
@@ -1478,9 +1454,9 @@ impl ConvergenceChart {
                     .max(series.primal.last().map(|p| p.t_ms).unwrap_or(0))
                     .max(series.dual.last().map(|d| d.t_ms).unwrap_or(0));
 
-                // Wait zone [0, t_1st] shading + diagonal hatching + marker
+                // Wait zone [0, t_1st] shading + diagonal hatching + marker (when visible)
                 let wait_end_ms = series.first_solution_ms.unwrap_or(t_end_all);
-                if wait_end_ms > 0 {
+                if wait_end_ms > vp.x_min_ms {
                     let x_end = vp.time_to_x(wait_end_ms);
                     let wait_w = (x_end - vp.plot_x).max(0.0);
                     if wait_w > 0.5 {
@@ -1504,7 +1480,10 @@ impl ConvergenceChart {
                         let _ = cr.restore();
                     }
 
-                    if series.first_solution_ms.is_some() {
+                    if series
+                        .first_solution_ms
+                        .is_some_and(|t| t >= vp.x_min_ms && t <= vp.x_max_ms)
+                    {
                         let mx = x_end.round() + 0.5;
                         set_rgba(&cr, scheme.first_sol_marker);
                         cr.set_line_width(1.0);
@@ -1517,7 +1496,7 @@ impl ConvergenceChart {
                 }
 
                 // Non-self-intersecting primal–dual gap fill polygon
-                let gap_segments = compute_gap_segments(&series, t_end_all);
+                let gap_segments = compute_gap_segments(&series, vp.x_min_ms, t_end_all);
                 if !gap_segments.is_empty() {
                     set_rgba(&cr, scheme.gap_fill);
                     let first_seg = gap_segments[0];
@@ -1550,6 +1529,7 @@ impl ConvergenceChart {
                     if series.dual.len() == 1
                         && let Some(only) = series.dual.last()
                         && t_end_all <= only.t_ms
+                        && only.t_ms >= vp.x_min_ms
                     {
                         let dy = vp.value_to_y(only.value);
                         if dy >= vp.plot_y - 4.0 && dy <= vp.plot_y + vp.plot_h + 4.0 {
@@ -1565,7 +1545,9 @@ impl ConvergenceChart {
                     cr.set_line_join(cairo::LineJoin::Miter);
                     stroke_step_curve(&cr, &vp, &series.primal, t_end_all);
 
-                    if let Some(first) = series.primal.first() {
+                    if let Some(first) = series.primal.first()
+                        && first.t_ms >= vp.x_min_ms
+                    {
                         let fy = vp.value_to_y(first.value);
                         if fy >= vp.plot_y - 4.0 && fy <= vp.plot_y + vp.plot_h + 4.0 {
                             fill_dot(&cr, vp.time_to_x(first.t_ms), fy, 3.0, primal_color);
@@ -1607,12 +1589,7 @@ impl ConvergenceChart {
                     }
                 }
 
-                // Badge pill backgrounds (drawn clipped inside plot area)
-                if let Some((_, bx, by, bw, bh, _, _)) = &clipped_badge {
-                    set_rgba(&cr, scheme.clipped_badge_bg);
-                    rounded_rect_path(&cr, *bx, *by, *bw, *bh, 4.0);
-                    let _ = cr.fill();
-                }
+                // Optimal badge pill background (drawn clipped inside plot area)
                 if let Some((_, bx, by, bw, bh, _, _)) = &optimal_badge {
                     set_rgba(&cr, scheme.optimal_badge_bg);
                     rounded_rect_path(&cr, *bx, *by, *bw, *bh, 4.0);
@@ -1721,32 +1698,21 @@ impl ConvergenceChart {
             snapshot.restore();
         }
 
-        // Clipped initial spike & Optimal badges (clipped to plot rect like their pill backgrounds)
-        if clipped_badge.is_some() || optimal_badge.is_some() {
+        // Optimal badge (clipped to plot rect like its pill background)
+        if let Some((layout, bx, by, _, _, pad_x, pad_y)) = optimal_badge {
             snapshot.push_clip(&graphene::Rect::new(
                 vp.plot_x as f32,
                 vp.plot_y as f32,
                 vp.plot_w as f32,
                 vp.plot_h as f32,
             ));
-            if let Some((layout, bx, by, _, _, pad_x, pad_y)) = clipped_badge {
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(
-                    (bx + pad_x) as f32,
-                    (by + pad_y) as f32,
-                ));
-                snapshot.append_layout(&layout, &scheme.clipped_badge_fg);
-                snapshot.restore();
-            }
-            if let Some((layout, bx, by, _, _, pad_x, pad_y)) = optimal_badge {
-                snapshot.save();
-                snapshot.translate(&graphene::Point::new(
-                    (bx + pad_x) as f32,
-                    (by + pad_y) as f32,
-                ));
-                snapshot.append_layout(&layout, &scheme.optimal_badge_fg);
-                snapshot.restore();
-            }
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(
+                (bx + pad_x) as f32,
+                (by + pad_y) as f32,
+            ));
+            snapshot.append_layout(&layout, &scheme.optimal_badge_fg);
+            snapshot.restore();
             snapshot.pop();
         }
 
@@ -1795,16 +1761,16 @@ mod tests {
         // Empty at t = 0 -> X axis spans [0, MIN_X_SPAN_MS].
         let vp0 =
             compute_viewport(420.0, 230.0, &s, ScaleMode::Global).expect("valid viewport at t=0");
+        assert_eq!(vp0.x_min_ms, 0);
         assert_eq!(vp0.x_max_ms, MIN_X_SPAN_MS);
-        assert!(!vp0.has_clipped_high);
         assert!(vp0.y_hi > vp0.y_lo);
 
-        // Empty at t = 5_000 ms -> X axis spans [0, 5_000].
+        // Empty at t = 5_000 ms (< LOCAL_WINDOW_MS) -> X axis spans [0, 5_000].
         s.set_elapsed_ms(5_000);
         let vp5 =
             compute_viewport(420.0, 230.0, &s, ScaleMode::Local).expect("valid viewport at t=5s");
+        assert_eq!(vp5.x_min_ms, 0);
         assert_eq!(vp5.x_max_ms, 5_000);
-        assert!(!vp5.has_clipped_high);
 
         // Tooltip outside plot returns None.
         assert!(format_chart_tooltip(&vp5, &s, 2.0, 2.0).is_none());
@@ -1834,11 +1800,11 @@ mod tests {
         assert_eq!(ConvergenceSeries::value_at(&s.primal, 9_000), Some(4_250.0));
 
         let vp = compute_viewport(420.0, 230.0, &s, ScaleMode::Global).unwrap();
+        assert_eq!(vp.x_min_ms, 0);
         assert_eq!(vp.x_max_ms, 9_000);
         // Zero-span guard ensures non-degenerate vertical span around 4_250.0.
         assert!(vp.y_lo < 4_250.0 && vp.y_hi > 4_250.0);
         assert!((vp.y_hi - vp.y_lo) >= 2.0);
-        assert!(!vp.has_clipped_high);
 
         // Coordinate round-trip inside plot.
         let x1200 = vp.time_to_x(1_200);
@@ -1995,49 +1961,60 @@ mod tests {
     }
 
     #[test]
-    fn global_vs_local_scale_with_initial_spike() {
+    fn global_vs_local_sliding_window_with_initial_spike() {
         let mut s = ConvergenceSeries::new();
+        // Early high-score spike well before the 5-minute sliding window.
         s.push_primal(200, 35_000.0);
-        s.push_primal(1_000, 4_000.0);
-        s.push_primal(6_000, 3_850.0);
-        s.push_primal(9_000, 3_790.0);
-        s.push_dual(2_000, 3_500.0);
-        s.push_dual(7_000, 3_620.0);
-        s.set_elapsed_ms(10_000);
+        s.push_primal(10_000, 4_000.0);
+        // Improvements inside the last 5 minutes ([300_000, 600_000]).
+        s.push_primal(360_000, 3_850.0);
+        s.push_primal(540_000, 3_790.0);
+        s.push_dual(120_000, 3_500.0);
+        s.push_dual(420_000, 3_620.0);
+        s.set_elapsed_ms(600_000);
 
         let vp_global = compute_viewport(420.0, 230.0, &s, ScaleMode::Global).unwrap();
         let vp_local = compute_viewport(420.0, 230.0, &s, ScaleMode::Local).unwrap();
 
-        // Both keep the exact same X axis starting at t = 0.
-        assert_eq!(vp_global.x_max_ms, 10_000);
-        assert_eq!(vp_local.x_max_ms, 10_000);
-
-        // Global encompasses the full 35_000 spike with no clipping.
-        assert!(!vp_global.has_clipped_high);
+        // Global starts at t = 0 and encompasses the full 35_000 initial spike.
+        assert_eq!(vp_global.x_min_ms, 0);
+        assert_eq!(vp_global.x_max_ms, 600_000);
         assert!(vp_global.y_hi >= 35_000.0);
         assert!(vp_global.y_lo <= 3_500.0);
 
-        // Local zooms tightly around [3_500 .. 4_000] and flags the clipped spike.
-        assert!(vp_local.has_clipped_high);
+        // Local slides X to [300_000, 600_000] and auto-scales Y strictly to visible values
+        // (primal active at 300_000 is 4_000, dual active at 300_000 is 3_500, plus 3_850/3_790/3_620).
+        assert_eq!(vp_local.x_min_ms, 600_000 - LOCAL_WINDOW_MS);
+        assert_eq!(vp_local.x_max_ms, 600_000);
         assert!(vp_local.y_lo <= 3_500.0 && vp_local.y_lo >= 3_300.0);
         assert!(vp_local.y_hi >= 4_000.0 && vp_local.y_hi <= 4_200.0);
 
-        // Clamped Y coordinate stays safely inside Cairo's 24.8 fixed-point bounds even for huge spikes.
+        // Coordinate round-trip works over the sliding window.
+        let x450 = vp_local.time_to_x(450_000);
+        assert!((x450 - (vp_local.plot_x + vp_local.plot_w * 0.5)).abs() < 1e-6);
+        assert!((vp_local.x_to_time_ms(x450) as i64 - 450_000).abs() <= 1);
+
+        // Clamped Y coordinate stays safely inside Cairo's 24.8 fixed-point bounds.
         let extreme_y = vp_local.value_to_y_clamped(1e12);
         assert!(extreme_y.is_finite());
         assert!(extreme_y >= vp_local.plot_y - CAIRO_COORD_CLAMP_PAD - 1e-6);
         assert!(extreme_y <= vp_local.plot_y + vp_local.plot_h + CAIRO_COORD_CLAMP_PAD + 1e-6);
 
-        // Gap segments are time-ordered and satisfy upper >= lower everywhere.
-        let segs = compute_gap_segments(&s, 10_000);
-        assert!(!segs.is_empty());
-        assert_eq!(segs.first().unwrap().t0, 2_000);
-        assert_eq!(segs.last().unwrap().t1, 10_000);
-        for seg in &segs {
+        // Gap segments clipped to the local window start at x_min_ms and satisfy upper >= lower.
+        let segs_global = compute_gap_segments(&s, 0, 600_000);
+        assert!(!segs_global.is_empty());
+        assert_eq!(segs_global.first().unwrap().t0, 120_000);
+        assert_eq!(segs_global.last().unwrap().t1, 600_000);
+
+        let segs_local = compute_gap_segments(&s, vp_local.x_min_ms, 600_000);
+        assert!(!segs_local.is_empty());
+        assert_eq!(segs_local.first().unwrap().t0, vp_local.x_min_ms);
+        assert_eq!(segs_local.last().unwrap().t1, 600_000);
+        for seg in &segs_local {
             assert!(seg.t0 < seg.t1);
             assert!(seg.upper >= seg.lower);
         }
-        for pair in segs.windows(2) {
+        for pair in segs_local.windows(2) {
             assert_eq!(pair[0].t1, pair[1].t0);
         }
     }
@@ -2054,7 +2031,7 @@ mod tests {
         assert_eq!(s_dual.first_solution_ms, None);
         let vp_dual = compute_viewport(420.0, 230.0, &s_dual, ScaleMode::Global).unwrap();
         assert!(vp_dual.y_lo <= 1_200.0 && vp_dual.y_hi >= 1_450.0);
-        assert!(compute_gap_segments(&s_dual, 3_000).is_empty());
+        assert!(compute_gap_segments(&s_dual, 0, 3_000).is_empty());
 
         let tip = format_chart_tooltip(
             &vp_dual,
@@ -2157,13 +2134,15 @@ mod tests {
         assert!(compute_nice_ticks(10.0, 5.0, 5).is_empty());
         assert!(compute_nice_ticks(f64::NAN, 10.0, 5).is_empty());
 
-        // Time ticks ladder from sub-second up to multi-hour runs.
-        assert_eq!(compute_time_ticks(0, 5), vec![0]);
-        assert_eq!(compute_time_ticks(1_000, 5), vec![0, 500, 1_000]);
-        let t60 = compute_time_ticks(60_000, 5);
+        // Time ticks ladder from sub-second up to multi-hour runs, including sliding windows.
+        assert_eq!(compute_time_ticks(0, 0, 5), vec![0]);
+        assert_eq!(compute_time_ticks(0, 1_000, 5), vec![0, 500, 1_000]);
+        let t60 = compute_time_ticks(0, 60_000, 5);
         assert_eq!(t60.first(), Some(&0));
         assert_eq!(t60.last(), Some(&60_000));
-        let t_hours = compute_time_ticks(20 * 3_600_000, 5);
+        let t_slide = compute_time_ticks(150_000, 450_000, 5);
+        assert_eq!(t_slide, vec![180_000, 240_000, 300_000, 360_000, 420_000]);
+        let t_hours = compute_time_ticks(0, 20 * 3_600_000, 5);
         assert_eq!(t_hours.first(), Some(&0));
         assert!(t_hours.len() >= 2 && t_hours.len() <= 10);
         assert!(t_hours.iter().all(|&t| t % 3_600_000 == 0));
@@ -2286,8 +2265,6 @@ mod tests {
                 scheme.optimal_stroke,
                 scheme.optimal_badge_bg,
                 scheme.optimal_badge_fg,
-                scheme.clipped_badge_bg,
-                scheme.clipped_badge_fg,
                 scheme.crosshair,
             ] {
                 check_rgba(c);

@@ -10,7 +10,7 @@ use adw::prelude::{AdwDialogExt, AlertDialogExt, AlertDialogExtManual};
 use gtk::glib;
 use gtk::pango;
 use gtk::prelude::{
-    BoxExt, ButtonExt, GridExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt,
+    BoxExt, ButtonExt, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
@@ -506,7 +506,6 @@ pub enum DialogInput {
     SetScaleMode(ScaleMode),
     SelectTab(String),
     ActiveTabChanged(String),
-    IgnoreOrRefresh,
     Close,
 }
 
@@ -987,16 +986,6 @@ impl Component for Dialog {
                         },
                         connect_clicked => DialogInput::ImportRequest,
                     },
-
-                    pack_end = &gtk::Button {
-                        set_label: "Arrêter",
-                        set_tooltip_text: Some(
-                            "Arrêter la recherche en conservant la meilleure solution trouvée",
-                        ),
-                        #[watch]
-                        set_visible: model.is_running(),
-                        connect_clicked => DialogInput::StopSolve,
-                    },
                 },
 
                 #[wrap(Some)]
@@ -1316,6 +1305,17 @@ impl Component for Dialog {
                         },
                     },
                 },
+
+                gtk::Button {
+                    set_icon_name: "media-playback-stop-symbolic",
+                    set_tooltip_text: Some("Arrêter la recherche"),
+                    add_css_class: "circular",
+                    set_valign: gtk::Align::Center,
+                    set_margin_end: 10,
+                    #[watch]
+                    set_visible: model.is_running(),
+                    connect_clicked => DialogInput::StopSolve,
+                },
             },
 
             // 2. Central two-column area: Left (Minimap + Score breakdown), Right (ConvergenceChart).
@@ -1333,14 +1333,17 @@ impl Component for Dialog {
                     set_hexpand: true,
                     set_vexpand: true,
 
+                    #[name(left_pane_header)]
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 8,
+                        set_valign: gtk::Align::Center,
 
                         gtk::Label {
                             add_css_class: "heading",
                             add_css_class: "numeric",
                             set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
                             set_xalign: 0.0,
                             set_hexpand: true,
                             set_ellipsize: pango::EllipsizeMode::End,
@@ -1397,6 +1400,7 @@ impl Component for Dialog {
                     set_hexpand: true,
                     set_vexpand: true,
 
+                    #[name(right_pane_header)]
                     gtk::Box {
                         set_orientation: gtk::Orientation::Horizontal,
                         set_spacing: 8,
@@ -1405,56 +1409,31 @@ impl Component for Dialog {
                         gtk::Label {
                             add_css_class: "heading",
                             set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
                             set_hexpand: true,
                             set_label: "Convergence",
                         },
 
-                        gtk::Box {
-                            set_spacing: 0,
-                            add_css_class: "linked",
+                        #[name(local_scale_check)]
+                        gtk::CheckButton {
+                            set_label: Some("Échelle locale (5 min)"),
+                            set_tooltip_text: Some(
+                                "Afficher une fenêtre glissante sur les 5 dernières minutes",
+                            ),
                             set_valign: gtk::Align::Center,
-
-                            #[name(global_scale_toggle)]
-                            gtk::ToggleButton {
-                                set_label: "Échelle globale",
-                                set_tooltip_text: Some(
-                                    "Afficher l'ensemble des scores depuis t = 0",
-                                ),
-                                #[track(
-                                    global_scale_toggle.is_active()
-                                        != (model.scale_mode == ScaleMode::Global)
-                                )]
-                                #[block_signal(global_scale_toggled)]
-                                set_active: model.scale_mode == ScaleMode::Global,
-                                connect_toggled[sender] => move |btn| {
-                                    sender.input(if btn.is_active() {
-                                        DialogInput::SetScaleMode(ScaleMode::Global)
-                                    } else {
-                                        DialogInput::IgnoreOrRefresh
-                                    });
-                                } @global_scale_toggled,
-                            },
-
-                            #[name(local_scale_toggle)]
-                            gtk::ToggleButton {
-                                set_label: "Échelle locale",
-                                set_tooltip_text: Some(
-                                    "Zoomer verticalement sur les améliorations récentes",
-                                ),
-                                #[track(
-                                    local_scale_toggle.is_active()
-                                        != (model.scale_mode == ScaleMode::Local)
-                                )]
-                                #[block_signal(local_scale_toggled)]
-                                set_active: model.scale_mode == ScaleMode::Local,
-                                connect_toggled[sender] => move |btn| {
-                                    sender.input(if btn.is_active() {
-                                        DialogInput::SetScaleMode(ScaleMode::Local)
-                                    } else {
-                                        DialogInput::IgnoreOrRefresh
-                                    });
-                                } @local_scale_toggled,
-                            },
+                            #[track(
+                                local_scale_check.is_active()
+                                    != (model.scale_mode == ScaleMode::Local)
+                            )]
+                            #[block_signal(local_scale_toggled)]
+                            set_active: model.scale_mode == ScaleMode::Local,
+                            connect_toggled[sender] => move |btn| {
+                                sender.input(DialogInput::SetScaleMode(if btn.is_active() {
+                                    ScaleMode::Local
+                                } else {
+                                    ScaleMode::Global
+                                }));
+                            } @local_scale_toggled,
                         },
                     },
 
@@ -1561,6 +1540,12 @@ impl Component for Dialog {
         let chart_widget = &model.chart;
         let cards_strip_widget = &model.cards_strip_box;
         let widgets = view_output!();
+
+        // Keep left ("Meilleure solution") and right ("Convergence") column headers
+        // strictly aligned vertically so both cards start at the exact same Y offset.
+        let pane_header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
+        pane_header_size_group.add_widget(&widgets.left_pane_header);
+        pane_header_size_group.add_widget(&widgets.right_pane_header);
 
         model.view_stack.add_titled_with_icon(
             &widgets.dashboard_page,
@@ -1772,7 +1757,6 @@ impl Component for Dialog {
                 self.active_tab = name;
                 self.refresh_active_tab();
             }
-            DialogInput::IgnoreOrRefresh => {}
             DialogInput::Close => {
                 self.run_gen = self.run_gen.wrapping_add(1);
                 self.cancel_active_worker();
@@ -3212,34 +3196,52 @@ mod tests {
 
         let global_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Global)
             .expect("global viewport must compute");
-        assert!(!global_vp.has_clipped_high);
+        assert_eq!(global_vp.x_min_ms, 0);
+        assert_eq!(global_vp.x_max_ms, 7_000);
         assert!(global_vp.y_hi >= 35_000.0);
         assert!(global_vp.y_lo <= 3_400.0);
 
-        let local_vp = compute_viewport(420.0, 220.0, &series, ScaleMode::Local)
+        // Before the 5-minute sliding window elapses, Local covers [0, 7_000].
+        let local_vp_short = compute_viewport(420.0, 220.0, &series, ScaleMode::Local)
             .expect("local viewport must compute");
-        assert!(
-            local_vp.has_clipped_high,
-            "Local scale must clip initial 35 000 spike"
-        );
-        assert!(
-            local_vp.y_hi < 10_000.0,
-            "Local scale y_hi ({}) should frame recent window tightly, not include 35 000",
-            local_vp.y_hi
-        );
-        assert!(local_vp.y_lo <= 3_520.0 && local_vp.y_lo >= 3_000.0);
-        assert_eq!(local_vp.x_max_ms, 7_000);
+        assert_eq!(local_vp_short.x_min_ms, 0);
+        assert_eq!(local_vp_short.x_max_ms, 7_000);
+        assert!(local_vp_short.y_hi >= 35_000.0);
 
-        let mid_y = local_vp.plot_y + local_vp.plot_h * 0.5;
-        let tip_before = format_chart_tooltip(&local_vp, &series, local_vp.time_to_x(100), mid_y)
-            .expect("hover inside plot must return tooltip");
+        // Once elapsed time exceeds LOCAL_WINDOW_MS (5 min), Local slides X and auto-scales Y
+        // strictly to the last 5 minutes without clipping anything inside the plot.
+        let mut long_series = series.clone();
+        long_series.set_elapsed_ms(400_000);
+        let local_vp_long = compute_viewport(420.0, 220.0, &long_series, ScaleMode::Local)
+            .expect("sliding local viewport must compute");
+        assert_eq!(local_vp_long.x_min_ms, 100_000);
+        assert_eq!(local_vp_long.x_max_ms, 400_000);
+        assert!(
+            local_vp_long.y_hi < 4_000.0,
+            "Sliding local scale y_hi ({}) should frame [3_650, 3_700], not include the early 35 000 spike",
+            local_vp_long.y_hi
+        );
+        assert!(local_vp_long.y_lo <= 3_650.0 && local_vp_long.y_lo >= 3_600.0);
+
+        let mid_y = local_vp_short.plot_y + local_vp_short.plot_h * 0.5;
+        let tip_before = format_chart_tooltip(
+            &local_vp_short,
+            &series,
+            local_vp_short.time_to_x(100),
+            mid_y,
+        )
+        .expect("hover inside plot must return tooltip");
         assert!(
             tip_before.contains("Aucune solution"),
             "pre-solution tooltip should state Aucune solution, got: {tip_before}"
         );
-        let tip_running =
-            format_chart_tooltip(&local_vp, &series, local_vp.time_to_x(6_500), mid_y)
-                .expect("hover inside plot must return tooltip");
+        let tip_running = format_chart_tooltip(
+            &local_vp_short,
+            &series,
+            local_vp_short.time_to_x(6_500),
+            mid_y,
+        )
+        .expect("hover inside plot must return tooltip");
         assert!(tip_running.contains("Meilleur score : 3\u{202f}700,0"));
         assert!(tip_running.contains("Borne duale : 3\u{202f}650,0"));
         assert!(tip_running.contains("écart"));
