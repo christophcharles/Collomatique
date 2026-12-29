@@ -17,7 +17,8 @@
 | **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
 | **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | ✅ Terminé |
 | **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | ✅ Terminé |
-| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, et arbitrage final sur le retrait de CoinCBC / `SolverSubprocess`) | *À rédiger* | 📋 Planifié |
+| **Plan 7a** — Bascule complète & nettoyage du moteur hérité (GTK4, Python, suppression `generic/strategies`, `SolveConfig::build_model`, `lower_to_modeler_model`, messages `RunStrategy`/`ModelDesc`) | `docs/plans/plan7a_solver_cutover_cleanup.md` | 📋 Planifié |
+| **Plan 7b** — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging (`collo-cbc`, `cbc_worker`, `rpc*`/`subprocesses`, Nix, Flatpak, Windows/CI) | *À rédiger* | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -81,15 +82,16 @@ Plutôt que de migrer tout l'ancien `generic/strategies` (et ses 7 panneaux GTK4
 - Au **Plan 6** (✅ terminé), l'interface du nouveau solveur a été refondue en un véritable tableau de bord multi-moteurs (télémétrie par fil heuristique, cycle de vie & console exacte, courbe de convergence primal/dual, décomposition par famille `ConfiguredObjectiveTag`, stockage `CandidateStore` prêt pour le Plan 8) afin d'égaler et dépasser l'ancienne UI avant bascule.
 - Au **Plan 6b** (✅ terminé), **HiGHS** a été intégré *in-process* (`generic/collo-highs` + `highs_worker.rs`) en second backend exact au choix (`ExactBackend::{CoinCbc, Highs}`), sans sous-processus ni sérialisation RPC, et comparé objectivement à CoinCBC nettoyé en `--release`.
 - Au **Plan 6c** (✅ terminé), l'allocation CPU de `generic/ir-coop` a été généralisée par un allocateur par affinité (*weighted water-filling*, plafond auto `8`) activant **HiGHS multicoeur** en mode `HybridCooperative` avec `ExactBackend::Highs` par défaut, la configuration GTK4 du nouveau solveur a été alignée sur l'ergonomie de l'ancien solveur (**Optimisation complète** / **Recherche simple** + modale transactionnelle **Personnalisée** sans CoinCBC), et le tableau de bord a été poli (bouton `"Arrêter"`, affichage multi-fils HiGHS, libellé clair sur 5 minutes) avant la bascule du Plan 7.
-- Au **Plan 7**, l'ancien bouton et tout le bloc `strategies` sont retirés d'un seul coup, et le nouveau bouton devient le bouton principal.
+- Au **Plan 7a**, l'ancien bouton, tout le bloc `strategies`, `SolveConfig::build_model` et `lower_to_modeler_model` sont retirés d'un seul coup, Python bascule sur le nouveau moteur coopératif IR + HiGHS, et le nouveau bouton devient le bouton principal (en conservant temporairement la plomberie CoinCBC/build intacte).
+- Au **Plan 7b** (ultérieur), CoinCBC (`collo-cbc`, `cbc_worker`, `rpc*`/`subprocesses`) est retiré complètement avec mise à jour et vérification des chaînes de build et de packaging (Nix, Flatpak, Windows/CI).
 
 | Emplacement | Élément | Rôle transitoire & moment de retrait |
 |---|---|---|
 | `colloscopes/constraints-colloscopes/src/builder.rs` & `config.rs` | `build_model`, `build_model_with_log`, double build `ilp-modeler` dans `SolveConfig::build_model` | ✅ **Fait au Plan 3** (`SolveConfig::build_ir` + export MPS direct via `lower_to_ilp_problem` ; il ne reste que le pont unique `SolveConfig::build_model`). |
-| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 7** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
-| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6c pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7** une fois la nouvelle UI validée. |
-| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` et **HiGHS** (Plan 6b ✅) tournent *in-process* sans `SolverSubprocess` ; le **Plan 5** étend `InitMsg::SolveIlp` (`SolverControlWithIncumbent`, `incumbent_is_fresh`, `SolverControl`) pour CoinCBC en sous-processus, et les anciens messages `RunStrategy` / `ModelDesc` seront retirés au **Plan 7**. |
-| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 7** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
+| `generic/model-ir/src/ilp.rs` | `lower_to_modeler_model` / `lower_to_modeler_model_with_log` + dépendance `generic/model-ir → collomatique-ilp-modeler` | Point de couture conservé jusqu'au **Plan 7a** uniquement pour alimenter l'ancien `Conductor`/`strategies` sans y toucher. |
+| `generic/strategies` | `ConductorStrategy`, ses 6 sous-stratégies ILP (`Incremental`, `NoObjective`, `FindClosest`, `Fuzzy`, etc.), `ModelDesc`, passes `reconstruction_problem` | Laissé **intact** pendant les Plans 4–6c pour servir de référence/fallback ; remplacé puis supprimé au **Plan 7a** une fois la nouvelle UI validée. |
+| `generic/rpc`, `generic/subprocesses`, `generic/rpc-engine` | `InitMsg::RunStrategy` portant `ModelDesc`, `InitMsg::SolveIlp` | `ir-solver` et **HiGHS** (Plan 6b ✅) tournent *in-process* sans `SolverSubprocess` ; les anciens messages `RunStrategy` / `ModelDesc` sont retirés au **Plan 7a**, tandis que `SolveIlp` / `SolverSubprocess` (utilisés par `ExactBackend::CoinCbc`) sont retirés au **Plan 7b** avec CoinCBC. |
+| `generic/ilp-modeler` + `generic/ilp-modeler-derive` + `rooms/*` | Ancien modeleur ILP et projet annexe `rooms/` | **Hors périmètre** : `rooms/` est un code de référence/prototype gelé sur lequel on ne passe pas de temps. Collomatique n'en dépendra plus du tout au **Plan 7a** ; le retrait éventuel d'`ilp-modeler` du workspace est relégué en piste annexe. |
 
 ---
 
@@ -242,7 +244,7 @@ Parameters + Colloscope + SolveConfig
 | **Soupapes de sécurité §4** (`dirty-DAG` incrémental ; `WindowedBound`) | Non nécessaire à l'usage actuel (Hogwarts = ~2 ms check) | **Relégué en piste annexe.** L'évaluation UI est déjà instantanée ; un `IncrementalEvaluator` (*dirty-DAG*) ne sera envisagé que si une future recherche locale / recuit simulé en a besoin. |
 | **Ouverture `better_balancing`** (`IntMin`/`IntMax`, poids de créneaux entiers, déviations bidirectionnelles) | Primitives déjà prêtes dans `model-ir`, `eval.rs` et `ilp.rs` | Tant que le solveur heuristique s'appuie sur les primitives de `model-ir` (et non sur du code métier recodé en dur), `better_balancing` et la future **refonte de la périodicité** fonctionneront automatiquement sans réécrire le solveur ! |
 | **Poids personnalisés (`todo_soft_constraint_weights.md`)** | `ObjectiveTag` et `ObjectiveWeight { num, den }` déjà en place | Permet de repondérer les critères sans reconstruire l'IR et d'afficher le détail du score par famille dans l'UI (vérification ET fenêtre solveur). |
-| **Retraite d'`ilp-modeler` et sort de `rooms/`** | `rooms/` hors périmètre (code de référence gelé) | Au **Plan 7**, Collomatique et `generic/model-ir` n'auront plus aucune dépendance envers `ilp-modeler`. On ne touche pas à `rooms/` pour l'instant (piste annexe). |
+| **Retraite d'`ilp-modeler` et sort de `rooms/`** | `rooms/` hors périmètre (code de référence gelé) | Au **Plan 7a**, Collomatique et `generic/model-ir` n'auront plus aucune dépendance envers `ilp-modeler`. On ne touche pas à `rooms/` pour l'instant (piste annexe). |
 | **Petits polishs Step 5b** | ✅ **Terminé (Plan 2)** | `concerned_by_gl` factorisé et `debug_assert!` ajouté dans `GroupListsCore::new`. |
 
 ---
@@ -596,16 +598,29 @@ cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real
 
 ---
 
-### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
+### Plan 7a — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
 
-**Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire, une fois la nouvelle UI (Plan 6) validée sur des cas réels.
+*Plan détaillé : `docs/plans/plan7a_solver_cutover_cleanup.md`.*
 
-- **Étape 7.1 — Bascule GTK4 & Python** :
-  - Dans GTK4 : retirer l'ancien bouton *Générer le colloscope* et les anciens panneaux des 6 stratégies ILP ; promouvoir le bouton du nouveau solveur en bouton principal.
-  - Dans Python (`colloscopes/python`) : basculer `ColloscopeModel::solve` sur le nouveau moteur IR et retirer `legacy_model`.
-- **Étape 7.2 — Suppression de l'ancien moteur dans Collomatique** :
-  - Supprimer d'un bloc `generic/strategies`, les anciens messages `ModelDesc` de `generic/rpc` / `generic/subprocesses` / `generic/rpc-engine`, `SolveConfig::build_model`, et `lower_to_modeler_model` (ainsi que la dépendance `generic/model-ir → collomatique-ilp-modeler`).
-  - À l'issue du Plan 7, aucun composant de `colloscopes/*` ni `generic/model-ir` ne dépend plus de `generic/ilp-modeler`.
+**Objectif** : remplacer définitivement l'ancien solveur (`generic/strategies` + `ilp-modeler`) dans Collomatique (GTK4 et Python) et supprimer toute la dette transitoire du moteur hérité, **sans encore modifier les chaînes de build / packaging C++ liées à CoinCBC** (reportées au Plan 7b).
+
+- **Bascule GTK4** : retirer l'ancien bouton *Générer le colloscope* et `colloscopes/gtk4/src/editor/run_solver*` (les anciens panneaux des 6 stratégies ILP) ; promouvoir le bouton du nouveau solveur IR + HiGHS en bouton principal et renommer `"Configuration du solveur (IR)"` → `"Configuration de la résolution"`.
+- **Bascule Python** : basculer `colloscopes/python` (`ColloscopeModel::solve`, etc.) sur le nouveau moteur coopératif IR + HiGHS (sans sous-processus ni `COLLOMATIQUE_ENGINE`) et retirer `legacy_model`.
+- **Suppression de l'ancien moteur dans le workspace** :
+  - Supprimer `generic/strategies`, les anciens messages `RunStrategy` / `ModelDesc` de `generic/rpc` / `generic/subprocesses` / `generic/rpc-engine`, `SolveConfig::build_model`, et `lower_to_modeler_model` (ainsi que la dépendance `generic/model-ir → collomatique-ilp-modeler`).
+  - Laisser `rooms/*` strictement intact (hors périmètre), et conserver temporairement `ExactBackend::CoinCbc` / `collo-cbc` / `SolverSubprocess` (`InitMsg::SolveIlp`) pour ne pas toucher aux scripts Nix/Flatpak/Windows avant le Plan 7b.
+  - À l'issue du Plan 7a, aucun composant de `colloscopes/*` ni `generic/model-ir` ne dépend plus de `generic/ilp-modeler` ni de `generic/strategies`.
+
+---
+
+### Plan 7b — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging — 📋 Planifié
+
+*À rédiger ultérieurement (une fois les cibles de packaging prêtes à être vérifiées : Nix, Flatpak, Windows/CI).*
+
+**Objectif** : retirer entièrement la dépendance C++ CoinCBC et toute l'infrastructure de sous-processus RPC dédiée, afin d'alléger durablement le projet et ses builds multi-plateformes.
+
+- Retirer `ExactBackend::CoinCbc`, `cbc_worker.rs`, `generic/collo-cbc`, et (s'ils n'ont plus aucun consommateur hors `rooms/*`) `generic/rpc`, `generic/rpc-engine`, `generic/subprocesses`, ainsi que le mode sous-processus du binaire GTK4 / CLI (`--engine` / `COLLOMATIQUE_ENGINE`).
+- Nettoyer les définitions et recettes de build/packaging : `pkgs/nix/collomatique.nix` (retrait de `cbc`, etc.), manifeste Flatpak et régénération de `cargo-sources.json`, configuration Windows / workflows CI, et documentation.
 
 ---
 
