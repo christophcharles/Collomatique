@@ -3,7 +3,7 @@ resolver = "2"
 # Three groups: `generic/` is machinery written to be reusable across problems,
 # `colloscopes/` is the application, `rooms/` is the unfinished side project.
 members = [
-    "generic/collo-cbc", "generic/collo-highs", "generic/ilp", "generic/ilp-modeler",
+    "generic/collo-highs", "generic/ilp", "generic/ilp-modeler",
     "generic/ilp-modeler-derive", "generic/ir-coop", "generic/ir-solver", "generic/model-ir", "generic/mps", "generic/rpc",
     "generic/rpc-engine", "generic/sheets", "generic/state",
     "generic/state-derive", "generic/subprocesses",

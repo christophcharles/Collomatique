@@ -451,33 +451,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "coin_cbc"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d602045cd2e7ad02608a71492af94357f493a6f3c934ce854c03bf10fddc5780"
-dependencies = [
- "coin_cbc_sys",
- "lazy_static",
-]
-
-[[package]]
-name = "coin_cbc_sys"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "085619f8bdc38e24e25c6336ecc3f2e6c0543d67566dff6daef0e32f7ac20f76"
-dependencies = [
- "pkg-config",
-]
-
-[[package]]
-name = "collo-cbc"
-version = "0.1.0-alpha.5.99"
-dependencies = [
- "cc",
- "pkg-config",
-]
-
-[[package]]
 name = "collo-highs"
 version = "0.1.0-alpha.5.99"
 dependencies = [
@@ -571,12 +544,8 @@ dependencies = [
 name = "collomatique-ilp"
 version = "0.1.0-alpha.5.99"
 dependencies = [
- "coin_cbc",
- "collo-cbc",
  "collo-highs",
  "collomatique-time",
- "gag",
- "good_lp",
  "ndarray 0.15.6",
  "ordered-float",
  "serde",
@@ -1439,16 +1408,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gag"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a713bee13966e9fbffdf7193af71d54a6b35a0bb34997cd6c9519ebeb5005972"
-dependencies = [
- "filedescriptor",
- "tempfile",
-]
-
-[[package]]
 name = "gdk-pixbuf"
 version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1674,17 +1633,6 @@ dependencies = [
  "glib-sys",
  "libc",
  "system-deps 9.0.1",
-]
-
-[[package]]
-name = "good_lp"
-version = "1.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776aa1ba88ac058e78408c17f4dbff826a51ae08ed6642f71ca0edd7fe9383f3"
-dependencies = [
- "coin_cbc",
- "fnv",
- "lp-solvers",
 ]
 
 [[package]]
@@ -2124,16 +2072,6 @@ name = "log"
 version = "0.4.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
-
-[[package]]
-name = "lp-solvers"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a372225e65a15f8ae0ac981071891700955ff01084e0276cb061e87cf08dcea"
-dependencies = [
- "quick-xml 0.38.4",
- "tempfile",
-]
 
 [[package]]
 name = "matrixmultiply"

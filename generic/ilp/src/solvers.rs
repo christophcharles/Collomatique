@@ -4,19 +4,12 @@
 //! [Solver] builds a [SolverModel] from a [Problem],
 //! and [SolverModel::solve] finds an optimal solution.
 //!
-//! It also contains the implementations of different solvers as submodules,
-//! each behind its own cargo feature. The default solver for collomatique is
-//! [collo_highs], the only one enabled by default; `collo_cbc`, `coin_cbc`,
-//! and `good_lp` are opt-in.
+//! Solver backends live in feature-gated submodules. The default backend for
+//! collomatique is `collo_highs` (enabled by default via the `collo_highs`
+//! cargo feature).
 
-#[cfg(feature = "coin_cbc")]
-pub mod coin_cbc;
-#[cfg(feature = "collo_cbc")]
-pub mod collo_cbc;
 #[cfg(feature = "collo_highs")]
 pub mod collo_highs;
-#[cfg(feature = "good_lp")]
-pub mod good_lp;
 
 use super::{ConfigData, FeasibleConfig, Problem};
 

@@ -39,12 +39,12 @@
 //! <https://doi.org/10.1016/j.ejor.2012.11.029>). Though it is not the only way to solve our colloscope problem, it is the one we chose
 //! and this crate contains only the mathematical tools for it.
 //!
-//! There are already a few crates to represent ILP problems in Rust, most notably good_lp (<https://docs.rs/good_lp/latest/good_lp/>).
-//! There are also crates for solving ILP problems either with their own implementation of an algorithm, for instance microlp
-//! <https://docs.rs/microlp/latest/microlp/>, or as interfaces to code in other languages (usually in C or C++), for instance
-//! highs <https://docs.rs/highs/latest/highs/> and coinc_cbc <https://docs.rs/coin_cbc/latest/coin_cbc/>.
+//! There are already crates for solving ILP problems in Rust, either with their own implementation of an algorithm, for instance microlp
+//! <https://docs.rs/microlp/latest/microlp/>, or as interfaces to solvers in other languages (usually in C or C++), such as HiGHS via
+//! `highs-sys` (<https://docs.rs/highs-sys/latest/highs_sys/>).
 //!
-//! We don't try to reinvent the wheel here. In fact, we do use such crates as backend. However, this crate was developed to serve two other goals:
+//! We don't try to reinvent the wheel here: solving is delegated to HiGHS through `collo-highs` (exposed as `solvers::collo_highs`).
+//! However, this crate was developed to serve two other goals:
 //! - to have an internal representation with more generic variable names that is easier to handler in the main collomatique code.
 //! - to have a possibility to simply check if a possible solution is indeed a solution without calling a solver. And in case it is not
 //!   a solution to be able to trace which constraints are not satisfied.
