@@ -296,13 +296,11 @@ fn same_profile(active_indices: &[usize], u: &[f64], v: &[f64]) -> bool {
 }
 
 /// Active-axis `[min_a, max_a]` normalization envelope considering only axes with spread `> PARETO_EPS`.
-#[allow(dead_code)]
 struct AxisBounds {
     /// `(axis_idx, min_val, range)` for every active axis where `range = max - min > PARETO_EPS`.
     spread_axes: Vec<(usize, f64, f64)>,
 }
 
-#[allow(dead_code)]
 impl AxisBounds {
     fn from_entries<'a>(
         active_indices: &[usize],
@@ -331,7 +329,7 @@ impl AxisBounds {
         let mut spread_axes = Vec::with_capacity(active_indices.len());
         for (k, &a) in active_indices.iter().enumerate() {
             let range = maxs[k] - mins[k];
-            if range > PARETO_EPS {
+            if range.is_finite() && range > PARETO_EPS {
                 spread_axes.push((a, mins[k], range));
             }
         }
@@ -367,7 +365,6 @@ impl AxisBounds {
 // Internal bounded Pareto front
 // ---------------------------------------------------------------------------
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct FrontEntry {
     id: u64,
@@ -378,7 +375,6 @@ struct FrontEntry {
     source: IncumbentSource,
 }
 
-#[allow(dead_code)]
 #[inline]
 fn cmp_obj_id(a: &FrontEntry, b: &FrontEntry) -> Ordering {
     a.objective
@@ -386,7 +382,6 @@ fn cmp_obj_id(a: &FrontEntry, b: &FrontEntry) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
-#[allow(dead_code)]
 #[inline]
 fn cmp_axis_obj_id(axis: usize, a: &FrontEntry, b: &FrontEntry) -> Ordering {
     a.axis_scores[axis]
@@ -395,7 +390,6 @@ fn cmp_axis_obj_id(axis: usize, a: &FrontEntry, b: &FrontEntry) -> Ordering {
 }
 
 /// Bounded internal non-dominated front with pinned global-best tracking and curated selection.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct ParetoFront {
     active_axes: Vec<bool>,
@@ -409,7 +403,6 @@ pub(crate) struct ParetoFront {
     sanitized_buf: Vec<f64>,
 }
 
-#[allow(dead_code)]
 impl ParetoFront {
     pub(crate) fn new(plan: &ParetoPlan, config: ParetoConfig) -> Self {
         let active_axes = plan.active_axes().to_vec();
@@ -437,11 +430,13 @@ impl ParetoFront {
         self.revision
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn front_len(&self) -> usize {
         self.front.len()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.global_best.is_none() && self.front.is_empty()
@@ -905,7 +900,7 @@ impl ParetoFront {
 /// Stores only `(axis_scores, objective)` pairs (`<= max_size`, ~1.2 KB in L1 cache) and rejects
 /// locally dominated non-incumbents with zero locking and zero `base_values` cloning before
 /// touching the shared hub.
-#[allow(dead_code)]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 #[derive(Debug, Clone)]
 pub(crate) struct ParetoFilter {
     active_axes: Vec<bool>,
@@ -916,7 +911,7 @@ pub(crate) struct ParetoFilter {
     sanitized_buf: Vec<f64>,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, not(target_arch = "wasm32")))]
 impl ParetoFilter {
     pub(crate) fn new(plan: &ParetoPlan, max_size: usize) -> Self {
         let active_axes = plan.active_axes().to_vec();
@@ -937,11 +932,13 @@ impl ParetoFilter {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -1619,8 +1616,10 @@ mod tests {
         // Normal compromises clustered in [30..80, 20..70] (eligible: obj <= 400).
         // If Stage 3 bounds erroneously included the extreme champion (100_000 on axis 0),
         // axis-0 spread would be 100_000 and normal points separated by 15 on axis 0 would look
-        // ~0.00015 apart! With Stage 3 bounds computed over `{p0} ∪ eligible_compromises` and
-        // champions clamped to `[0, 1]`, all distinct normal compromises are cleanly separated.
+        // ~0.00015 apart! With Stage 3 bounds computed over non-outlier solutions only
+        // (`{p0}`, non-outlier selected champions, and `eligible_compromises`) and per-axis
+        // normalized differences capped via `|nu - nv|.min(1.0)`, all distinct normal compromises
+        // are cleanly separated.
         front.try_insert_candidate(
             &[3],
             105.0,

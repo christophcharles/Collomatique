@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::hash::Hash;
 use std::ops::ControlFlow;
 
-use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel};
+use collomatique_model_ir::{BaseVarId, CompiledEvaluator, IrModel, ObjectiveAxisMap};
 
 use crate::clock::MonotonicClock;
 use crate::compile::{
@@ -18,6 +18,9 @@ use crate::lns::{
     LnsState, MAX_SOLUTIONS_PER_REPAIR, RepairOutcome,
 };
 use crate::objective::{ObjEvalScratch, ObjectiveIndex, demand_pressure, scarcity_penalty};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pareto::ParetoFilter;
+use crate::pareto::{ParetoFront, ParetoPlan, is_pareto_active};
 use crate::propagator::{ConflictSource, Propagator};
 use crate::rng::Prng;
 use crate::trail::{BoundSide, BoundTrail};
@@ -93,6 +96,39 @@ where
 pub struct HeuristicSolver;
 
 impl HeuristicSolver {
+    /// Solve `model` using `plan`, an optional multi-criteria [`ParetoPlan`], and `config`,
+    /// streaming throttled [`VisualSnapshot`]s, verified [`IncumbentSolution`]s, throttled
+    /// [`crate::ParetoArchive`] updates (when active), and the terminal [`IrSolverEvent::Finished`]
+    /// event to `on_event`.
+    pub fn solve_with_pareto_events<B, E, C, O, F>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        pareto_plan: Option<&ParetoPlan>,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+        on_event: F,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone,
+        E: Hash + Eq,
+        C: Clone,
+        O: Clone,
+        F: FnMut(IrSolverEvent),
+    {
+        config.validate()?;
+        let prepared = PreparedProblem::build(model, plan)?;
+        let mut engine = SearchEngine::new_with_clock(
+            model,
+            &prepared.compiled,
+            &prepared.obj_index,
+            &prepared.evaluator,
+            pareto_plan,
+            config,
+            MonotonicClock::start(),
+        );
+        engine.run(cancel, on_event)
+    }
+
     /// Solve `model` using `plan` and `config`, streaming throttled [`VisualSnapshot`]s,
     /// verified [`IncumbentSolution`]s, and the terminal [`IrSolverEvent::Finished`] event
     /// to `on_event`.
@@ -110,16 +146,7 @@ impl HeuristicSolver {
         O: Clone,
         F: FnMut(IrSolverEvent),
     {
-        config.validate()?;
-        let prepared = PreparedProblem::build(model, plan)?;
-        let mut engine = SearchEngine::new(
-            model,
-            &prepared.compiled,
-            &prepared.obj_index,
-            &prepared.evaluator,
-            config,
-        );
-        engine.run(cancel, on_event)
+        Self::solve_with_pareto_events(model, plan, None, config, cancel, on_event)
     }
 
     /// Convenience wrapper around [`Self::solve_with_events`] that ignores intermediate events.
@@ -136,6 +163,60 @@ impl HeuristicSolver {
         O: Clone,
     {
         Self::solve_with_events(model, plan, config, cancel, |_| {})
+    }
+
+    /// Solve `model` using a cooperative multi-seed portfolio according to `config.threads`,
+    /// with optional passive multi-criteria [`ParetoPlan`] capture, streaming a single
+    /// strictly-decreasing [`IrSolverEvent::Incumbent`] stream, per-worker [`VisualSnapshot`]s,
+    /// throttled [`IrSolverEvent::ParetoArchive`] updates (when active), and a single terminal
+    /// [`IrSolverEvent::Finished`] event to `on_event`.
+    ///
+    /// When `resolve_portfolio_threads(config.threads) <= 1` (including always on `wasm32`),
+    /// this delegates directly to [`Self::solve_with_pareto_events`] with zero thread/hub overhead.
+    pub fn solve_portfolio_with_pareto_events<B, E, C, O, F>(
+        model: &IrModel<B, E, C, O>,
+        plan: &EpochPlan,
+        pareto_plan: Option<&ParetoPlan>,
+        config: &HeuristicConfig,
+        cancel: &CancelToken,
+        on_event: F,
+    ) -> Result<SolveOutcome, SolveError>
+    where
+        B: Hash + Eq + Clone + Sync,
+        E: Hash + Eq + Sync,
+        C: Clone + Sync,
+        O: Clone + Sync,
+        F: FnMut(IrSolverEvent) + Send,
+    {
+        config.validate()?;
+        let workers = resolve_portfolio_threads(config.threads);
+        if workers <= 1 {
+            return Self::solve_with_pareto_events(
+                model,
+                plan,
+                pareto_plan,
+                config,
+                cancel,
+                on_event,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::portfolio::run_portfolio(
+                model,
+                plan,
+                pareto_plan,
+                config,
+                workers,
+                cancel,
+                on_event,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (model, plan, pareto_plan, cancel, on_event);
+            unreachable!("resolve_portfolio_threads always returns 1 on wasm32")
+        }
     }
 
     /// Solve `model` using a cooperative multi-seed portfolio according to `config.threads`,
@@ -160,20 +241,7 @@ impl HeuristicSolver {
         O: Clone + Sync,
         F: FnMut(IrSolverEvent) + Send,
     {
-        config.validate()?;
-        let workers = resolve_portfolio_threads(config.threads);
-        if workers <= 1 {
-            return Self::solve_with_events(model, plan, config, cancel, on_event);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            crate::portfolio::run_portfolio(model, plan, config, workers, cancel, on_event)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (model, plan, cancel, on_event);
-            unreachable!("resolve_portfolio_threads always returns 1 on wasm32")
-        }
+        Self::solve_portfolio_with_pareto_events(model, plan, None, config, cancel, on_event)
     }
 
     /// Convenience wrapper around [`Self::solve_portfolio_with_events`] that ignores
@@ -337,6 +405,14 @@ pub(crate) struct SearchEngine<'a, B: Hash + Eq, E: Hash + Eq, C, O> {
     bt_since_restart: u64,
     epoch_bt: u64,
     last_snapshot_ms: u64,
+    pareto_plan: Option<&'a ParetoPlan>,
+    axis_scratch: Vec<f64>,
+    local_pareto: Option<ParetoFront>,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_pareto_filter: Option<ParetoFilter>,
+    last_pareto_emit_ms: Option<u64>,
+    last_emitted_pareto_rev: u64,
+    pareto_ever_emitted: bool,
     #[cfg(not(target_arch = "wasm32"))]
     portfolio: Option<crate::portfolio::PortfolioWorker<'a>>,
 }
@@ -348,6 +424,7 @@ where
     C: Clone,
     O: Clone,
 {
+    #[cfg(test)]
     fn new(
         model: &'a IrModel<B, E, C, O>,
         compiled: &'a CompiledProblem,
@@ -360,6 +437,7 @@ where
             compiled,
             obj_index,
             evaluator,
+            None,
             config,
             MonotonicClock::start(),
         )
@@ -370,6 +448,7 @@ where
         compiled: &'a CompiledProblem,
         obj_index: &'a ObjectiveIndex,
         evaluator: &'a CompiledEvaluator<B, C, O>,
+        pareto_plan: Option<&'a ParetoPlan>,
         config: &'a HeuristicConfig,
         clock: MonotonicClock,
     ) -> Self {
@@ -378,6 +457,7 @@ where
             compiled,
             obj_index,
             evaluator,
+            pareto_plan,
             config,
             clock,
             #[cfg(not(target_arch = "wasm32"))]
@@ -386,11 +466,13 @@ where
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_for_portfolio(
         model: &'a IrModel<B, E, C, O>,
         compiled: &'a CompiledProblem,
         obj_index: &'a ObjectiveIndex,
         evaluator: &'a CompiledEvaluator<B, C, O>,
+        pareto_plan: Option<&'a ParetoPlan>,
         config: &'a HeuristicConfig,
         start_clock: MonotonicClock,
         portfolio: crate::portfolio::PortfolioWorker<'a>,
@@ -400,6 +482,7 @@ where
             compiled,
             obj_index,
             evaluator,
+            pareto_plan,
             config,
             start_clock,
             Some(portfolio),
@@ -412,6 +495,7 @@ where
         compiled: &'a CompiledProblem,
         obj_index: &'a ObjectiveIndex,
         evaluator: &'a CompiledEvaluator<B, C, O>,
+        pareto_plan: Option<&'a ParetoPlan>,
         config: &'a HeuristicConfig,
         clock: MonotonicClock,
         #[cfg(not(target_arch = "wasm32"))] portfolio: Option<
@@ -423,6 +507,32 @@ where
         let num_epochs = compiled.epochs.len();
         let num_c = compiled.num_constraints();
         let num_e = compiled.num_prop_extras();
+
+        let active_pareto_plan = if is_pareto_active(config, pareto_plan) {
+            pareto_plan
+        } else {
+            None
+        };
+        let axis_scratch = match active_pareto_plan {
+            Some(plan) => vec![0.0; plan.num_axes()],
+            None => Vec::new(),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_portfolio = portfolio.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let in_portfolio = false;
+
+        let local_pareto = match active_pareto_plan {
+            Some(plan) if !in_portfolio => Some(ParetoFront::new(plan, config.pareto.clone())),
+            _ => None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_pareto_filter = match active_pareto_plan {
+            Some(plan) if in_portfolio => {
+                Some(ParetoFilter::new(plan, config.pareto.max_front_size))
+            }
+            _ => None,
+        };
 
         let stats = SolverStats {
             original_constraints: compiled.original_constraints,
@@ -476,9 +586,22 @@ where
             bt_since_restart: 0,
             epoch_bt: 0,
             last_snapshot_ms: 0,
+            pareto_plan: active_pareto_plan,
+            axis_scratch,
+            local_pareto,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_pareto_filter,
+            last_pareto_emit_ms: None,
+            last_emitted_pareto_rev: 0,
+            pareto_ever_emitted: false,
             #[cfg(not(target_arch = "wasm32"))]
             portfolio,
         }
+    }
+
+    #[inline]
+    fn active_pareto_axis_map(&self) -> Option<&'a ObjectiveAxisMap> {
+        self.pareto_plan.map(ParetoPlan::axis_map)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -554,6 +677,7 @@ where
                 if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
                 {
                     self.emit_snapshot(&mut on_event);
+                    self.maybe_emit_local_pareto(false, &mut on_event);
                     if self.is_cancelled(cancel) {
                         break SolveStatus::Stopped;
                     }
@@ -588,14 +712,18 @@ where
                     "complete assignment reached with unfixed base variable"
                 );
 
-                let feasible = self
-                    .evaluator
-                    .is_feasible(&base_values, &mut self.eval_scratch)?;
+                let active_axis_map = self.active_pareto_axis_map();
+                let eval_res = self.evaluator.check_and_eval_objective_with_axes(
+                    &base_values,
+                    active_axis_map,
+                    &mut self.axis_scratch,
+                    &mut self.eval_scratch,
+                )?;
                 debug_assert!(
-                    feasible,
+                    eval_res.is_some(),
                     "propagator produced an infeasible complete assignment!"
                 );
-                if !feasible {
+                let Some(obj) = eval_res else {
                     // Defensive release fallback: treat as conflict if ever reached.
                     if num_epochs > 0 {
                         self.current_epoch = num_epochs - 1;
@@ -613,11 +741,7 @@ where
                         break status;
                     }
                     continue;
-                }
-
-                let obj = self
-                    .evaluator
-                    .eval_objective(&base_values, &mut self.eval_scratch)?;
+                };
                 self.stats.solutions_found += 1;
                 self.stats.current_objective = Some(obj);
                 self.sync_stats();
@@ -758,41 +882,119 @@ where
         always_share_in_portfolio: bool,
         on_event: &mut F,
     ) {
+        let elapsed_ms = self.stats.elapsed_ms;
+        let source = IncumbentSource::HeuristicWorker(self.worker_id());
+
         if is_strictly_better_local {
             self.stats.best_objective = Some(obj);
             let incumbent = IncumbentSolution {
                 base_values: values.to_vec(),
                 objective: obj,
                 stats: self.stats.clone(),
-                source: IncumbentSource::HeuristicWorker(self.worker_id()),
+                source,
             };
             self.best_solution = Some(incumbent.clone());
 
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(port) = self.portfolio.as_mut() {
-                let became_leader =
-                    port.publish_incumbent(values, obj, &self.root_fixed_mask, &self.stats);
+                let axis_scores = self.pareto_plan.map(|_| self.axis_scratch.as_slice());
+                if let (Some(filter), Some(axes)) = (self.local_pareto_filter.as_mut(), axis_scores)
+                {
+                    filter.observe(axes, obj);
+                }
+                let became_leader = port.publish_incumbent(
+                    values,
+                    obj,
+                    axis_scores,
+                    &self.root_fixed_mask,
+                    &self.stats,
+                );
                 if became_leader {
                     self.emit_snapshot(on_event);
                 }
                 return;
             }
 
+            if let Some(front) = self.local_pareto.as_mut() {
+                front.insert_global_best(values, obj, &self.axis_scratch, elapsed_ms, source);
+            }
             on_event(IrSolverEvent::Incumbent(incumbent));
             self.emit_snapshot(on_event);
+            self.maybe_emit_local_pareto(false, on_event);
             return;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         if always_share_in_portfolio && let Some(port) = self.portfolio.as_mut() {
-            let became_leader =
-                port.publish_incumbent(values, obj, &self.root_fixed_mask, &self.stats);
+            let axis_scores = self.pareto_plan.map(|_| self.axis_scratch.as_slice());
+            if let (Some(filter), Some(axes)) = (self.local_pareto_filter.as_mut(), axis_scores) {
+                filter.observe(axes, obj);
+            }
+            let became_leader = port.publish_incumbent(
+                values,
+                obj,
+                axis_scores,
+                &self.root_fixed_mask,
+                &self.stats,
+            );
             if became_leader {
                 self.emit_snapshot(on_event);
             }
+            return;
         }
         #[cfg(target_arch = "wasm32")]
         let _ = always_share_in_portfolio;
+
+        self.record_non_incumbent_pareto(values, obj);
+    }
+
+    fn record_non_incumbent_pareto(&mut self, values: &[i64], obj: f64) {
+        if self.pareto_plan.is_none() {
+            return;
+        }
+        let elapsed_ms = self.stats.elapsed_ms;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(port) = self.portfolio.as_ref() {
+            let accepted = self
+                .local_pareto_filter
+                .as_mut()
+                .is_none_or(|filter| filter.try_accept(&self.axis_scratch, obj));
+            if accepted {
+                port.record_pareto_candidate(values, obj, &self.axis_scratch, elapsed_ms);
+            }
+            return;
+        }
+
+        let source = IncumbentSource::HeuristicWorker(self.worker_id());
+        if let Some(front) = self.local_pareto.as_mut() {
+            let _ = front.try_insert_candidate(values, obj, &self.axis_scratch, elapsed_ms, source);
+        }
+    }
+
+    fn maybe_emit_local_pareto<F: FnMut(IrSolverEvent)>(&mut self, force: bool, on_event: &mut F) {
+        let Some(front) = self.local_pareto.as_ref() else {
+            return;
+        };
+        let rev = front.revision();
+        if rev == self.last_emitted_pareto_rev {
+            return;
+        }
+        let now_ms = self.clock.elapsed_ms();
+        if !force
+            && self.last_pareto_emit_ms.is_some_and(|prev| {
+                now_ms.saturating_sub(prev) < self.config.pareto.emit_interval_ms
+            })
+        {
+            return;
+        }
+        let archive = front.build_curated_archive();
+        if archive.solutions.len() >= 2 || self.pareto_ever_emitted {
+            self.last_pareto_emit_ms = Some(now_ms);
+            self.last_emitted_pareto_rev = rev;
+            self.pareto_ever_emitted = true;
+            on_event(IrSolverEvent::ParetoArchive(archive));
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1160,6 +1362,7 @@ where
             let elapsed = self.clock.elapsed_ms();
             if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
                 self.emit_snapshot(on_event);
+                self.maybe_emit_local_pareto(false, on_event);
                 if self.is_cancelled(cancel) {
                     return Ok(RepairOutcome::Stopped);
                 }
@@ -1210,6 +1413,7 @@ where
         let elapsed = self.clock.elapsed_ms();
         if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
             self.emit_snapshot(on_event);
+            self.maybe_emit_local_pareto(false, on_event);
             if self.is_cancelled(cancel) {
                 return Ok(RepairOutcome::Stopped);
             }
@@ -1231,6 +1435,7 @@ where
                 if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms
                 {
                     self.emit_snapshot(on_event);
+                    self.maybe_emit_local_pareto(false, on_event);
                     if self.is_cancelled(cancel) {
                         cursor.stopped = true;
                         break;
@@ -1274,14 +1479,18 @@ where
                     "LNS repair reached complete assignment with unfixed base variable"
                 );
 
-                let feasible = self
-                    .evaluator
-                    .is_feasible(&lns.cand_values, &mut self.eval_scratch)?;
+                let active_axis_map = self.active_pareto_axis_map();
+                let eval_res = self.evaluator.check_and_eval_objective_with_axes(
+                    &lns.cand_values,
+                    active_axis_map,
+                    &mut self.axis_scratch,
+                    &mut self.eval_scratch,
+                )?;
                 debug_assert!(
-                    feasible,
+                    eval_res.is_some(),
                     "propagator produced an infeasible complete assignment during LNS repair!"
                 );
-                if !feasible {
+                let Some(obj) = eval_res else {
                     let conflict = if num_base > 0 {
                         ConflictSource::Decision(PropNodeId::new(0))
                     } else {
@@ -1296,11 +1505,7 @@ where
                         break;
                     }
                     continue;
-                }
-
-                let obj = self
-                    .evaluator
-                    .eval_objective(&lns.cand_values, &mut self.eval_scratch)?;
+                };
                 self.stats.solutions_found += 1;
                 self.stats.current_objective = Some(obj);
                 cursor.repair_solutions += 1;
@@ -1336,6 +1541,8 @@ where
                         cursor.stopped = true;
                         break;
                     }
+                } else {
+                    self.record_non_incumbent_pareto(&lns.cand_values, obj);
                 }
 
                 if (is_distinct || is_strictly_better_best) && obj < cursor.best_cand_obj {
@@ -1418,6 +1625,7 @@ where
             let elapsed = self.clock.elapsed_ms();
             if elapsed.saturating_sub(self.last_snapshot_ms) >= self.config.snapshot_interval_ms {
                 self.emit_snapshot(on_event);
+                self.maybe_emit_local_pareto(false, on_event);
                 if self.is_cancelled(cancel) {
                     cursor.stopped = true;
                 }
@@ -2775,12 +2983,25 @@ where
             };
         }
 
+        let final_archive = self
+            .local_pareto
+            .as_ref()
+            .map(ParetoFront::build_curated_archive)
+            .unwrap_or_default();
+        if final_archive.revision != self.last_emitted_pareto_rev
+            && (final_archive.solutions.len() >= 2 || self.pareto_ever_emitted)
+        {
+            self.last_emitted_pareto_rev = final_archive.revision;
+            self.pareto_ever_emitted = true;
+            on_event(IrSolverEvent::ParetoArchive(final_archive.clone()));
+        }
+
         self.emit_snapshot(on_event);
         let outcome = SolveOutcome {
             status,
             best_solution: self.best_solution.clone(),
             stats: self.stats.clone(),
-            pareto_archive: Default::default(),
+            pareto_archive: final_archive,
         };
         on_event(IrSolverEvent::Finished(outcome.clone()));
         outcome
@@ -4637,6 +4858,8 @@ mod tests {
                 0,
                 clock,
                 false,
+                None,
+                &crate::pareto::ParetoConfig::default(),
             );
             let mut peer_w0 = PortfolioWorker::new(0, &hub);
             let w0_stats = SolverStats {
@@ -4645,12 +4868,12 @@ mod tests {
                 best_objective: Some(0.0),
                 ..Default::default()
             };
-            assert!(peer_w0.publish_incumbent(&peer_opt, 0.0, &root_fixed, &w0_stats));
+            assert!(peer_w0.publish_incumbent(&peer_opt, 0.0, None, &root_fixed, &w0_stats));
 
             // Worker 1 starts with worse local best [1, 1, 1] (obj = 60.0) and stale Large Ruin streak.
             let worker1 = PortfolioWorker::new(1, &hub);
             let mut engine = SearchEngine::new_for_portfolio(
-                &model, &compiled, &obj_index, &evaluator, &cfg, clock, worker1,
+                &model, &compiled, &obj_index, &evaluator, None, &cfg, clock, worker1,
             );
             engine.prop.propagate_root(&compiled).unwrap();
             engine.phase = SolverPhase::Lns;
@@ -4815,6 +5038,8 @@ mod tests {
             0,
             clock,
             false,
+            None,
+            &crate::pareto::ParetoConfig::default(),
         );
 
         let cfg = HeuristicConfig {
@@ -4828,6 +5053,7 @@ mod tests {
             &compiled_obj,
             &obj_index,
             &evaluator_obj,
+            None,
             &cfg,
             clock,
             PortfolioWorker::new(1, &hub),
@@ -4839,7 +5065,7 @@ mod tests {
 
         // Publish an incumbent on worker 0.
         let mut w0 = PortfolioWorker::new(0, &hub);
-        assert!(w0.publish_incumbent(&[1, 0, 0], 10.0, &root_fixed, &SolverStats::default()));
+        assert!(w0.publish_incumbent(&[1, 0, 0], 10.0, None, &root_fixed, &SolverStats::default()));
 
         // 2. Guard: empty `obj_index.atoms` -> returns false.
         let mut eng_no_obj = SearchEngine::new_for_portfolio(
@@ -4847,6 +5073,7 @@ mod tests {
             &compiled_no_obj,
             &empty_obj_index,
             &evaluator_no_obj,
+            None,
             &cfg,
             clock,
             PortfolioWorker::new(1, &hub),
@@ -4865,6 +5092,7 @@ mod tests {
             &compiled_obj,
             &obj_index,
             &evaluator_obj,
+            None,
             &cfg_first,
             clock,
             PortfolioWorker::new(1, &hub),
@@ -4881,6 +5109,7 @@ mod tests {
             &compiled_obj,
             &obj_index,
             &evaluator_obj,
+            None,
             &cfg_no_lns,
             clock,
             PortfolioWorker::new(1, &hub),

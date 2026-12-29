@@ -4086,3 +4086,257 @@ fn portfolio_cancel_and_exact_infeasible_soundness() {
         Err(SolveError::InvalidConfig(_))
     ));
 }
+
+fn build_bicriteria_tradeoff_model(
+    n: usize,
+) -> (
+    IrModel<usize, String, String, usize>,
+    EpochPlan,
+    crate::ParetoPlan,
+) {
+    let mut b: IrBuilder<usize, String, String, usize> = IrBuilder::new();
+    let vars: Vec<BaseVarId> = (0..n)
+        .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+        .collect();
+
+    // At least one variable must be 1 so [0, ..., 0] is infeasible.
+    let sum_all = b.lin_expr(vars.iter().map(|&v| (NodeId::Base(v), 1)), 0);
+    b.add_linear_constraint(LinPred::geq(sum_all, 1), "at_least_one".to_string());
+
+    // Conflicting bi-criteria objective:
+    // - Axis 0 (tag 0): increasing cost for setting x[i] = 1
+    // - Axis 1 (tag 1): decreasing cost for setting x[i] = 0 (i.e. 1 - x[i])
+    // Net scalar weights w0[i] - w1[i] cross 0 in the middle, so the global scalar optimum
+    // is an interior trade-off while Axis 0 / Axis 1 champions lie at the two extremes.
+    let mut terms0 = Vec::with_capacity(n);
+    let mut terms1 = Vec::with_capacity(n);
+    let mut const1 = 0i64;
+    for (i, &v) in vars.iter().enumerate() {
+        let w0 = 10 + 2 * (i as i64);
+        let w1 = 25 - 3 * (i as i64).min(7);
+        terms0.push((NodeId::Base(v), w0));
+        terms1.push((NodeId::Base(v), -w1));
+        const1 += w1;
+    }
+    let expr0 = b.lin_expr(terms0, 0);
+    let expr1 = b.lin_expr(terms1, const1);
+    b.add_objective_tagged(ObjectiveWeight::ONE, expr0, 0usize);
+    b.add_objective_tagged(ObjectiveWeight::ONE, expr1, 1usize);
+
+    let model = b.build().expect("valid bi-criteria model");
+    let epochs: Vec<Epoch> = vars
+        .chunks(2)
+        .enumerate()
+        .map(|(ep_idx, chunk)| Epoch {
+            label: format!("E{ep_idx}"),
+            visual_week: Some(ep_idx),
+            vars: chunk.to_vec(),
+        })
+        .collect();
+    let plan = EpochPlan { epochs };
+    let pareto_plan = crate::ParetoPlan::from_model(&model, 2, |&tag| Some(tag));
+    (model, plan, pareto_plan)
+}
+
+#[test]
+fn pareto_single_thread_captures_valid_tradeoffs_and_preserves_event_order() {
+    let (model, plan, pareto_plan) = build_bicriteria_tradeoff_model(8);
+    assert!(pareto_plan.is_meaningful());
+    assert_eq!(pareto_plan.active_axes(), &[true, true]);
+
+    let cfg = HeuristicConfig {
+        seed: 0x8300_0001,
+        max_restarts: Some(12),
+        snapshot_interval_ms: 1,
+        pareto: crate::ParetoConfig {
+            emit_interval_ms: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let mut events = Vec::new();
+    let outcome = HeuristicSolver::solve_with_pareto_events(
+        &model,
+        &plan,
+        Some(&pareto_plan),
+        &cfg,
+        &CancelToken::new(),
+        |ev| events.push(ev),
+    )
+    .expect("single-thread pareto solve must succeed");
+
+    // Preserves `events[events.len() - 2] == Snapshot` and `events.last() == Finished(outcome)`.
+    verify_event_stream_invariants(&model, &events, &outcome);
+
+    let best = outcome
+        .best_solution
+        .as_ref()
+        .expect("expected feasible best solution");
+    let archive = &outcome.pareto_archive;
+    assert!(
+        archive.len() >= 2,
+        "expected >= 2 Pareto trade-offs, got {}",
+        archive.len()
+    );
+    assert_eq!(archive.active_axes, vec![true, true]);
+    assert_eq!(archive.solutions[0].role, crate::ParetoRole::GlobalBest);
+    assert_eq!(archive.solutions[0].base_values, best.base_values);
+    assert!((archive.solutions[0].objective - best.objective).abs() < 1e-9);
+
+    // Every ParetoSolution must be feasible with exact objective & axis_scores.
+    let eval = CompiledEvaluator::from_model(&model);
+    let mut scratch = eval.new_scratch();
+    let mut expected_axes = vec![0.0; 2];
+    for sol in &archive.solutions {
+        let exact_obj = eval
+            .check_and_eval_objective_with_axes(
+                &sol.base_values,
+                Some(pareto_plan.axis_map()),
+                &mut expected_axes,
+                &mut scratch,
+            )
+            .unwrap()
+            .expect("every ParetoSolution must be strictly feasible");
+        assert!((exact_obj - sol.objective).abs() < 1e-9);
+        assert_eq!(sol.axis_scores.len(), 2);
+        assert!((expected_axes[0] - sol.axis_scores[0]).abs() < 1e-9);
+        assert!((expected_axes[1] - sol.axis_scores[1]).abs() < 1e-9);
+    }
+
+    // No pair in the curated archive may strictly dominate another on active axes.
+    for (i, u) in archive.solutions.iter().enumerate() {
+        for (j, v) in archive.solutions.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let weakly_dom = (0..2).all(|a| u.axis_scores[a] <= v.axis_scores[a] + 1e-6);
+            let strictly_better = (0..2).any(|a| u.axis_scores[a] < v.axis_scores[a] - 1e-6);
+            assert!(
+                !(weakly_dom && strictly_better),
+                "solution {i} ({:?}) strictly dominates solution {j} ({:?})",
+                u.axis_scores,
+                v.axis_scores
+            );
+        }
+    }
+
+    // At least one ParetoArchive event was emitted, strictly before final Snapshot & Finished.
+    let pareto_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| matches!(ev, IrSolverEvent::ParetoArchive(_)).then_some(idx))
+        .collect();
+    assert!(!pareto_indices.is_empty(), "expected ParetoArchive events");
+    let last_pareto_idx = *pareto_indices.last().unwrap();
+    assert!(
+        last_pareto_idx < events.len() - 2,
+        "last ParetoArchive (idx {last_pareto_idx}) must precede final Snapshot (idx {}) and Finished",
+        events.len() - 2
+    );
+    assert_eq!(
+        events[last_pareto_idx],
+        IrSolverEvent::ParetoArchive(archive.clone())
+    );
+}
+
+#[test]
+fn pareto_inactivity_rules_emit_zero_archives() {
+    let (model, plan, pareto_plan) = build_bicriteria_tradeoff_model(6);
+
+    // 1. `stop_on_first_solution == true` disables capture even with a 2-axis plan.
+    let cfg_first = HeuristicConfig {
+        seed: 0x8300_0002,
+        stop_on_first_solution: true,
+        ..Default::default()
+    };
+    let mut events_first = Vec::new();
+    let out_first = HeuristicSolver::solve_with_pareto_events(
+        &model,
+        &plan,
+        Some(&pareto_plan),
+        &cfg_first,
+        &CancelToken::new(),
+        |ev| events_first.push(ev),
+    )
+    .unwrap();
+    verify_event_stream_invariants(&model, &events_first, &out_first);
+    assert!(out_first.pareto_archive.is_empty());
+    assert!(
+        !events_first
+            .iter()
+            .any(|ev| matches!(ev, IrSolverEvent::ParetoArchive(_)))
+    );
+
+    // 2. `pareto.enabled == false` disables capture.
+    let cfg_disabled = HeuristicConfig {
+        seed: 0x8300_0003,
+        max_restarts: Some(6),
+        pareto: crate::ParetoConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut events_disabled = Vec::new();
+    let out_disabled = HeuristicSolver::solve_with_pareto_events(
+        &model,
+        &plan,
+        Some(&pareto_plan),
+        &cfg_disabled,
+        &CancelToken::new(),
+        |ev| events_disabled.push(ev),
+    )
+    .unwrap();
+    verify_event_stream_invariants(&model, &events_disabled, &out_disabled);
+    assert!(out_disabled.pareto_archive.is_empty());
+    assert!(
+        !events_disabled
+            .iter()
+            .any(|ev| matches!(ev, IrSolverEvent::ParetoArchive(_)))
+    );
+
+    // 3. Single active axis (`<= 1`) disables capture.
+    let one_axis_plan = crate::ParetoPlan::from_model(&model, 2, |_| Some(0));
+    assert!(!one_axis_plan.is_meaningful());
+    let cfg_anytime = HeuristicConfig {
+        seed: 0x8300_0004,
+        max_restarts: Some(6),
+        ..Default::default()
+    };
+    let mut events_one = Vec::new();
+    let out_one = HeuristicSolver::solve_with_pareto_events(
+        &model,
+        &plan,
+        Some(&one_axis_plan),
+        &cfg_anytime,
+        &CancelToken::new(),
+        |ev| events_one.push(ev),
+    )
+    .unwrap();
+    verify_event_stream_invariants(&model, &events_one, &out_one);
+    assert!(out_one.pareto_archive.is_empty());
+    assert!(
+        !events_one
+            .iter()
+            .any(|ev| matches!(ev, IrSolverEvent::ParetoArchive(_)))
+    );
+
+    // 4. Legacy `solve_with_events` (`pareto_plan = None`) disables capture.
+    let mut events_none = Vec::new();
+    let out_none = HeuristicSolver::solve_with_events(
+        &model,
+        &plan,
+        &cfg_anytime,
+        &CancelToken::new(),
+        |ev| events_none.push(ev),
+    )
+    .unwrap();
+    verify_event_stream_invariants(&model, &events_none, &out_none);
+    assert!(out_none.pareto_archive.is_empty());
+    assert!(
+        !events_none
+            .iter()
+            .any(|ev| matches!(ev, IrSolverEvent::ParetoArchive(_)))
+    );
+}

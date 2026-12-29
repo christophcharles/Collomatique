@@ -23,7 +23,8 @@ use collomatique_ilp::ProblemDesc;
 use collomatique_ilp::solvers::StopReason;
 use collomatique_ir_solver::{CancelToken, CooperativeHub, ExactProof};
 use collomatique_model_ir::{
-    CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel, lower_to_ilp_problem_with_desc,
+    CompiledEvaluator, EvalScratch, IlpColumnMap, IrModel, ObjectiveAxisMap,
+    lower_to_ilp_problem_with_desc,
 };
 
 use crate::config::{CooperativeConfig, EngineMode, resolve_exact_disable_heuristics};
@@ -117,6 +118,7 @@ pub(crate) struct PreparedExactProblem {
     pub(crate) highs_time_limit_secs: Option<f64>,
     pub(crate) sync: ExactSyncState,
     pub(crate) scratch: EvalScratch,
+    pub(crate) axis_scratch: Vec<f64>,
 }
 
 /// Anti-echo synchronization state between [`CooperativeHub`] and an exact ILP solver.
@@ -515,6 +517,8 @@ where
 
     let disable_heuristics = resolve_exact_disable_heuristics(config, warm_start.is_some());
 
+    let axis_scratch = vec![0.0; hub.pareto_axis_map().map_or(0, ObjectiveAxisMap::num_axes)];
+
     telemetry.phase = ExactPhase::Starting;
     telemetry.status_detail = None;
     emit_status(telemetry, hub, on_telemetry);
@@ -527,12 +531,14 @@ where
         highs_time_limit_secs,
         sync,
         scratch,
+        axis_scratch,
     }))
 }
 
 /// Validate a raw exact-solver ILP solution vector using [`IlpColumnMap`] and
 /// [`CompiledEvaluator`] (zero blind trust in solver floats), record its exact objective
-/// in `sync`, and submit it to [`CooperativeHub`].
+/// in `sync`, and submit it (with optional per-axis scores) to [`CooperativeHub`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_accept_exact_solution<B, E, C, O>(
     model: &IrModel<B, E, C, O>,
     evaluator: &CompiledEvaluator<B, C, O>,
@@ -541,6 +547,7 @@ pub(crate) fn try_accept_exact_solution<B, E, C, O>(
     sync: &mut ExactSyncState,
     ilp_solution: &[f64],
     scratch: &mut EvalScratch,
+    axis_scratch: &mut [f64],
 ) -> ExactSolutionAcceptance
 where
     B: Hash + Eq,
@@ -549,16 +556,20 @@ where
     let Some(base_values) = ilp_map.extract_base_values(model, ilp_solution) else {
         return ExactSolutionAcceptance::REJECTED;
     };
-    let Ok(true) = evaluator.is_feasible(&base_values, scratch) else {
-        return ExactSolutionAcceptance::REJECTED;
-    };
-    let Ok(exact_obj) = evaluator.eval_objective(&base_values, scratch) else {
+    let axis_map = hub.pareto_axis_map();
+    let Ok(Some(exact_obj)) =
+        evaluator.check_and_eval_objective_with_axes(&base_values, axis_map, axis_scratch, scratch)
+    else {
         return ExactSolutionAcceptance::REJECTED;
     };
     if !exact_obj.is_finite() {
         return ExactSolutionAcceptance::REJECTED;
     }
-    let improved_global = hub.submit_external_incumbent(&base_values, exact_obj);
+    let improved_global = hub.submit_external_incumbent_with_axes(
+        &base_values,
+        exact_obj,
+        axis_map.map(|_| &*axis_scratch),
+    );
     let is_genuine_exact_discovery = sync.record_exact_report(exact_obj, improved_global);
     ExactSolutionAcceptance {
         verified: true,
@@ -615,6 +626,7 @@ pub(crate) fn apply_exact_progress<B, E, C, O>(
     hub: &CooperativeHub<'_>,
     sync: &mut ExactSyncState,
     scratch: &mut EvalScratch,
+    axis_scratch: &mut [f64],
     telemetry: &mut ExactTelemetry,
     progress: ExactProgressUpdate<'_>,
 ) -> bool
@@ -632,7 +644,16 @@ where
     if progress.incumbent_is_fresh
         && let Some(sol) = progress.incumbent_solution
     {
-        let acc = try_accept_exact_solution(model, evaluator, ilp_map, hub, sync, sol, scratch);
+        let acc = try_accept_exact_solution(
+            model,
+            evaluator,
+            ilp_map,
+            hub,
+            sync,
+            sol,
+            scratch,
+            axis_scratch,
+        );
         if let Some(exact_obj) = acc.exact_objective {
             update_verified_best_objective(&mut telemetry.exact_best_objective, exact_obj);
             verified_this_step = true;
@@ -691,6 +712,7 @@ pub(crate) fn finalize_exact_result<B, E, C, O>(
     hub: &CooperativeHub<'_>,
     sync: &mut ExactSyncState,
     scratch: &mut EvalScratch,
+    axis_scratch: &mut [f64],
     mode: EngineMode,
     stop_expected: bool,
     final_result: Option<ExactResult>,
@@ -718,7 +740,16 @@ where
         .solution
         .as_deref()
         .map_or(ExactSolutionAcceptance::REJECTED, |sol| {
-            try_accept_exact_solution(model, evaluator, ilp_map, hub, sync, sol, scratch)
+            try_accept_exact_solution(
+                model,
+                evaluator,
+                ilp_map,
+                hub,
+                sync,
+                sol,
+                scratch,
+                axis_scratch,
+            )
         });
     let final_solution_verified = acc.verified;
 
@@ -996,6 +1027,7 @@ mod tests {
                     &mut sync,
                     &mid,
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(acc_mid.verified);
                 assert!(!acc_mid.improved_global);
@@ -1014,6 +1046,7 @@ mod tests {
                     &mut sync,
                     &injected_opt,
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(acc_echo.verified);
                 assert!(!acc_echo.improved_global);
@@ -1068,6 +1101,7 @@ mod tests {
                     &mut sync,
                     &vec![0.0; num_cols + 1],
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(!rej_len.verified);
                 assert!(!rej_len.improved_global);
@@ -1086,6 +1120,7 @@ mod tests {
                         &mut sync,
                         &bad_frac,
                         &mut scratch,
+                        &mut [],
                     )
                     .verified
                 );
@@ -1102,6 +1137,7 @@ mod tests {
                         &mut sync,
                         &bad_oob,
                         &mut scratch,
+                        &mut [],
                     )
                     .verified
                 );
@@ -1117,6 +1153,7 @@ mod tests {
                         &mut sync,
                         &bad_infeas,
                         &mut scratch,
+                        &mut [],
                     )
                     .verified
                 );
@@ -1134,6 +1171,7 @@ mod tests {
                     &mut sync,
                     &sol_1,
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(acc1.verified);
                 assert!(acc1.improved_global);
@@ -1217,6 +1255,7 @@ mod tests {
                     &mut sync,
                     &injected2,
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(echo_acc.verified);
                 assert!(!echo_acc.improved_global);
@@ -1273,6 +1312,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     &mut telemetry,
                     ExactProgressUpdate {
                         best_bound: 5.5,
@@ -1301,6 +1341,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     &mut telemetry,
                     ExactProgressUpdate {
                         best_bound: 6.0,
@@ -1326,6 +1367,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     &mut telemetry,
                     ExactProgressUpdate {
                         best_bound: 5.0,
@@ -1350,6 +1392,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     &mut telemetry,
                     ExactProgressUpdate {
                         best_bound: 6.0,
@@ -1404,6 +1447,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::HybridCooperative,
                     false,
                     Some(ExactResult {
@@ -1457,6 +1501,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::HybridCooperative,
                     false,
                     Some(ExactResult {
@@ -1516,6 +1561,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::HybridCooperative,
                     false,
                     Some(ExactResult {
@@ -1574,6 +1620,7 @@ mod tests {
                     &mut sync,
                     &opt_ilp_sol,
                     &mut scratch,
+                    &mut [],
                 );
                 assert!(acc.is_genuine_exact_discovery);
                 assert!(acc.improved_global);
@@ -1611,6 +1658,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::HybridCooperative,
                     false,
                     Some(ExactResult {
@@ -1674,6 +1722,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::HybridCooperative,
                     false,
                     Some(ExactResult {
@@ -1726,6 +1775,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::ExactOnly,
                     true,
                     Some(ExactResult {
@@ -1777,6 +1827,7 @@ mod tests {
                     hub,
                     &mut sync,
                     &mut scratch,
+                    &mut [],
                     EngineMode::ExactOnly,
                     false,
                     None,
@@ -1798,5 +1849,109 @@ mod tests {
             .cloned()
             .expect("expected Failed status on disconnect");
         assert_eq!(last_disc.phase, ExactPhase::Failed);
+    }
+
+    #[test]
+    fn try_accept_exact_solution_captures_external_exact_axis_champion_in_pareto() {
+        use collomatique_ir_solver::{
+            IncumbentSource, ParetoPlan, ParetoRole, run_cooperative_portfolio_with_pareto,
+        };
+        use collomatique_model_ir::{IrBuilder, LinPred, ObjectiveWeight, VarKind};
+
+        // 3 binary vars, x0 + x1 + x2 >= 1:
+        // - Axis 0 (tag 0): 10*x0 + 2*x1 + 1*x2
+        // - Axis 1 (tag 1): 1*x0 + 10*x1 + 4*x2
+        // Solutions:
+        // - [0, 0, 1]: axis0 = 1, axis1 = 4, total = 5 (GlobalBest!)
+        // - [1, 0, 0]: axis0 = 10, axis1 = 1, total = 11 (worse scalar, strictly better on Axis 1!)
+        let mut b = IrBuilder::<String, String, String, usize>::new();
+        let x0 = b.declare_base_var("x0".into(), VarKind::Bool).unwrap();
+        let x1 = b.declare_base_var("x1".into(), VarKind::Bool).unwrap();
+        let x2 = b.declare_base_var("x2".into(), VarKind::Bool).unwrap();
+        let sum = b.lin_expr([(x0.into(), 1), (x1.into(), 1), (x2.into(), 1)], 0);
+        b.add_linear_constraint(LinPred::geq(sum, 1), "at_least_one".into());
+        let obj0 = b.lin_expr([(x0.into(), 10), (x1.into(), 2), (x2.into(), 1)], 0);
+        let obj1 = b.lin_expr([(x0.into(), 1), (x1.into(), 10), (x2.into(), 4)], 0);
+        b.add_objective_tagged(ObjectiveWeight::ONE, obj0, 0usize);
+        b.add_objective_tagged(ObjectiveWeight::ONE, obj1, 1usize);
+        let model = b.build().expect("valid bi-criteria model");
+
+        let plan = EpochPlan::single(&model);
+        let pareto_plan = ParetoPlan::from_model(&model, 2, |&tag| Some(tag));
+        let (_desc, ilp_map) = lower_to_ilp_problem_with_desc(&model).expect("ILP lowering");
+
+        let outcome = run_cooperative_portfolio_with_pareto(
+            &model,
+            &plan,
+            Some(&pareto_plan),
+            &HeuristicConfig::default(),
+            0,
+            &CancelToken::new(),
+            |_| {},
+            |hub, evaluator| -> Result<(), ()> {
+                let axis_map = hub
+                    .pareto_axis_map()
+                    .expect("hub must expose active pareto_axis_map");
+                assert_eq!(axis_map.num_axes(), 2);
+
+                let mut sync = ExactSyncState::new();
+                let mut scratch = evaluator.new_scratch();
+                let mut axis_scratch = vec![0.0; axis_map.num_axes()];
+
+                // 1. Accept global scalar optimum [0, 0, 1] (obj = 5, axes = [1, 4]).
+                let opt_ilp = ilp_map
+                    .reconstruct_ilp_values(&model, evaluator, &[0, 0, 1], &mut scratch)
+                    .expect("reconstruct [0, 0, 1]");
+                let acc_opt = try_accept_exact_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &opt_ilp,
+                    &mut scratch,
+                    &mut axis_scratch,
+                );
+                assert!(acc_opt.verified);
+                assert!(acc_opt.improved_global);
+                assert_eq!(acc_opt.exact_objective, Some(5.0));
+
+                // 2. Accept worse-scalar Axis 1 champion [1, 0, 0] (obj = 11, axes = [10, 1]).
+                //    Must NOT improve global best, yet MUST enter ParetoFront as ExternalExact!
+                let champ_ilp = ilp_map
+                    .reconstruct_ilp_values(&model, evaluator, &[1, 0, 0], &mut scratch)
+                    .expect("reconstruct [1, 0, 0]");
+                let acc_champ = try_accept_exact_solution(
+                    &model,
+                    evaluator,
+                    &ilp_map,
+                    hub,
+                    &mut sync,
+                    &champ_ilp,
+                    &mut scratch,
+                    &mut axis_scratch,
+                );
+                assert!(acc_champ.verified);
+                assert!(!acc_champ.improved_global);
+                assert_eq!(acc_champ.exact_objective, Some(11.0));
+                Ok(())
+            },
+        )
+        .expect("cooperative pareto run succeeded");
+
+        let archive = &outcome.pareto_archive;
+        assert_eq!(archive.len(), 2);
+        assert_eq!(archive.solutions[0].role, ParetoRole::GlobalBest);
+        assert_eq!(archive.solutions[0].base_values, vec![0, 0, 1]);
+        assert_eq!(archive.solutions[0].axis_scores, vec![1.0, 4.0]);
+        assert_eq!(archive.solutions[0].source, IncumbentSource::ExternalExact);
+
+        assert_eq!(
+            archive.solutions[1].role,
+            ParetoRole::AxisChampion { axes: vec![1] }
+        );
+        assert_eq!(archive.solutions[1].base_values, vec![1, 0, 0]);
+        assert_eq!(archive.solutions[1].axis_scores, vec![10.0, 1.0]);
+        assert_eq!(archive.solutions[1].source, IncumbentSource::ExternalExact);
     }
 }

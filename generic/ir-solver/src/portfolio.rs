@@ -9,19 +9,20 @@
 //! holding the state mutex across user callbacks:
 //!
 //! 1. `emitter` (outer lock) -> `state` (inner lock) -> drop `state` -> `(emitter.on_event)(...)` -> drop `emitter`.
-//! 2. Pure state operations (`finish_worker`, `sync_elites_into`) acquire ONLY `state`.
+//! 2. Pure state operations (`finish_worker`, `sync_elites_into`, `record_pareto_candidate`) acquire ONLY `state`.
 //! 3. Fast checks (`best_revision`, `is_internal_cancelled`, `cancel_siblings`) are lock-free atomics.
 
 use std::any::Any;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use collomatique_model_ir::{CompiledEvaluator, IrModel};
+use collomatique_model_ir::{CompiledEvaluator, IrModel, ObjectiveAxisMap};
 
 use crate::clock::MonotonicClock;
 use crate::lns::ElitePool;
+use crate::pareto::{ParetoConfig, ParetoFront, ParetoPlan, is_pareto_active};
 use crate::propagator::Propagator;
 use crate::search::{OBJECTIVE_IMPROVEMENT_EPS, PreparedProblem, SearchEngine};
 use crate::types::{
@@ -87,6 +88,9 @@ struct EventEmitter<'a> {
     on_event: &'a mut (dyn FnMut(IrSolverEvent) + Send),
     last_emitted_best_obj: Option<f64>,
     last_external_snapshot_ms: Option<u64>,
+    last_pareto_emit_ms: Option<u64>,
+    last_emitted_pareto_rev: u64,
+    pareto_ever_emitted: bool,
 }
 
 struct HubState {
@@ -100,6 +104,7 @@ struct HubState {
     proven_status: Option<ExactProof>,
     leader_worker: usize,
     shared_pool: ElitePool,
+    pareto_front: Option<ParetoFront>,
     root_fixed_mask: Vec<bool>,
     num_base_vars: usize,
     epoch_meta: Vec<(String, Option<usize>)>,
@@ -122,6 +127,7 @@ impl HubState {
         epoch_meta: Vec<(String, Option<usize>)>,
         original_constraints: usize,
         presolved_constraints: usize,
+        pareto_front: Option<ParetoFront>,
     ) -> Self {
         debug_assert_eq!(root_fixed_mask.len(), num_base_vars);
         let mut worker_stats = Vec::with_capacity(num_workers);
@@ -147,6 +153,7 @@ impl HubState {
                 num_base_vars,
                 total_free_vars,
             ),
+            pareto_front,
             root_fixed_mask,
             num_base_vars,
             epoch_meta,
@@ -258,14 +265,24 @@ pub(crate) trait PortfolioHub: Sync {
     fn best_revision(&self) -> u64;
     fn is_internal_cancelled(&self) -> bool;
     fn cancel_siblings(&self);
+    #[allow(clippy::too_many_arguments)]
     fn publish_incumbent(
         &self,
         worker_id: usize,
         values: &[i64],
         obj: f64,
+        axis_scores: Option<&[f64]>,
         root_fixed_mask: &[bool],
         stats: &SolverStats,
     ) -> (bool, u64, u64);
+    fn record_pareto_candidate(
+        &self,
+        worker_id: usize,
+        values: &[i64],
+        obj: f64,
+        axis_scores: &[f64],
+        found_at_ms: u64,
+    );
     fn relay_snapshot(&self, worker_id: usize, snap: VisualSnapshot, stats: &SolverStats);
     fn finish_worker(
         &self,
@@ -288,6 +305,9 @@ pub(crate) struct SharedEliteHub<'a> {
     state: Mutex<HubState>,
     best_condvar: Condvar,
     best_revision: AtomicU64,
+    pareto_dirty: AtomicBool,
+    pareto_emit_interval_ms: u64,
+    pareto_axis_map: Option<&'a ObjectiveAxisMap>,
     internal_cancel: CancelToken,
     start_clock: MonotonicClock,
     stop_on_first_solution: bool,
@@ -308,12 +328,25 @@ impl<'a> SharedEliteHub<'a> {
         presolved_constraints: usize,
         start_clock: MonotonicClock,
         stop_on_first_solution: bool,
+        pareto_plan: Option<&'a ParetoPlan>,
+        pareto_config: &ParetoConfig,
     ) -> Self {
+        let active_pareto_plan = if pareto_config.enabled && !stop_on_first_solution {
+            pareto_plan.filter(|p| p.is_meaningful())
+        } else {
+            None
+        };
+        let pareto_front = active_pareto_plan.map(|p| ParetoFront::new(p, pareto_config.clone()));
+        let pareto_axis_map = active_pareto_plan.map(ParetoPlan::axis_map);
+
         Self {
             emitter: Mutex::new(EventEmitter {
                 on_event,
                 last_emitted_best_obj: None,
                 last_external_snapshot_ms: None,
+                last_pareto_emit_ms: None,
+                last_emitted_pareto_rev: 0,
+                pareto_ever_emitted: false,
             }),
             state: Mutex::new(HubState::new(
                 heuristic_workers,
@@ -324,13 +357,58 @@ impl<'a> SharedEliteHub<'a> {
                 epoch_meta,
                 original_constraints,
                 presolved_constraints,
+                pareto_front,
             )),
             best_condvar: Condvar::new(),
             best_revision: AtomicU64::new(0),
+            pareto_dirty: AtomicBool::new(false),
+            pareto_emit_interval_ms: pareto_config.emit_interval_ms,
+            pareto_axis_map,
             internal_cancel: CancelToken::new(),
             start_clock,
             stop_on_first_solution,
             heuristic_workers,
+        }
+    }
+
+    /// Emit a throttled [`IrSolverEvent::ParetoArchive`] while reusing the ALREADY-HELD `emitter`
+    /// mutex guard (never re-acquires `self.emitter.lock()`).
+    ///
+    /// Preserves strict lock order (`emitter -> state -> drop(state) -> on_event`) and clears
+    /// `self.pareto_dirty` strictly inside `self.state` so no concurrent worker insertion can be
+    /// lost.
+    fn maybe_emit_pareto_archive_locked(&self, emitter: &mut EventEmitter<'a>, force: bool) {
+        if !force && !self.pareto_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let now_ms = self.start_clock.elapsed_ms();
+        if !force
+            && emitter
+                .last_pareto_emit_ms
+                .is_some_and(|prev| now_ms.saturating_sub(prev) < self.pareto_emit_interval_ms)
+        {
+            return;
+        }
+        let maybe_archive = {
+            let state = self.lock_state();
+            self.pareto_dirty.store(false, Ordering::Release);
+            state.pareto_front.as_ref().and_then(|front| {
+                let rev = front.revision();
+                if rev != emitter.last_emitted_pareto_rev {
+                    Some((rev, front.build_curated_archive()))
+                } else {
+                    None
+                }
+            })
+        };
+        // `state` is dropped strictly BEFORE `(emitter.on_event)(...)`.
+        if let Some((rev, archive)) = maybe_archive
+            && (archive.solutions.len() >= 2 || emitter.pareto_ever_emitted)
+        {
+            emitter.last_pareto_emit_ms = Some(now_ms);
+            emitter.last_emitted_pareto_rev = rev;
+            emitter.pareto_ever_emitted = true;
+            (emitter.on_event)(IrSolverEvent::ParetoArchive(archive));
         }
     }
 
@@ -364,15 +442,22 @@ impl<'a> SharedEliteHub<'a> {
     }
 
     /// Finalize on the calling thread after all scoped workers have joined: emit any pending
-    /// incumbent, stamp aggregated stats onto each worker's final snapshot (leader last), emit
+    /// incumbent, emit the final curated `ParetoArchive` (strictly before final snapshots),
+    /// stamp aggregated stats onto each worker's final snapshot (leader last), emit
     /// final `Snapshot`s and `Finished`, and return the terminal [`SolveOutcome`].
     fn finalize(self, outcomes: &[WorkerRunResult], stop_on_first_solution: bool) -> SolveOutcome {
         self.emit_latest_incumbent_if_newer();
 
-        let (final_snaps, final_outcome) = {
+        let (final_pareto, final_snaps, final_outcome) = {
             let mut state = self.lock_state();
+            self.pareto_dirty.store(false, Ordering::Release);
             let mut final_stats = state.aggregated_stats(self.start_clock.elapsed_ms());
             let global_best = state.best_solution.clone();
+            let final_pareto = state
+                .pareto_front
+                .as_ref()
+                .map(ParetoFront::build_curated_archive)
+                .unwrap_or_default();
 
             let status = match (state.proven_status, global_best.as_ref()) {
                 (Some(ExactProof::Optimal), Some(best)) => {
@@ -442,12 +527,19 @@ impl<'a> SharedEliteHub<'a> {
                 status,
                 best_solution: global_best,
                 stats: final_stats,
-                pareto_archive: Default::default(),
+                pareto_archive: final_pareto.clone(),
             };
-            (final_snaps, outcome)
+            (final_pareto, final_snaps, outcome)
         };
 
         if let Ok(mut emitter) = self.emitter.lock() {
+            if final_pareto.revision != emitter.last_emitted_pareto_rev
+                && (final_pareto.solutions.len() >= 2 || emitter.pareto_ever_emitted)
+            {
+                emitter.last_emitted_pareto_rev = final_pareto.revision;
+                emitter.pareto_ever_emitted = true;
+                (emitter.on_event)(IrSolverEvent::ParetoArchive(final_pareto));
+            }
             for snap in final_snaps {
                 (emitter.on_event)(IrSolverEvent::Snapshot(snap));
             }
@@ -481,6 +573,8 @@ impl<'a> CooperativeHub<'a> {
         presolved_constraints: usize,
         start_clock: MonotonicClock,
         stop_on_first_solution: bool,
+        pareto_plan: Option<&'a ParetoPlan>,
+        pareto_config: &ParetoConfig,
     ) -> Self {
         Self {
             inner: SharedEliteHub::new(
@@ -495,8 +589,16 @@ impl<'a> CooperativeHub<'a> {
                 presolved_constraints,
                 start_clock,
                 stop_on_first_solution,
+                pareto_plan,
+                pareto_config,
             ),
         }
+    }
+
+    /// Borrow the active dense [`ObjectiveAxisMap`] when passive Pareto capture is active.
+    #[inline]
+    pub fn pareto_axis_map(&self) -> Option<&ObjectiveAxisMap> {
+        self.inner.pareto_axis_map
     }
 
     /// Submit a verified feasible assignment produced by an external backend.
@@ -506,6 +608,21 @@ impl<'a> CooperativeHub<'a> {
     /// (updating `best_revision`, waking waiters on `Condvar`, emitting `Incumbent`, and
     /// also emitting a synthesized `VisualSnapshot` when `heuristic_workers == 0`).
     pub fn submit_external_incumbent(&self, base_values: &[i64], objective: f64) -> bool {
+        self.submit_external_incumbent_with_axes(base_values, objective, None)
+    }
+
+    /// Submit a verified feasible assignment produced by an external backend together with its
+    /// optional per-axis objective scores (`axis_scores`) for atomic Pareto archive capture.
+    ///
+    /// Updates `best_solution` and `pareto_front` atomically under the same `state` lock, then
+    /// emits `Incumbent`, optional `Snapshot`, and throttled `ParetoArchive` after dropping
+    /// `state` (preserving `emitter -> state -> drop(state) -> on_event`).
+    pub fn submit_external_incumbent_with_axes(
+        &self,
+        base_values: &[i64],
+        objective: f64,
+        axis_scores: Option<&[f64]>,
+    ) -> bool {
         if !objective.is_finite() {
             return false;
         }
@@ -557,6 +674,18 @@ impl<'a> CooperativeHub<'a> {
                     };
                     state.best_solution = Some(incumbent.clone());
 
+                    if let (Some(front), Some(axes)) = (state.pareto_front.as_mut(), axis_scores)
+                        && front.insert_global_best(
+                            base_values,
+                            objective,
+                            axes,
+                            elapsed_ms,
+                            IncumbentSource::ExternalExact,
+                        )
+                    {
+                        self.inner.pareto_dirty.store(true, Ordering::Release);
+                    }
+
                     if self.inner.stop_on_first_solution {
                         self.inner.internal_cancel.cancel();
                     }
@@ -570,12 +699,24 @@ impl<'a> CooperativeHub<'a> {
                     };
 
                     (true, true, Some(incumbent), maybe_snap)
-                } else if pool_inserted {
-                    let next_rev = state.best_revision.wrapping_add(1);
-                    state.best_revision = next_rev;
-                    self.inner.best_revision.store(next_rev, Ordering::Release);
-                    (false, false, None, None)
                 } else {
+                    if let (Some(front), Some(axes)) = (state.pareto_front.as_mut(), axis_scores) {
+                        let elapsed_ms = self.inner.start_clock.elapsed_ms();
+                        if front.try_insert_candidate(
+                            base_values,
+                            objective,
+                            axes,
+                            elapsed_ms,
+                            IncumbentSource::ExternalExact,
+                        ) {
+                            self.inner.pareto_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    if pool_inserted {
+                        let next_rev = state.best_revision.wrapping_add(1);
+                        state.best_revision = next_rev;
+                        self.inner.best_revision.store(next_rev, Ordering::Release);
+                    }
                     (false, false, None, None)
                 }
             }
@@ -599,6 +740,8 @@ impl<'a> CooperativeHub<'a> {
             emitter.last_external_snapshot_ms = Some(snap.stats.elapsed_ms);
             (emitter.on_event)(IrSolverEvent::Snapshot(snap));
         }
+        self.inner
+            .maybe_emit_pareto_archive_locked(&mut emitter, false);
 
         accepted_global
     }
@@ -643,6 +786,8 @@ impl<'a> CooperativeHub<'a> {
                 emitter.last_external_snapshot_ms = Some(now_ms);
                 (emitter.on_event)(IrSolverEvent::Snapshot(snap));
             }
+            self.inner
+                .maybe_emit_pareto_archive_locked(&mut emitter, false);
             return;
         }
 
@@ -803,6 +948,7 @@ impl PortfolioHub for SharedEliteHub<'_> {
         worker_id: usize,
         values: &[i64],
         obj: f64,
+        axis_scores: Option<&[f64]>,
         root_fixed_mask: &[bool],
         stats: &SolverStats,
     ) -> (bool, u64, u64) {
@@ -849,17 +995,43 @@ impl PortfolioHub for SharedEliteHub<'_> {
                     };
                     state.best_solution = Some(incumbent.clone());
 
+                    if let (Some(front), Some(axes)) = (state.pareto_front.as_mut(), axis_scores)
+                        && front.insert_global_best(
+                            values,
+                            obj,
+                            axes,
+                            elapsed_ms,
+                            IncumbentSource::HeuristicWorker(worker_id),
+                        )
+                    {
+                        self.pareto_dirty.store(true, Ordering::Release);
+                    }
+
                     if self.stop_on_first_solution {
                         self.internal_cancel.cancel();
                     }
                     (true, prev_rev, next_rev, Some(incumbent))
-                } else if pool_inserted {
-                    let next_rev = prev_rev.wrapping_add(1);
-                    state.best_revision = next_rev;
-                    self.best_revision.store(next_rev, Ordering::Release);
-                    (false, prev_rev, next_rev, None)
                 } else {
-                    (false, prev_rev, prev_rev, None)
+                    if let (Some(front), Some(axes)) = (state.pareto_front.as_mut(), axis_scores) {
+                        let elapsed_ms = self.start_clock.elapsed_ms();
+                        if front.try_insert_candidate(
+                            values,
+                            obj,
+                            axes,
+                            elapsed_ms,
+                            IncumbentSource::HeuristicWorker(worker_id),
+                        ) {
+                            self.pareto_dirty.store(true, Ordering::Release);
+                        }
+                    }
+                    if pool_inserted {
+                        let next_rev = prev_rev.wrapping_add(1);
+                        state.best_revision = next_rev;
+                        self.best_revision.store(next_rev, Ordering::Release);
+                        (false, prev_rev, next_rev, None)
+                    } else {
+                        (false, prev_rev, prev_rev, None)
+                    }
                 }
             }
         };
@@ -878,8 +1050,31 @@ impl PortfolioHub for SharedEliteHub<'_> {
             emitter.last_emitted_best_obj = Some(inc.objective);
             (emitter.on_event)(IrSolverEvent::Incumbent(inc));
         }
+        self.maybe_emit_pareto_archive_locked(&mut emitter, false);
 
         (became_leader, prev_rev, new_rev)
+    }
+
+    fn record_pareto_candidate(
+        &self,
+        worker_id: usize,
+        values: &[i64],
+        obj: f64,
+        axis_scores: &[f64],
+        found_at_ms: u64,
+    ) {
+        let mut state = self.lock_state();
+        if let Some(front) = state.pareto_front.as_mut()
+            && front.try_insert_candidate(
+                values,
+                obj,
+                axis_scores,
+                found_at_ms,
+                IncumbentSource::HeuristicWorker(worker_id),
+            )
+        {
+            self.pareto_dirty.store(true, Ordering::Release);
+        }
     }
 
     fn relay_snapshot(&self, worker_id: usize, mut snap: VisualSnapshot, stats: &SolverStats) {
@@ -907,6 +1102,7 @@ impl PortfolioHub for SharedEliteHub<'_> {
 
         // `state` lock is dropped before invoking `on_event`.
         (emitter.on_event)(IrSolverEvent::Snapshot(snap));
+        self.maybe_emit_pareto_archive_locked(&mut emitter, false);
     }
 
     fn finish_worker(
@@ -1001,16 +1197,34 @@ impl<'a> PortfolioWorker<'a> {
         &mut self,
         values: &[i64],
         obj: f64,
+        axis_scores: Option<&[f64]>,
         root_fixed_mask: &[bool],
         stats: &SolverStats,
     ) -> bool {
-        let (became_leader, prev_rev, new_rev) =
-            self.hub
-                .publish_incumbent(self.worker_id, values, obj, root_fixed_mask, stats);
+        let (became_leader, prev_rev, new_rev) = self.hub.publish_incumbent(
+            self.worker_id,
+            values,
+            obj,
+            axis_scores,
+            root_fixed_mask,
+            stats,
+        );
         if prev_rev == self.last_seen_revision {
             self.last_seen_revision = new_rev;
         }
         became_leader
+    }
+
+    #[inline]
+    pub(crate) fn record_pareto_candidate(
+        &self,
+        values: &[i64],
+        obj: f64,
+        axis_scores: &[f64],
+        found_at_ms: u64,
+    ) {
+        self.hub
+            .record_pareto_candidate(self.worker_id, values, obj, axis_scores, found_at_ms);
     }
 
     #[inline]
@@ -1055,9 +1269,11 @@ impl Drop for CancelOnUnwind<'_> {
 
 /// Run a cooperative multi-worker portfolio solve over `workers >= 2` scoped threads sharing
 /// a single compiled [`PreparedProblem`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_portfolio<B, E, C, O, F>(
     model: &IrModel<B, E, C, O>,
     plan: &EpochPlan,
+    pareto_plan: Option<&ParetoPlan>,
     config: &HeuristicConfig,
     workers: usize,
     cancel: &CancelToken,
@@ -1097,6 +1313,7 @@ where
             &prepared.compiled,
             &prepared.obj_index,
             &prepared.evaluator,
+            pareto_plan,
             config,
             start_clock,
         );
@@ -1110,6 +1327,9 @@ where
         .map(|ep| (ep.label.clone(), ep.visual_week))
         .collect();
 
+    let active_pareto = is_pareto_active(config, pareto_plan)
+        .then_some(pareto_plan)
+        .flatten();
     let hub = SharedEliteHub::new(
         &mut on_event,
         workers,
@@ -1122,6 +1342,8 @@ where
         prepared.compiled.num_constraints(),
         start_clock,
         config.stop_on_first_solution,
+        active_pareto,
+        &config.pareto,
     );
 
     let worker_configs: Vec<HeuristicConfig> = (0..workers)
@@ -1144,6 +1366,7 @@ where
                     compiled_ref,
                     obj_index_ref,
                     evaluator_ref,
+                    active_pareto,
                     worker_cfg,
                     start_clock,
                     portfolio_worker,
@@ -1191,7 +1414,8 @@ where
 
 /// Run a bidirectional cooperative solve combining `heuristic_workers` (0, 1, or more)
 /// native heuristic threads with an external solver closure `run_external` (e.g. an in-process
-/// HiGHS coordinator) sharing a single [`CooperativeHub`] and [`CompiledEvaluator`].
+/// HiGHS coordinator) sharing a single [`CooperativeHub`] and [`CompiledEvaluator`], with
+/// optional passive multi-criteria [`ParetoPlan`] capture.
 ///
 /// - When `heuristic_workers == 0`, skips compiling [`crate::compile::CompiledProblem`] and
 ///   [`crate::objective::ObjectiveIndex`] altogether (building only [`CompiledEvaluator`]).
@@ -1201,9 +1425,10 @@ where
 /// - On external `Err(ext_err)` or panic in any thread, cancels all sibling threads via
 ///   [`CancelOnUnwind`] / [`CooperativeHub::cancel_all`] and propagates the error or panic.
 #[allow(clippy::too_many_arguments)]
-pub fn run_cooperative_portfolio<B, E, C, O, F, Ext, ExtErr>(
+pub fn run_cooperative_portfolio_with_pareto<B, E, C, O, F, Ext, ExtErr>(
     model: &IrModel<B, E, C, O>,
     plan: &EpochPlan,
+    pareto_plan: Option<&ParetoPlan>,
     config: &HeuristicConfig,
     heuristic_workers: usize,
     cancel: &CancelToken,
@@ -1221,6 +1446,9 @@ where
 {
     config.validate()?;
     let start_clock = MonotonicClock::start();
+    let active_pareto = is_pareto_active(config, pareto_plan)
+        .then_some(pareto_plan)
+        .flatten();
 
     if heuristic_workers == 0 {
         let evaluator = CompiledEvaluator::from_model(model);
@@ -1244,6 +1472,8 @@ where
             original_constraints,
             start_clock,
             config.stop_on_first_solution,
+            active_pareto,
+            &config.pareto,
         );
 
         if cancel.is_cancelled() {
@@ -1285,6 +1515,7 @@ where
             &prepared.compiled,
             &prepared.obj_index,
             &prepared.evaluator,
+            pareto_plan,
             config,
             start_clock,
         );
@@ -1312,6 +1543,8 @@ where
         prepared.compiled.num_constraints(),
         start_clock,
         config.stop_on_first_solution,
+        active_pareto,
+        &config.pareto,
     );
 
     let worker_configs: Vec<HeuristicConfig> = (0..heuristic_workers)
@@ -1338,6 +1571,7 @@ where
                     compiled_ref,
                     obj_index_ref,
                     evaluator_ref,
+                    active_pareto,
                     worker_cfg,
                     start_clock,
                     portfolio_worker,
@@ -1410,6 +1644,38 @@ where
     }
 
     Ok(hub.inner.finalize(&outcomes, config.stop_on_first_solution))
+}
+
+/// Convenience wrapper around [`run_cooperative_portfolio_with_pareto`] with `pareto_plan = None`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cooperative_portfolio<B, E, C, O, F, Ext, ExtErr>(
+    model: &IrModel<B, E, C, O>,
+    plan: &EpochPlan,
+    config: &HeuristicConfig,
+    heuristic_workers: usize,
+    cancel: &CancelToken,
+    on_event: F,
+    run_external: Ext,
+) -> Result<SolveOutcome, CooperativeError<ExtErr>>
+where
+    B: Hash + Eq + Clone + Sync,
+    E: Hash + Eq + Sync,
+    C: Clone + Sync,
+    O: Clone + Sync,
+    F: FnMut(IrSolverEvent) + Send,
+    Ext: FnOnce(&CooperativeHub<'_>, &CompiledEvaluator<B, C, O>) -> Result<(), ExtErr> + Send,
+    ExtErr: Send,
+{
+    run_cooperative_portfolio_with_pareto(
+        model,
+        plan,
+        None,
+        config,
+        heuristic_workers,
+        cancel,
+        on_event,
+        run_external,
+    )
 }
 
 #[cfg(test)]
@@ -2223,6 +2489,8 @@ mod tests {
             12,
             clock,
             false,
+            None,
+            &ParetoConfig::default(),
         );
         let mut w0 = PortfolioWorker::new(0, &hub);
         let mut w1 = PortfolioWorker::new(1, &hub);
@@ -2243,7 +2511,7 @@ mod tests {
             lns_improvements: 1,
             ..Default::default()
         };
-        assert!(w0.publish_incumbent(&w0_vals, 10.0, &root_fixed, &w0_stats));
+        assert!(w0.publish_incumbent(&w0_vals, 10.0, None, &root_fixed, &w0_stats));
         assert_eq!(hub.lock_state().leader_worker, 0);
         assert_eq!(hub.best_revision(), 1);
         assert_eq!(w0.last_seen_revision, 1);
@@ -3242,5 +3510,310 @@ mod tests {
             assert_eq!(snap.local_stats(), &snap.stats);
         }
         assert_eq!(snapshots.last().unwrap().stats, outcome.stats);
+    }
+
+    fn build_bicriteria_portfolio_model(
+        n: usize,
+    ) -> (IrModel<usize, String, String, usize>, EpochPlan, ParetoPlan) {
+        let mut b: IrBuilder<usize, String, String, usize> = IrBuilder::new();
+        let vars: Vec<_> = (0..n)
+            .map(|i| b.declare_base_var(i, VarKind::Bool).unwrap())
+            .collect();
+        let sum_all = b.lin_expr(vars.iter().map(|&v| (NodeId::Base(v), 1)), 0);
+        b.add_linear_constraint(LinPred::geq(sum_all, 1), "at_least_one".to_string());
+
+        let mut terms0 = Vec::with_capacity(n);
+        let mut terms1 = Vec::with_capacity(n);
+        let mut const1 = 0i64;
+        for (i, &v) in vars.iter().enumerate() {
+            let w0 = 10 + 2 * (i as i64);
+            let w1 = 25 - 3 * (i as i64).min(7);
+            terms0.push((NodeId::Base(v), w0));
+            terms1.push((NodeId::Base(v), -w1));
+            const1 += w1;
+        }
+        let expr0 = b.lin_expr(terms0, 0);
+        let expr1 = b.lin_expr(terms1, const1);
+        b.add_objective_tagged(ObjectiveWeight::ONE, expr0, 0usize);
+        b.add_objective_tagged(ObjectiveWeight::ONE, expr1, 1usize);
+
+        let model = b.build().expect("valid bi-criteria model");
+        let epochs: Vec<Epoch> = vars
+            .chunks(2)
+            .enumerate()
+            .map(|(ep_idx, chunk)| Epoch {
+                label: format!("E{ep_idx}"),
+                visual_week: Some(ep_idx),
+                vars: chunk.to_vec(),
+            })
+            .collect();
+        let plan = EpochPlan { epochs };
+        let pareto_plan = ParetoPlan::from_model(&model, 2, |&tag| Some(tag));
+        (model, plan, pareto_plan)
+    }
+
+    #[test]
+    fn portfolio_pareto_captures_tradeoffs_across_workers_with_throttling() {
+        let (model, plan, pareto_plan) = build_bicriteria_portfolio_model(8);
+
+        // 1. Standard 3-worker portfolio run with live Pareto streaming.
+        let cfg = HeuristicConfig {
+            seed: 0x8301_0001,
+            threads: Some(3),
+            max_restarts: Some(10),
+            snapshot_interval_ms: 5,
+            pareto: ParetoConfig {
+                emit_interval_ms: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut events = Vec::new();
+        let outcome = HeuristicSolver::solve_portfolio_with_pareto_events(
+            &model,
+            &plan,
+            Some(&pareto_plan),
+            &cfg,
+            &CancelToken::new(),
+            |ev| events.push(ev),
+        )
+        .expect("multi-thread pareto solve must succeed");
+
+        assert!(matches!(events.last(), Some(IrSolverEvent::Finished(out)) if out == &outcome));
+        assert!(
+            events.len() >= 2 && matches!(events[events.len() - 2], IrSolverEvent::Snapshot(_)),
+            "final Snapshot must immediately precede Finished"
+        );
+
+        let best = outcome
+            .best_solution
+            .as_ref()
+            .expect("expected feasible global incumbent");
+        let archive = &outcome.pareto_archive;
+        assert!(
+            archive.len() >= 2,
+            "expected >= 2 portfolio Pareto solutions, got {}",
+            archive.len()
+        );
+        assert_eq!(archive.solutions[0].role, crate::ParetoRole::GlobalBest);
+        assert_eq!(archive.solutions[0].base_values, best.base_values);
+        assert!((archive.solutions[0].objective - best.objective).abs() < 1e-9);
+
+        let eval = CompiledEvaluator::from_model(&model);
+        let mut scratch = eval.new_scratch();
+        let mut axis_out = vec![0.0; 2];
+        for sol in &archive.solutions {
+            let exact_obj = eval
+                .check_and_eval_objective_with_axes(
+                    &sol.base_values,
+                    Some(pareto_plan.axis_map()),
+                    &mut axis_out,
+                    &mut scratch,
+                )
+                .unwrap()
+                .expect("every portfolio Pareto solution must be feasible");
+            assert!((exact_obj - sol.objective).abs() < 1e-9);
+            assert!((axis_out[0] - sol.axis_scores[0]).abs() < 1e-9);
+            assert!((axis_out[1] - sol.axis_scores[1]).abs() < 1e-9);
+        }
+
+        // Verify strictly increasing revisions and strict ordering before final snapshots.
+        let mut prev_rev = 0u64;
+        let mut last_pareto_idx = None;
+        for (idx, ev) in events.iter().enumerate() {
+            if let IrSolverEvent::ParetoArchive(arch) = ev {
+                assert!(
+                    arch.revision > prev_rev,
+                    "ParetoArchive revisions must strictly increase: prev={prev_rev}, next={}",
+                    arch.revision
+                );
+                prev_rev = arch.revision;
+                last_pareto_idx = Some(idx);
+            }
+        }
+        let last_pareto_idx = last_pareto_idx.expect("expected at least one ParetoArchive event");
+        assert!(
+            last_pareto_idx < events.len() - 2,
+            "last ParetoArchive must precede final snapshots and Finished"
+        );
+        assert_eq!(
+            events[last_pareto_idx],
+            IrSolverEvent::ParetoArchive(archive.clone())
+        );
+
+        // 2. High `emit_interval_ms` throttles live emissions under incumbent/snapshot burst
+        //    without deadlock and still flushes the final curated archive in `finalize`.
+        let cfg_throttled = HeuristicConfig {
+            seed: 0x8301_0002,
+            threads: Some(3),
+            max_restarts: Some(12),
+            snapshot_interval_ms: 1,
+            pareto: ParetoConfig {
+                emit_interval_ms: 60_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut throttled_events = Vec::new();
+        let throttled_out = HeuristicSolver::solve_portfolio_with_pareto_events(
+            &model,
+            &plan,
+            Some(&pareto_plan),
+            &cfg_throttled,
+            &CancelToken::new(),
+            |ev| throttled_events.push(ev),
+        )
+        .expect("throttled portfolio pareto solve must succeed");
+        let pareto_count = throttled_events
+            .iter()
+            .filter(|ev| matches!(ev, IrSolverEvent::ParetoArchive(_)))
+            .count();
+        assert!(
+            (1..=2).contains(&pareto_count),
+            "expected at most 1 live + 1 final ParetoArchive under 60s throttle, got {pareto_count}"
+        );
+        assert!(throttled_out.pareto_archive.len() >= 2);
+        assert!(matches!(
+            throttled_events.last(),
+            Some(IrSolverEvent::Finished(out)) if out == &throttled_out
+        ));
+    }
+
+    #[test]
+    fn cooperative_exact_only_flushes_throttled_pareto_via_update_dual_bound() {
+        let (model, plan, pareto_plan) = build_bicriteria_portfolio_model(8);
+        let cfg = HeuristicConfig {
+            seed: 0x8301_0003,
+            stop_on_first_solution: false,
+            pareto: ParetoConfig {
+                emit_interval_ms: 25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let events: std::sync::Mutex<Vec<IrSolverEvent>> = std::sync::Mutex::new(Vec::new());
+        let emitted_after_second = std::sync::atomic::AtomicUsize::new(0);
+        let emitted_after_third = std::sync::atomic::AtomicUsize::new(0);
+        let emitted_after_dual_bound = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = run_cooperative_portfolio_with_pareto(
+            &model,
+            &plan,
+            Some(&pareto_plan),
+            &cfg,
+            0, // ExactOnly (`heuristic_workers == 0`)
+            &CancelToken::new(),
+            |ev| {
+                events.lock().unwrap().push(ev);
+            },
+            |hub, evaluator| -> Result<(), &'static str> {
+                let axis_map = hub
+                    .pareto_axis_map()
+                    .expect("Pareto axis map must be active in ExactOnly");
+                assert_eq!(axis_map.num_axes(), 2);
+                let mut scratch = evaluator.new_scratch();
+                let mut axes = vec![0.0; 2];
+
+                // Solution A: global scalar optimum [1, 1, 1, 0, 0, 0, 0, 0] (obj = 86).
+                let sol_a = vec![1, 1, 1, 0, 0, 0, 0, 0];
+                let obj_a = evaluator
+                    .check_and_eval_objective_with_axes(
+                        &sol_a,
+                        Some(axis_map),
+                        &mut axes,
+                        &mut scratch,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(hub.submit_external_incumbent_with_axes(&sol_a, obj_a, Some(&axes)));
+
+                // Solution B: Axis 0 champion [1, 0, 0, 0, 0, 0, 0, 0] (worse scalar, better axis 0).
+                let sol_b = vec![1, 0, 0, 0, 0, 0, 0, 0];
+                let obj_b = evaluator
+                    .check_and_eval_objective_with_axes(
+                        &sol_b,
+                        Some(axis_map),
+                        &mut axes,
+                        &mut scratch,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(!hub.submit_external_incumbent_with_axes(&sol_b, obj_b, Some(&axes)));
+
+                let count_pareto = || {
+                    events
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|e| matches!(e, IrSolverEvent::ParetoArchive(_)))
+                        .count()
+                };
+                emitted_after_second.store(count_pareto(), Ordering::SeqCst);
+
+                // Solution C: Axis 1 champion [1, 1, 1, 1, 1, 1, 1, 1] submitted immediately (< 25 ms).
+                // Must be captured in `pareto_front` (`pareto_dirty == true`) but throttled.
+                let sol_c = vec![1, 1, 1, 1, 1, 1, 1, 1];
+                let obj_c = evaluator
+                    .check_and_eval_objective_with_axes(
+                        &sol_c,
+                        Some(axis_map),
+                        &mut axes,
+                        &mut scratch,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(!hub.submit_external_incumbent_with_axes(&sol_c, obj_c, Some(&axes)));
+                emitted_after_third.store(count_pareto(), Ordering::SeqCst);
+
+                // Wait past `emit_interval_ms`, then tick `update_dual_bound` (no new incumbent).
+                std::thread::sleep(Duration::from_millis(35));
+                hub.update_dual_bound(obj_a, 42);
+                emitted_after_dual_bound.store(count_pareto(), Ordering::SeqCst);
+
+                assert!(hub.report_exact_proof(ExactProof::Optimal));
+                Ok(())
+            },
+        )
+        .expect("ExactOnly pareto cooperative run must succeed");
+
+        assert_eq!(outcome.status, SolveStatus::Optimal);
+        assert_eq!(
+            emitted_after_second.load(Ordering::SeqCst),
+            1,
+            "2nd distinct solution must trigger first live ParetoArchive"
+        );
+        assert_eq!(
+            emitted_after_third.load(Ordering::SeqCst),
+            1,
+            "3rd solution inside 25 ms window must be throttled"
+        );
+        assert_eq!(
+            emitted_after_dual_bound.load(Ordering::SeqCst),
+            2,
+            "update_dual_bound in ExactOnly must flush the throttled ParetoArchive live"
+        );
+
+        let archive = &outcome.pareto_archive;
+        assert_eq!(archive.len(), 3);
+        assert_eq!(archive.solutions[0].role, crate::ParetoRole::GlobalBest);
+        assert_eq!(
+            archive.solutions[0].base_values,
+            vec![1, 1, 1, 0, 0, 0, 0, 0]
+        );
+        for sol in &archive.solutions {
+            assert_eq!(sol.source, IncumbentSource::ExternalExact);
+        }
+
+        let captured = events.lock().unwrap();
+        assert!(matches!(
+            captured.last(),
+            Some(IrSolverEvent::Finished(out)) if out == &outcome
+        ));
+        assert!(
+            captured.len() >= 2
+                && matches!(captured[captured.len() - 2], IrSolverEvent::Snapshot(_))
+        );
     }
 }

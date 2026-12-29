@@ -27,7 +27,9 @@ pub use pareto::{
     is_pareto_active,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use portfolio::{CooperativeHub, run_cooperative_portfolio};
+pub use portfolio::{
+    CooperativeHub, run_cooperative_portfolio, run_cooperative_portfolio_with_pareto,
+};
 pub use search::HeuristicSolver;
 pub use types::{
     BaseVarVisualState, CancelToken, CooperativeError, DEFAULT_AUTO_MAX_THREADS, Epoch, EpochPlan,

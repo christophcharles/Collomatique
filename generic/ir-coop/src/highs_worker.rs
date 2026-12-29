@@ -310,6 +310,7 @@ where
         highs_time_limit_secs,
         mut sync,
         mut scratch,
+        mut axis_scratch,
     } = match prepare_exact_problem(
         model,
         evaluator,
@@ -442,6 +443,7 @@ where
             hub,
             &mut sync,
             &mut scratch,
+            &mut axis_scratch,
             &mut telemetry,
             ExactProgressUpdate {
                 best_bound: progress.dual_bound.unwrap_or(f64::NAN),
@@ -533,6 +535,7 @@ where
         hub,
         &mut sync,
         &mut scratch,
+        &mut axis_scratch,
         config.engine_mode,
         stop_expected,
         Some(exact_result),
