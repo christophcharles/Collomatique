@@ -15,7 +15,8 @@
 | **Plan 4d** — ILS (*Large Ruin* + Pool Élite) & Portefeuille multi-graines coopératif | `docs/plans/plan4d_ir_solver_ils_portfolio.md` | ✅ Terminé |
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
 | **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
-| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`) | *À rédiger* | ⏳ Prochaine étape |
+| **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | 📝 Planifié |
+| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, et éventuellement CoinCBC selon bilan 6b) | *À rédiger* | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -446,7 +447,18 @@ Chaque phase ci-dessous forme un **plan autonome**, livrable et mergé propremen
 
 ---
 
-### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — ⏳ Prochaine étape
+### Plan 6b — Intégration du backend exact HiGHS (*in-process* via `highs-sys`) — 📝 Planifié
+
+*Plan détaillé : `docs/plans/plan6b_highs_backend.md`.*
+
+- Ajout de `cmake` dans `pkgs/nix/collomatique.nix` et création du crate léger `generic/collo-highs` (glue Rust sûr autour de `highs-sys`, sources embarquées, compatible `wasm32-unknown-emscripten`, zéro C++ glue) avec chargement CSR `Highs_passMip`, warm-start, `mip_heuristic_effort = 0.0`, callbacks logs/progression/annulation/injection à chaud.
+- Généralisation de `generic/ir-coop` (`ExactBackend::{CoinCbc, Highs}`, `EngineMode::ExactOnly`, `ExactTelemetry`, `exact_common.rs`) et exécution *in-process* de HiGHS dans un thread dédié (`highs_worker.rs`, zéro sous-processus, multi-thread en mode exact seul).
+- Sélecteur **Moteur exact (CoinCBC / HiGHS)** dans `ConfigExtension` (Option A, un seul moteur exact actif à la fois) et libellés dynamiques du tableau de bord GTK4.
+- Benchmark comparatif A/B **CoinCBC nettoyé vs HiGHS** en vue de décider d'un éventuel retrait ultérieur de CoinCBC.
+
+---
+
+### Plan 7 — Bascule complète & suppression de l'ancien moteur de résolution — 📋 Planifié
 
 **Objectif** : remplacer définitivement l'ancien solveur dans Collomatique et nettoyer toute la dette transitoire, une fois la nouvelle UI (Plan 6) validée sur des cas réels.
 
@@ -481,7 +493,7 @@ Ces sujets sont volontairement **sortis de la feuille de route principale** afin
 - **Backends de résolution annexes (CP / ILP alternatifs)** :
   - **Pumpkin** (`ConSol-Lab/Pumpkin`, CP/LCG pur Rust, compatible WASM) : piste intéressante plus tard pour un éventuel portage Web/WASM ou un solveur CP sans C++.
   - **CP-SAT** (OR-Tools) : puissant mais packaging C++ lourd et hors WASM ; uniquement si un besoin concret se présente face à Heuristique + CoinCBC.
-  - **HiGHS** : basse priorité au vu des résultats terrain (plus lent que CoinCBC sans warm-start) ; à reconsidérer uniquement avec warm-start ou pour un besoin Emscripten/WASM.
+  - **HiGHS** : promu au **Plan 6b** (`docs/plans/plan6b_highs_backend.md`) en mode *in-process* coopératif avec warm-start et `mip_heuristic_effort = 0.0`, à évaluer face à CoinCBC nettoyé (avec perspective de simplifier le packaging et d'ouvrir la voie à Emscripten/WASM).
 - **Sort de `rooms/` et retrait éventuel de `generic/ilp-modeler` du workspace** :
   - `rooms/` est un code prototype/référence gelé sur lequel on ne passe pas de temps pour l'instant. On ne touchera à `rooms/constraints-rooms` (pour supprimer les crates `generic/ilp-modeler` et `generic/ilp-modeler-derive` du workspace) que si/quand ce sera utile.
 - **Chantiers métier orthogonaux (débloqués par l'IR, planifiables librement)** :
