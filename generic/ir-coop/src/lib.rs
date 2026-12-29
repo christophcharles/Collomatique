@@ -4,7 +4,7 @@
 //! in-process via `collo-highs`) around [`collomatique_ir_solver::CooperativeHub`].
 //!
 //! Strictly domain-agnostic with zero direct dependency on `collo-cbc`,
-//! `collomatique-ilp-modeler`, `collomatique-strategies`, or `colloscopes/*`.
+//! `collomatique-ilp-modeler`, or `colloscopes/*`.
 
 mod cbc_worker;
 pub mod config;

@@ -100,7 +100,7 @@ impl ViolationImplication for ConfiguredConstraintDesc {
 /// The modelization-relevant half of a solve request: the problem-scoping refinements (which
 /// periods and group lists to recompute, and whether to soften cross-period constraints). It is
 /// deliberately independent of the problem [`Parameters`] (the "what to solve" half) and of the
-/// conductor strategy (a solve-orchestration concern the caller carries alongside). Reconciled
+/// solver options (a solve-orchestration concern the caller carries alongside). Reconciled
 /// against the current [`Parameters`] by [`sanitize`] and fed into [`build_ir`].
 ///
 /// [`sanitize`]: SolveConfig::sanitize
