@@ -11,7 +11,7 @@ use adw::prelude::{AdwDialogExt, AlertDialogExt, AlertDialogExtManual};
 use gtk::glib;
 use gtk::pango;
 use gtk::prelude::{
-    BoxExt, ButtonExt, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
+    BoxExt, ButtonExt, Cast, CheckButtonExt, GridExt, GtkWindowExt, OrientableExt, WidgetExt,
 };
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
@@ -29,7 +29,6 @@ use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
-use crate::editor::ir_solver::IrSolveOptions;
 use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
 use crate::editor::ir_solver::cbc_console::ConsoleRingBuffer;
 use crate::editor::ir_solver::convergence_chart::{ConvergenceChart, ScaleMode, format_time_label};
@@ -42,6 +41,7 @@ use crate::editor::ir_solver::worker_views::{
     format_cbc_card_preview, format_cbc_metrics, format_count, format_gap, format_objective,
     valid_dual_bound,
 };
+use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
 /// Wall-clock refresh period for the elapsed timer and live convergence X-axis.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -57,6 +57,10 @@ const DASHBOARD_TAB: &str = "dashboard";
 
 /// Number of live console lines shown on the dashboard exact-solver summary card.
 const CBC_CARD_PREVIEW_LINES: usize = 4;
+
+/// Fixed width (px) of the right-hand score-breakdown column when the convergence
+/// chart is hidden (first-solution search mode).
+const BREAKDOWN_SIDEBAR_WIDTH: i32 = 320;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DialogPhase {
@@ -437,12 +441,26 @@ fn finalize_pending_exact_detail(backend: ExactBackend, status: SolveStatus) -> 
     }
 }
 
+/// Whether the dashboard should display the time-series convergence chart.
+///
+/// Hidden when stopping on the first feasible solution with at least one heuristic
+/// worker (a single point in time carries no meaningful curve). Kept visible for
+/// continuous optimization and for exact-only solves (HiGHS always optimizes
+/// continuously even if `FirstSolution` was selected).
+pub(crate) const fn should_show_convergence_chart(
+    stop_mode: IrSolveStopMode,
+    slot_plan: EngineSlotPlan,
+) -> bool {
+    !(matches!(stop_mode, IrSolveStopMode::FirstSolution) && slot_plan.heuristic_workers > 0)
+}
+
 /// Non-modal real-time cooperative IR + exact ILP solver dashboard window.
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
     title: String,
     phase: DialogPhase,
+    stop_mode: IrSolveStopMode,
     engine_mode: EngineMode,
     exact_backend: ExactBackend,
     slot_plan: EngineSlotPlan,
@@ -455,6 +473,11 @@ pub struct Dialog {
     // Imperative GTK4 containers mounted via `#[local_ref]` in `view!`.
     view_stack: adw::ViewStack,
     cards_strip_box: gtk::Box,
+    left_breakdown_slot: gtk::Box,
+    right_breakdown_slot: gtk::Box,
+    breakdown_card: gtk::Box,
+    breakdown_inner_title: gtk::Label,
+    breakdown_scroller: gtk::ScrolledWindow,
     breakdown_grid: gtk::Grid,
     minimap: ColloscopeMinimap,
     chart: ConvergenceChart,
@@ -597,6 +620,45 @@ impl Dialog {
         self.slot_plan.run_exact || self.effective_dual_bound().is_some()
     }
 
+    fn show_convergence_chart(&self) -> bool {
+        should_show_convergence_chart(self.stop_mode, self.slot_plan)
+    }
+
+    fn sync_breakdown_placement(&self) {
+        let show_chart = self.show_convergence_chart();
+        let target_slot = if show_chart {
+            &self.left_breakdown_slot
+        } else {
+            &self.right_breakdown_slot
+        };
+        if self.breakdown_card.parent().as_ref() != Some(target_slot.upcast_ref()) {
+            if let Some(prev_parent) = self.breakdown_card.parent()
+                && let Ok(prev_box) = prev_parent.downcast::<gtk::Box>()
+            {
+                prev_box.remove(&self.breakdown_card);
+            }
+            target_slot.append(&self.breakdown_card);
+        }
+        self.breakdown_inner_title.set_visible(show_chart);
+        self.breakdown_card.set_vexpand(!show_chart);
+        self.breakdown_scroller.set_vexpand(!show_chart);
+        if show_chart {
+            self.breakdown_scroller.set_max_content_height(140);
+            self.breakdown_scroller.set_margin_top(0);
+            self.breakdown_scroller.set_margin_bottom(8);
+            self.breakdown_scroller.set_margin_start(10);
+            self.breakdown_scroller.set_margin_end(10);
+            self.breakdown_grid.set_row_spacing(4);
+        } else {
+            self.breakdown_scroller.set_max_content_height(-1);
+            self.breakdown_scroller.set_margin_top(10);
+            self.breakdown_scroller.set_margin_bottom(10);
+            self.breakdown_scroller.set_margin_start(12);
+            self.breakdown_scroller.set_margin_end(12);
+            self.breakdown_grid.set_row_spacing(8);
+        }
+    }
+
     fn bound_and_gap_kpi(&self) -> String {
         format_bound_and_gap_kpi(
             &self.phase,
@@ -688,6 +750,7 @@ impl Dialog {
             name_label.set_xalign(0.0);
             name_label.set_hexpand(true);
             name_label.set_ellipsize(pango::EllipsizeMode::End);
+            name_label.set_max_width_chars(30);
 
             let score_text = format_objective(Some(item.score));
             let score_label = gtk::Label::new(Some(&score_text));
@@ -1304,15 +1367,20 @@ impl Component for Dialog {
                 },
             },
 
-            // 2. Central two-column area: Left (Minimap + Score breakdown), Right (ConvergenceChart).
+            // 2. Central two-column area:
+            //    - Continuous optimization (50/50): Left (Minimap + compact score breakdown),
+            //      Right (ConvergenceChart).
+            //    - First-solution search (asymmetrical): Left (expanded full-height Minimap),
+            //      Right (fixed-width full-height score breakdown).
             gtk::Box {
                 set_orientation: gtk::Orientation::Horizontal,
                 set_spacing: 10,
                 set_hexpand: true,
                 set_vexpand: true,
-                set_homogeneous: true,
+                #[watch]
+                set_homogeneous: model.show_convergence_chart(),
 
-                // Left column: Selected candidate minimap + per-family breakdown.
+                // Left column: Selected candidate minimap (+ compact breakdown when chart is shown).
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 8,
@@ -1349,42 +1417,23 @@ impl Component for Dialog {
                         minimap_widget -> ColloscopeMinimap {},
                     },
 
-                    gtk::Box {
-                        add_css_class: "card",
+                    #[local_ref]
+                    left_breakdown_slot_widget -> gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
-                        set_spacing: 6,
                         set_hexpand: true,
-
-                        gtk::Label {
-                            add_css_class: "caption-heading",
-                            add_css_class: "dimmed",
-                            set_halign: gtk::Align::Start,
-                            set_margin_top: 8,
-                            set_margin_start: 10,
-                            set_margin_end: 10,
-                            set_label: "Décomposition du score par famille",
-                        },
-
-                        gtk::ScrolledWindow {
-                            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
-                            set_propagate_natural_height: true,
-                            set_max_content_height: 140,
-                            set_margin_bottom: 8,
-                            set_margin_start: 10,
-                            set_margin_end: 10,
-
-                            #[local_ref]
-                            breakdown_grid_widget -> gtk::Grid {},
-                        },
+                        #[watch]
+                        set_visible: model.show_convergence_chart(),
                     },
                 },
 
-                // Right column: Convergence chart + Global / Local scale toggle.
+                // Right column (continuous mode): Convergence chart + Global / Local scale toggle.
                 gtk::Box {
                     set_orientation: gtk::Orientation::Vertical,
                     set_spacing: 8,
                     set_hexpand: true,
                     set_vexpand: true,
+                    #[watch]
+                    set_visible: model.show_convergence_chart(),
 
                     #[name(right_pane_header)]
                     gtk::Box {
@@ -1433,6 +1482,39 @@ impl Component for Dialog {
                         chart_widget -> ConvergenceChart {},
                     },
                 },
+
+                // Right column (first-solution mode): Compact fixed-width score breakdown sidebar.
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 8,
+                    set_hexpand: false,
+                    set_vexpand: true,
+                    set_size_request: (BREAKDOWN_SIDEBAR_WIDTH, -1),
+                    #[watch]
+                    set_visible: !model.show_convergence_chart(),
+
+                    #[name(right_breakdown_header)]
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_halign: gtk::Align::Start,
+                            set_valign: gtk::Align::Center,
+                            set_hexpand: true,
+                            set_label: "Décomposition du score",
+                        },
+                    },
+
+                    #[local_ref]
+                    right_breakdown_slot_widget -> gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+                        set_vexpand: true,
+                    },
+                },
             },
 
             // 3. Bottom live engine activity strip (clickable mini-cards).
@@ -1470,14 +1552,42 @@ impl Component for Dialog {
         cards_strip_box.set_hexpand(true);
         cards_strip_box.set_margin_bottom(2);
 
+        let left_breakdown_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let right_breakdown_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+
         let breakdown_grid = gtk::Grid::new();
         breakdown_grid.set_column_spacing(12);
         breakdown_grid.set_row_spacing(4);
         breakdown_grid.set_hexpand(true);
+        breakdown_grid.set_valign(gtk::Align::Start);
+
+        let breakdown_inner_title = gtk::Label::new(Some("Décomposition du score par famille"));
+        breakdown_inner_title.add_css_class("caption-heading");
+        breakdown_inner_title.add_css_class("dimmed");
+        breakdown_inner_title.set_halign(gtk::Align::Start);
+        breakdown_inner_title.set_margin_top(8);
+        breakdown_inner_title.set_margin_start(10);
+        breakdown_inner_title.set_margin_end(10);
+
+        let breakdown_scroller = gtk::ScrolledWindow::new();
+        breakdown_scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        breakdown_scroller.set_propagate_natural_height(true);
+        breakdown_scroller.set_max_content_height(140);
+        breakdown_scroller.set_margin_bottom(8);
+        breakdown_scroller.set_margin_start(10);
+        breakdown_scroller.set_margin_end(10);
+        breakdown_scroller.set_child(Some(&breakdown_grid));
+
+        let breakdown_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        breakdown_card.add_css_class("card");
+        breakdown_card.set_hexpand(true);
+        breakdown_card.append(&breakdown_inner_title);
+        breakdown_card.append(&breakdown_scroller);
 
         let minimap = ColloscopeMinimap::new();
         let chart = ConvergenceChart::new();
-        let default_coop = IrSolveOptions::default().to_cooperative_config(0);
+        let default_opts = IrSolveOptions::default();
+        let default_coop = default_opts.to_cooperative_config(0);
         let default_mode = default_coop.engine_mode;
         let default_backend = default_coop.exact_backend;
         let default_plan = default_coop.resolve_slots();
@@ -1487,6 +1597,7 @@ impl Component for Dialog {
             move_front: false,
             title,
             phase: DialogPhase::Idle,
+            stop_mode: default_opts.stop_mode,
             engine_mode: default_mode,
             exact_backend: default_backend,
             slot_plan: default_plan,
@@ -1497,6 +1608,11 @@ impl Component for Dialog {
             active_tab: DASHBOARD_TAB.to_string(),
             view_stack,
             cards_strip_box,
+            left_breakdown_slot,
+            right_breakdown_slot,
+            breakdown_card,
+            breakdown_inner_title,
+            breakdown_scroller,
             breakdown_grid,
             minimap,
             chart,
@@ -1524,16 +1640,21 @@ impl Component for Dialog {
 
         let view_stack_widget = &model.view_stack;
         let minimap_widget = &model.minimap;
-        let breakdown_grid_widget = &model.breakdown_grid;
+        let left_breakdown_slot_widget = &model.left_breakdown_slot;
+        let right_breakdown_slot_widget = &model.right_breakdown_slot;
         let chart_widget = &model.chart;
         let cards_strip_widget = &model.cards_strip_box;
         let widgets = view_output!();
 
-        // Keep left ("Meilleure solution") and right ("Convergence") column headers
-        // strictly aligned vertically so both cards start at the exact same Y offset.
+        // Keep left ("Meilleure solution") and right ("Convergence" or
+        // "Décomposition du score") column headers strictly aligned vertically
+        // so both cards start at the exact same Y offset.
         let pane_header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         pane_header_size_group.add_widget(&widgets.left_pane_header);
         pane_header_size_group.add_widget(&widgets.right_pane_header);
+        pane_header_size_group.add_widget(&widgets.right_breakdown_header);
+
+        model.sync_breakdown_placement();
 
         model.view_stack.add_titled_with_icon(
             &widgets.dashboard_page,
@@ -1572,9 +1693,11 @@ impl Component for Dialog {
                 self.move_front = true;
                 self.phase = DialogPhase::BuildingIr;
                 let coop_cfg = options.to_cooperative_config(0);
+                self.stop_mode = options.stop_mode;
                 self.engine_mode = coop_cfg.engine_mode;
                 self.exact_backend = coop_cfg.exact_backend;
                 self.slot_plan = coop_cfg.resolve_slots();
+                self.sync_breakdown_placement();
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
@@ -1770,7 +1893,7 @@ impl Component for Dialog {
                 if run_gen != self.run_gen || !self.is_running() {
                     return;
                 }
-                if self.solve_start.is_some() {
+                if self.solve_start.is_some() && self.show_convergence_chart() {
                     self.chart.set_elapsed_ms(self.solve_elapsed_ms());
                 }
                 sender.oneshot_command(async move {
@@ -3807,5 +3930,66 @@ mod tests {
         assert!(!preview.is_empty());
         assert!(!preview.contains("CoinCBC"));
         assert!(store.selected().is_some());
+    }
+
+    #[test]
+    fn convergence_chart_visibility_matches_stop_mode_and_active_engines() {
+        let heur_only = EngineSlotPlan {
+            heuristic_workers: 1,
+            run_exact: false,
+            exact_threads: 0,
+        };
+        let hybrid = EngineSlotPlan {
+            heuristic_workers: 2,
+            run_exact: true,
+            exact_threads: 4,
+        };
+        let exact_only = EngineSlotPlan {
+            heuristic_workers: 0,
+            run_exact: true,
+            exact_threads: 4,
+        };
+
+        // Continuous optimization always displays the convergence chart.
+        assert!(should_show_convergence_chart(
+            IrSolveStopMode::Continuous,
+            heur_only
+        ));
+        assert!(should_show_convergence_chart(
+            IrSolveStopMode::Continuous,
+            hybrid
+        ));
+        assert!(should_show_convergence_chart(
+            IrSolveStopMode::Continuous,
+            exact_only
+        ));
+
+        // First-solution search hides the chart whenever heuristic workers drive termination.
+        assert!(!should_show_convergence_chart(
+            IrSolveStopMode::FirstSolution,
+            heur_only
+        ));
+        assert!(!should_show_convergence_chart(
+            IrSolveStopMode::FirstSolution,
+            hybrid
+        ));
+
+        // Exact-only still optimizes continuously even if FirstSolution was selected.
+        assert!(should_show_convergence_chart(
+            IrSolveStopMode::FirstSolution,
+            exact_only
+        ));
+
+        // Canonical presets behave as expected.
+        let complete = IrSolveOptions::complete_optimization();
+        assert!(should_show_convergence_chart(
+            complete.stop_mode,
+            complete.resolve_slots(8)
+        ));
+        let simple = IrSolveOptions::simple_search();
+        assert!(!should_show_convergence_chart(
+            simple.stop_mode,
+            simple.resolve_slots(8)
+        ));
     }
 }

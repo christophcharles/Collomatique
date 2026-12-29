@@ -19,6 +19,16 @@ pub(crate) const EXACT_TAB: &str = "exact";
 /// Maximum characters displayed per line in the compact 4-line exact-solver card preview.
 const CBC_PREVIEW_MAX_CHARS: usize = 58;
 
+/// Fixed horizontal width (px) for compact heuristic worker dashboard cards.
+const HEURISTIC_CARD_WIDTH: i32 = 210;
+
+/// Fixed horizontal width (px) for the compact exact-solver dashboard card.
+const EXACT_CARD_WIDTH: i32 = 320;
+
+/// Maximum character width requested by compact exact-solver console preview labels
+/// so live log lines never widen the fixed-size card.
+const EXACT_PREVIEW_MAX_WIDTH_CHARS: i32 = 38;
+
 /// All CSS accent/status classes dynamically toggled on exact-solver phase badges.
 const CBC_PHASE_CSS_CLASSES: [&str; 5] = ["dimmed", "accent", "success", "warning", "error"];
 
@@ -626,7 +636,9 @@ impl HeuristicCardWidgets {
         let page_name = format!("worker-{worker_id}");
         let card_button = gtk::Button::new();
         card_button.add_css_class("card");
-        card_button.set_size_request(186, -1);
+        card_button.set_size_request(HEURISTIC_CARD_WIDTH, -1);
+        card_button.set_hexpand(false);
+        card_button.set_halign(gtk::Align::Start);
         card_button.set_tooltip_text(Some(&format!(
             "Ouvrir l'onglet détaillé Heuristique {}",
             worker_id + 1
@@ -663,12 +675,14 @@ impl HeuristicCardWidgets {
         status_label.set_halign(gtk::Align::Start);
         status_label.set_xalign(0.0);
         status_label.set_ellipsize(pango::EllipsizeMode::End);
+        status_label.set_max_width_chars(24);
 
         let minimap = ColloscopeMinimap::new_compact();
-        minimap.set_size_request(164, 58);
+        minimap.set_size_request(184, 62);
 
         let minimap_frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
         minimap_frame.add_css_class("frame");
+        minimap_frame.set_hexpand(true);
         minimap_frame.set_overflow(gtk::Overflow::Hidden);
         minimap_frame.append(&minimap);
 
@@ -923,8 +937,9 @@ impl CbcCardWidgets {
 
         let card_button = gtk::Button::new();
         card_button.add_css_class("card");
-        card_button.set_size_request(290, -1);
-        card_button.set_hexpand(true);
+        card_button.set_size_request(EXACT_CARD_WIDTH, -1);
+        card_button.set_hexpand(false);
+        card_button.set_halign(gtk::Align::Start);
         card_button.set_tooltip_text(Some(labels.card_tooltip));
         card_button.connect_clicked(move |_| {
             on_select(EXACT_TAB.to_string());
@@ -954,6 +969,7 @@ impl CbcCardWidgets {
         bound_label.add_css_class("caption");
         bound_label.add_css_class("numeric");
         bound_label.add_css_class("dimmed");
+        bound_label.set_ellipsize(pango::EllipsizeMode::End);
         bound_label.set_halign(gtk::Align::End);
 
         header.append(&title_label);
@@ -977,6 +993,7 @@ impl CbcCardWidgets {
             label.add_css_class("dimmed");
             label.set_single_line_mode(true);
             label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_max_width_chars(EXACT_PREVIEW_MAX_WIDTH_CHARS);
             label.set_halign(gtk::Align::Fill);
             label.set_hexpand(true);
             label.set_xalign(0.0);
