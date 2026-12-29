@@ -15457,12 +15457,11 @@ fn the_solve_config_crosses_the_boundary() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// One strategy a script built, extracted the way a solve will extract it
-///
-/// Not [extracted]: the strategy family is not a [collomatique_python::data::Value]
-/// — it names no entity, so it needs no document — and its door is an inherent
-/// method rather than a trait one.
-fn strategy(globals: &Py<PyDict>, name: &str) -> collomatique_strategies::ConductorStrategy {
+/// One `SolverOptions` a script built, extracted the way `model.solve` will extract it
+fn solver_options(
+    globals: &Py<PyDict>,
+    name: &str,
+) -> collomatique_python::data::ParsedSolverOptions {
     Python::attach(|py| {
         let value = globals
             .bind(py)
@@ -15470,19 +15469,15 @@ fn strategy(globals: &Py<PyDict>, name: &str) -> collomatique_strategies::Conduc
             .expect("looking up a global should not fail")
             .unwrap_or_else(|| panic!("the script sets `{name}`"));
 
-        collomatique_python::data::ConductorStrategy::from_py(&value).unwrap_or_else(|e| {
+        collomatique_python::data::SolverOptions::from_py(&value).unwrap_or_else(|e| {
             e.print(py);
             panic!("`{name}` should extract")
         })
     })
 }
 
-/// How extracting one strategy the script built was refused
-///
-/// The mirror of [refused], for the same reason [strategy] is the mirror of
-/// [extracted]: the class name and the message both, since a test that only
-/// checked the class would not notice a message naming the wrong field.
-fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
+/// How extracting one `SolverOptions` the script built was refused
+fn refused_solver_options(globals: &Py<PyDict>, name: &str) -> (String, String) {
     Python::attach(|py| {
         let value = globals
             .bind(py)
@@ -15490,8 +15485,8 @@ fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
             .expect("looking up a global should not fail")
             .unwrap_or_else(|| panic!("the script sets `{name}`"));
 
-        let error = collomatique_python::data::ConductorStrategy::from_py(&value)
-            .expect_err("this strategy is one the boundary must refuse");
+        let error = collomatique_python::data::SolverOptions::from_py(&value)
+            .expect_err("these options must be refused at the boundary");
 
         (
             error
@@ -15504,251 +15499,205 @@ fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
     })
 }
 
-/// The conductor strategy crosses the boundary whole, and refuses what means
-/// nothing
-///
-/// The whole vocabulary, extracted the way `model.solve` will extract it. No
-/// document is opened: a strategy says how a solve is run and names no entity,
-/// which is exactly why this family is the one that is not a `Value`.
+/// `SolverOptions` crosses the boundary whole, and refuses invalid values
 #[test]
-fn the_conductor_strategy_crosses_the_boundary() {
-    use collomatique_strategies::{
-        ConductorStrategy as RawConductorStrategy, DefaultConfig, FuzzyConfig, IncrementalConfig,
-        WarmStartConfig,
-    };
-    use collomatique_time::TimeLimit;
+fn the_solver_options_cross_the_boundary() {
+    use collomatique_python::data::ParsedSolverOptions;
 
-    let globals = run(include_str!("scripts/strategy.py"), |_| Ok(()));
+    let globals = run(include_str!("scripts/solver_options.py"), |_| Ok(()));
 
-    let count = |value: u32| NonZeroU32::new(value).expect("the test writes non-zero counts");
-    let seconds = |value: u32| TimeLimit::seconds(count(value));
-
-    // The default pin: `clm.ConductorStrategy()` is the application's own
-    // « Recherche simple » — one worker, warm-start only.
-    assert_eq!(strategy(&globals, "bare"), RawConductorStrategy::default());
-
-    // And each bare sub-config is its own model default, which is what pins
-    // the numbers written out in `data.py` — `epoch_incumbent_time_limit=60`
-    // and the rest of them.
     assert_eq!(
-        strategy(&globals, "all_bare"),
-        RawConductorStrategy {
-            worker_count: count(1),
-            default_config: Some(DefaultConfig::default()),
-            warm_start_config: Some(WarmStartConfig::default()),
-            incremental_config: Some(IncrementalConfig::default()),
-            fuzzy_config: Some(FuzzyConfig::default()),
-            warm_start_incumbent: true,
+        solver_options(&globals, "bare"),
+        ParsedSolverOptions::optimize()
+    );
+    assert_eq!(
+        solver_options(&globals, "optimize"),
+        ParsedSolverOptions::optimize()
+    );
+    assert_eq!(
+        solver_options(&globals, "search"),
+        ParsedSolverOptions::search()
+    );
+
+    let spelled_out = ParsedSolverOptions {
+        heuristic_threads: Some(2),
+        highs_threads: Some(4),
+        stop_on_first_solution: true,
+        time_limit_secs: Some(60),
+        seed: Some(42),
+    };
+    assert_eq!(solver_options(&globals, "spelled_out"), spelled_out);
+    assert_eq!(
+        solver_options(&globals, "exact_only"),
+        ParsedSolverOptions {
+            heuristic_threads: Some(0),
+            highs_threads: Some(2),
+            stop_on_first_solution: false,
+            time_limit_secs: Some(1),
+            seed: Some(0),
+        }
+    );
+    assert_eq!(
+        solver_options(&globals, "max_seed"),
+        ParsedSolverOptions {
+            heuristic_threads: Some(2),
+            highs_threads: Some(0),
+            stop_on_first_solution: false,
+            time_limit_secs: None,
+            seed: Some(u64::MAX),
         }
     );
 
-    // The presets are the application's own structures, converted. `optimize`
-    // asks this machine how many cores it has — and so does the rust side of
-    // this comparison, in the same process, so the two agree by construction
-    // rather than by luck.
-    assert_eq!(
-        strategy(&globals, "search"),
-        RawConductorStrategy::default()
-    );
-    assert_eq!(
-        strategy(&globals, "optimize"),
-        RawConductorStrategy::with_parallelism_defaults()
-    );
-
-    // A strategy that says something about everything it can, out and back.
-    let spelled_out = RawConductorStrategy {
-        worker_count: count(3),
-        default_config: Some(DefaultConfig {
-            time_limit: seconds(600),
-            incumbent_time_limit: seconds(120),
-        }),
-        warm_start_config: Some(WarmStartConfig {
-            time_limit: seconds(30),
-        }),
-        incremental_config: Some(IncrementalConfig {
-            l1_weight: 0.0,
-            distance_tolerance: 0.0,
-            epoch_time_limit: seconds(45),
-            epoch_incumbent_time_limit: TimeLimit::none(),
-        }),
-        fuzzy_config: Some(FuzzyConfig {
-            fuzzy_sigma: 0.0,
-            find_closest_tolerance: 2.5,
-            time_limit: TimeLimit::none(),
-            incumbent_time_limit: seconds(7),
-        }),
-        // The one field the presets never exercise the other way round, so the
-        // spelled-out strategy is where the non-default value is read.
-        warm_start_incumbent: false,
-    };
-    assert_eq!(strategy(&globals, "spelled_out"), spelled_out);
-
-    // And the other direction, which the presets exercise only for what they
-    // happen to hold: the value the boundary writes is one it reads back
-    // unchanged, the limits written as whole seconds included.
+    // Round-trip Rust -> Python -> Rust.
     Python::attach(|py| {
-        let value = collomatique_python::data::ConductorStrategy::to_py(py, &spelled_out)
-            .expect("a strategy should convert to python");
+        let value = collomatique_python::data::SolverOptions::to_py(py, &spelled_out)
+            .expect("SolverOptions should convert to python");
         assert_eq!(
-            collomatique_python::data::ConductorStrategy::from_py(&value)
-                .expect("and back out again"),
+            collomatique_python::data::SolverOptions::from_py(&value).expect("and back out again"),
             spelled_out
         );
     });
 
-    // The refusals, each with the sentence it raises. A solve runs on at least
-    // one worker, and a worker count is a count.
+    // `0 + 0` is refused with ValueError.
     assert_eq!(
-        refused_strategy(&globals, "no_worker"),
+        refused_solver_options(&globals, "both_zero"),
         (
             "ValueError".to_owned(),
-            "a ConductorStrategy's worker_count is at least 1, and 0 was given".to_owned(),
-        )
-    );
-    assert_eq!(
-        refused_strategy(&globals, "not_a_count"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy's worker_count is a number of slots, and 'x' is not one"
+            "a SolverOptions needs at least one active thread \
+             (heuristic_threads and highs_threads cannot both be 0)"
                 .to_owned(),
         )
     );
 
-    // The time limits: zero is refused rather than read as no limit, and the
-    // sentence says where no limit is said instead. The path names the field
-    // the script wrote, not the sub-config's own class.
-    assert_eq!(
-        refused_strategy(&globals, "zero_limit"),
-        (
-            "ValueError".to_owned(),
-            "a ConductorStrategy's warm_start_config.time_limit is at least one second, and None \
-             is how no limit is said"
-                .to_owned(),
-        )
-    );
-    for name in ["negative_limit", "not_a_limit"] {
-        let (kind, message) = refused_strategy(&globals, name);
-        assert_eq!(kind, "TypeError");
+    // Negative thread counts are ValueError; booleans/non-ints are TypeError.
+    for (name, field) in [
+        ("negative_heuristic", "heuristic_threads"),
+        ("negative_highs", "highs_threads"),
+    ] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "ValueError", "{name}: {message}");
         assert!(
-            message.starts_with(
-                "a ConductorStrategy's warm_start_config.time_limit is a number of seconds or \
-                 None, and "
-            ),
-            "{message}"
+            message.contains(field),
+            "{name} should name {field}: {message}"
+        );
+    }
+    for (name, field) in [
+        ("bool_heuristic", "heuristic_threads"),
+        ("bool_highs", "highs_threads"),
+        ("str_heuristic", "heuristic_threads"),
+        ("float_highs", "highs_threads"),
+        ("bad_stop", "stop_on_first_solution"),
+    ] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(
+            message.contains(field),
+            "{name} should name {field}: {message}"
         );
     }
 
-    // A price the solver pays cannot be negative, and a measurement cannot be
-    // infinite.
+    // Time limit: 0 is ValueError; negative/bool/str are TypeError.
     assert_eq!(
-        refused_strategy(&globals, "negative_weight"),
+        refused_solver_options(&globals, "zero_limit"),
         (
             "ValueError".to_owned(),
-            "a ConductorStrategy's incremental_config.l1_weight is zero or more, and -1 is \
-             negative"
+            "a SolverOptions's time_limit is at least one second, and None is how no limit is said"
                 .to_owned(),
         )
     );
-    assert_eq!(
-        refused_strategy(&globals, "infinite_sigma"),
-        (
-            "ValueError".to_owned(),
-            "a ConductorStrategy's fuzzy_config.fuzzy_sigma is a finite number, and inf is not one"
-                .to_owned(),
-        )
-    );
+    for name in ["negative_limit", "bool_limit", "str_limit"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(
+            message
+                .starts_with("a SolverOptions's time_limit is a number of seconds or None, and "),
+            "{name}: {message}"
+        );
+    }
 
-    // And the ordinary shapes of wrong: a sub-config is read by its fields, so
-    // what is refused is an object without them — an object that is nothing of
-    // the sort, and one carrying half of them.
-    assert_eq!(
-        refused_strategy(&globals, "not_a_config"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy is expected here, and 3 has no default_config.time_limit"
-                .to_owned(),
-        )
-    );
-    assert_eq!(
-        refused_strategy(&globals, "half_a_config"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy is expected here, and a half-written config has no \
-             default_config.time_limit"
-                .to_owned(),
-        )
-    );
+    // Seed: negative / > u64::MAX are ValueError; bool/str are TypeError.
+    for name in ["negative_seed", "huge_seed"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "ValueError", "{name}: {message}");
+        assert!(message.contains("seed"), "{name}: {message}");
+    }
+    for name in ["bool_seed", "str_seed"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(message.contains("seed"), "{name}: {message}");
+    }
+
+    let (kind, message) = refused_solver_options(&globals, "not_an_options");
+    assert_eq!(kind, "TypeError");
+    assert!(message.contains("SolverOptions"), "{message}");
 }
 
-/// The conductor's preflight warnings, as a script reads them
-///
-/// The eight remarks of `ConductorStrategy.warnings()`: that they come out in
-/// the model's own order, that they compare and hash the way a script expects
-/// of a member, and that the sentence each one prints as is the very one the
-/// application's dialog shows — asserted against `ui-text`'s own function, so
-/// python cannot end up with a second set of words.
+/// Preflight warnings on `SolverOptions` match `collomatique-ui-text` verbatim
 #[test]
-fn the_conductor_warnings_are_preflight() {
-    use collomatique_strategies::{ConductorStrategy as RawConductorStrategy, ConductorWarning};
+fn the_solver_warnings_are_preflight() {
+    use collomatique_ui_text::solver::SolverWarning;
 
-    /// The eight warnings and the names python knows them by
-    ///
-    /// Written out rather than derived, since the point is to pin the two
-    /// halves of the conversion against each other: a match in `solve.rs`
-    /// would only agree with itself.
-    const NAMES: [(ConductorWarning, &str); 8] = [
-        (ConductorWarning::NoStrategyEnabled, "NO_STRATEGY_ENABLED"),
-        (ConductorWarning::NoOptimizing, "NO_OPTIMIZING"),
-        (ConductorWarning::NoSeed, "NO_SEED"),
-        (ConductorWarning::StarvedFuzzy, "STARVED_FUZZY"),
-        (ConductorWarning::WontFinish, "WONT_FINISH"),
-        (ConductorWarning::ColdFuzzy, "COLD_FUZZY"),
-        (ConductorWarning::RedundantWarmStart, "REDUNDANT_WARM_START"),
-        (ConductorWarning::OverwhelmedCpu, "OVERWHELMED_CPU"),
+    const NAMES: [(SolverWarning, &str); 3] = [
+        (
+            SolverWarning::FirstSolutionWithExactOnly,
+            "FIRST_SOLUTION_WITH_EXACT_ONLY",
+        ),
+        (
+            SolverWarning::SeedIgnoredWithoutHeuristic,
+            "SEED_IGNORED_WITHOUT_HEURISTIC",
+        ),
+        (
+            SolverWarning::ExceedsAvailableCpus,
+            "EXCEEDS_AVAILABLE_CPUS",
+        ),
     ];
 
-    let globals = run(include_str!("scripts/strategy_warnings.py"), |_| Ok(()));
+    let globals = run(include_str!("scripts/solver_warnings.py"), |_| Ok(()));
 
-    // The script asserted the shapes it could decide for itself. What is left
-    // is what only this side knows: the words, and the preset whose warnings
-    // depend on the machine the test runs on.
     assert_eq!(
         global::<BTreeMap<String, String>>(&globals, "sentences"),
         NAMES
             .into_iter()
             .map(|(warning, name)| (
                 name.to_owned(),
-                collomatique_ui_text::solver::conductor_warning_text(warning).to_owned(),
+                collomatique_ui_text::solver::solver_warning_text(warning).to_owned(),
             ))
             .collect::<BTreeMap<_, _>>(),
     );
 
-    // « Optimisation complète » says nothing about its shape, but on a machine
-    // with one or two cores its single slot is taken by the default worker and
-    // the fuzzers never get one. Which of the two it is, is the application's
-    // own answer, read here from the very structure the preset is built from.
-    let optimize = RawConductorStrategy::with_parallelism_defaults();
-    let named = |warning: ConductorWarning| {
-        NAMES
-            .into_iter()
-            .find_map(|(candidate, name)| (candidate == warning).then_some(name.to_owned()))
-            .expect("every warning has a python name")
-    };
     assert_eq!(
-        global::<Vec<String>>(&globals, "optimize_names"),
-        optimize
-            // As the script sees them: no solution is handed to a scripted solve.
-            .warnings(false)
-            .into_iter()
-            .map(named)
-            .collect::<Vec<_>>(),
+        global::<String>(&globals, "both_zero_error"),
+        "a SolverOptions needs at least one active thread \
+         (heuristic_threads and highs_threads cannot both be 0)",
     );
+}
 
-    // And a strategy that cannot be read at all is refused where it is read,
-    // with the sentence `solve` will refuse it with.
+/// In-process cooperative IR + HiGHS solve end-to-end inside Python:
+/// presets, default options, HiGHS logs, deterministic seed, cooperative stop,
+/// callback exceptions, Drop without deadlock, and INFEASIBLE detection.
+#[test]
+fn a_model_solves_in_process_with_ir_and_highs() {
+    use collomatique_ui_text::solver::SolveVerdict;
+
+    const STATUSES: [(SolveVerdict, &str); 5] = [
+        (SolveVerdict::Optimal, "OPTIMAL"),
+        (SolveVerdict::Feasible, "FEASIBLE"),
+        (SolveVerdict::Infeasible, "INFEASIBLE"),
+        (SolveVerdict::NoSolution, "NO_SOLUTION"),
+        (SolveVerdict::Error, "ERROR"),
+    ];
+
+    let globals = run(include_str!("scripts/solve_in_process.py"), |_| Ok(()));
+
     assert_eq!(
-        global::<String>(&globals, "malformed"),
-        "a ConductorStrategy's worker_count is at least 1, and 0 was given",
+        global::<BTreeMap<String, String>>(&globals, "status_sentences"),
+        STATUSES
+            .into_iter()
+            .map(|(verdict, name)| (
+                name.to_owned(),
+                collomatique_ui_text::solver::solve_verdict_text(verdict).to_owned(),
+            ))
+            .collect::<BTreeMap<_, _>>(),
     );
 }
 
@@ -16023,18 +15972,17 @@ fn a_model_exports_to_mps() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// Direct IR MPS export matches `lower_to_ilp_problem` byte-for-byte, preserves
-/// polarity binary/constraint reductions relative to legacy `build_model`, and
-/// agrees with `ColloCbcSolver` and `CompiledEvaluator` within `1e-6`.
+/// Direct IR MPS export matches `lower_to_ilp_problem` byte-for-byte and
+/// agrees with `ColloHighsSolver` and `CompiledEvaluator` within `1e-6`.
 #[test]
-fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
+fn a_model_mps_export_preserves_polarity_and_solves_with_highs() {
     use std::collections::HashMap;
 
     use collomatique_constraints_colloscopes::{
-        CompiledEvaluator, GroupListRecompute, GroupListSolveData, InternalVar, PeriodSolveData,
-        SolveConfig, lower_to_ilp_problem,
+        CompiledEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
+        lower_to_ilp_problem,
     };
-    use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+    use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
     use collomatique_ilp::solvers::{Solver, SolverModel};
 
     let dir = workspace("export-mps-polarity");
@@ -16116,76 +16064,18 @@ fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
         "Python export_mps(checker=True) must match lower_to_ilp_problem(without_objectives) byte-for-byte"
     );
 
-    // 2. Polarity binary/constraint reduction (<=) vs legacy build_model.
-    let legacy_model = config
-        .build_model(inner, &mut |_line| {})
-        .expect("legacy build_model succeeds");
-    let legacy_pb = legacy_model.problem();
-    let legacy_checker_pb = legacy_model.checker_problem();
-
-    let direct_binaries = direct_pb
-        .get_variables()
-        .values()
-        .filter(|v| v.is_binary())
-        .count();
-    let legacy_binaries = legacy_pb
-        .get_variables()
-        .values()
-        .filter(|v| v.is_binary())
-        .count();
-    assert!(
-        direct_binaries <= legacy_binaries,
-        "direct IR lowering must not introduce more binaries than legacy ({direct_binaries} > {legacy_binaries})"
-    );
-    assert!(
-        direct_pb.get_constraints().len() <= legacy_pb.get_constraints().len(),
-        "direct IR lowering must not introduce more constraints than legacy ({} > {})",
-        direct_pb.get_constraints().len(),
-        legacy_pb.get_constraints().len()
-    );
-
-    let checker_binaries = checker_pb
-        .get_variables()
-        .values()
-        .filter(|v| v.is_binary())
-        .count();
-    let legacy_checker_binaries = legacy_checker_pb
-        .get_variables()
-        .values()
-        .filter(|v| v.is_binary())
-        .count();
-    assert!(
-        checker_binaries <= legacy_checker_binaries,
-        "checker IR lowering must not introduce more binaries than legacy checker ({checker_binaries} > {legacy_checker_binaries})"
-    );
-    assert!(
-        checker_pb.get_constraints().len() <= legacy_checker_pb.get_constraints().len(),
-        "checker IR lowering must not introduce more constraints than legacy checker ({} > {})",
-        checker_pb.get_constraints().len(),
-        legacy_checker_pb.get_constraints().len()
-    );
-
-    // 3. CoinCBC feasibility & CompiledEvaluator objective parity within 1e-6.
-    let solver = ColloCbcSolver::new();
+    // 2. HiGHS feasibility & CompiledEvaluator objective parity within 1e-6.
+    let solver = ColloHighsSolver::new();
     let direct_sol = solver
         .build_model(&direct_pb)
         .solve()
         .expect("direct ILP problem must be feasible");
-    let legacy_sol = solver
-        .build_model(legacy_pb)
-        .solve()
-        .expect("legacy ILP problem must be feasible");
     let checker_sol = solver
         .build_model(&checker_pb)
         .solve()
         .expect("checker ILP problem must be feasible");
 
     let direct_obj = direct_sol.eval();
-    let legacy_obj = legacy_sol.eval();
-    assert!(
-        (direct_obj - legacy_obj).abs() < 1e-6,
-        "optimal objective mismatch: direct={direct_obj} vs legacy={legacy_obj}"
-    );
     assert!(
         checker_sol.eval().abs() < 1e-6,
         "checker problem must have zero objective, got {}",
@@ -16221,30 +16111,7 @@ fn a_model_mps_export_preserves_polarity_and_solves_with_cbc() {
         .expect("direct eval_objective valid");
     assert!(
         (direct_eval_obj - direct_obj).abs() < 1e-6,
-        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct CBC optimal ({direct_obj})"
-    );
-
-    let legacy_base_vals: Vec<i64> = ir
-        .base_vars()
-        .iter()
-        .map(|(var, _)| {
-            legacy_sol
-                .get(InternalVar::Base(var.clone()))
-                .unwrap_or_else(|| panic!("missing base var {var:?} in legacy ILP solution"))
-                .round() as i64
-        })
-        .collect();
-    assert!(
-        eval.is_feasible(&legacy_base_vals, &mut scratch)
-            .expect("legacy base values valid"),
-        "legacy ILP optimal solution must be feasible in CompiledEvaluator"
-    );
-    let legacy_eval_obj = eval
-        .eval_objective(&legacy_base_vals, &mut scratch)
-        .expect("legacy eval_objective valid");
-    assert!(
-        (legacy_eval_obj - legacy_obj).abs() < 1e-6,
-        "CompiledEvaluator::eval_objective ({legacy_eval_obj}) != legacy CBC optimal ({legacy_obj})"
+        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct HiGHS optimal ({direct_obj})"
     );
 
     let checker_values: HashMap<String, f64> = checker_sol

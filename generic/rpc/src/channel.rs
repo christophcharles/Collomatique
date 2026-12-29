@@ -34,8 +34,8 @@ use interprocess::local_socket::GenericNamespaced;
 pub const CHANNEL_ENV_VAR: &str = "COLLOMATIQUE_RPC_CHANNEL";
 
 /// Largest frame body we will accept, in bytes. Well above any real message
-/// (the biggest is a serialized ILP problem), and low enough that a corrupt
-/// length header is a reported error rather than a doomed allocation.
+/// (for instance a serialized document), and low enough that a corrupt length
+/// header is a reported error rather than a doomed allocation.
 const MAX_FRAME_LEN: usize = 256 * 1024 * 1024;
 
 /// Longest socket path we will build on unix. `sockaddr_un::sun_path` holds 108
@@ -337,9 +337,9 @@ mod tests {
     fn body_larger_than_any_socket_buffer() {
         let ((_host_r, mut host_w), (mut worker_r, _worker_w)) = connected_pair();
 
-        // A serialized ILP problem is this size. It must not deadlock: the send
-        // fills the socket buffer long before it finishes, so the reader has to
-        // be draining it concurrently.
+        // A large payload (such as a full serialized document) must not deadlock:
+        // the send fills the socket buffer long before it finishes, so the reader
+        // has to be draining it concurrently.
         let big: String = "0123456789abcdef".repeat(4 * 1024 * 1024 / 16);
         assert!(big.len() >= 1024 * 1024);
 

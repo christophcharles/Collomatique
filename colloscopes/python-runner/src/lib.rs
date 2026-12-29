@@ -12,13 +12,6 @@ use pyo3::prelude::*;
 /// [run_python_script] needs this crate and nothing else.
 pub use collomatique_python::{Host, SendError, TakenDocument};
 
-/// What a script's solves re-execute as their engine, re-exported for the same reason
-///
-/// Which binary that is, is the caller's to decide — a hosted process is one
-/// itself, a bare interpreter is not — so [run_python_script] takes it rather
-/// than working it out.
-pub use collomatique_python::EngineExe;
-
 /// The version of the Python library this binary is linked against, as
 /// `major.minor.micro`
 ///
@@ -88,25 +81,21 @@ pub fn initialize() {
 /// A `SystemExit` with `None` or integer `0` (such as `argparse --help` or
 /// `sys.exit(0)`) is treated as a normal completion (`Ok(())`).
 ///
-/// `host` is the application a hosted script talks to. `engine` is the
-/// collomatique binary the script's solves re-execute, when the caller is in a
-/// position to know one — a script may still name its own, or the environment
-/// may. Both are `None` for a script that runs on its own, and both are cleared
-/// afterwards, so a second run in the same process starts clean.
+/// `host` is the application a hosted script talks to (`None` for a script that
+/// runs on its own). It is cleared afterwards, so a second run in the same
+/// process starts clean.
 pub fn run_python_script(
     script: String,
     script_name: &str,
     args: &[String],
     host: Option<Arc<dyn Host>>,
-    engine: Option<EngineExe>,
 ) -> anyhow::Result<()> {
     // Validate the script before mutating process-global state so an interior
-    // NUL byte cannot leave `host` or `engine` installed.
+    // NUL byte cannot leave `host` installed.
     let cscript = std::ffi::CString::new(script)?;
 
     // Store shared state for Python to access
     collomatique_python::set_host(host);
-    collomatique_python::set_engine(engine);
 
     let result = Python::attach(|py| -> anyhow::Result<()> {
         let sys = py.import("sys")?;
@@ -143,7 +132,6 @@ pub fn run_python_script(
 
     // Clear the shared state
     collomatique_python::set_host(None);
-    collomatique_python::set_engine(None);
 
     result
 }
@@ -181,16 +169,11 @@ pub trait ReplIo: Send + Sync {
 
 /// Runs an interactive console until its input ends
 ///
-/// `host` and `engine` are [run_python_script]'s, and cleared the same way
-/// afterwards. The statements arrive one at a time from `io` and share one set
-/// of globals for the whole session.
-pub fn run_python_repl(
-    host: Option<Arc<dyn Host>>,
-    engine: Option<EngineExe>,
-    io: Arc<dyn ReplIo>,
-) -> anyhow::Result<()> {
+/// `host` is [run_python_script]'s, and cleared the same way afterwards. The
+/// statements arrive one at a time from `io` and share one set of globals for
+/// the whole session.
+pub fn run_python_repl(host: Option<Arc<dyn Host>>, io: Arc<dyn ReplIo>) -> anyhow::Result<()> {
     collomatique_python::set_host(host);
-    collomatique_python::set_engine(engine);
 
     let result = Python::attach(|py| -> PyResult<()> {
         let read_line = pyo3::types::PyCFunction::new_closure(
@@ -220,7 +203,6 @@ pub fn run_python_repl(
     });
 
     collomatique_python::set_host(None);
-    collomatique_python::set_engine(None);
 
     result.map_err(Into::into)
 }

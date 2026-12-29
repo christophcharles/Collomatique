@@ -40,7 +40,7 @@
 mod common;
 
 use collomatique_constraints_colloscopes::{
-    ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
+    ConstraintDesc, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
 };
 use collomatique_state_colloscopes::ids::{StudentId, SubjectId};
 use collomatique_storage::deserialize_data;
@@ -67,12 +67,13 @@ fn per_student_override_can_disable_global_weekly_max() {
     let target = overridden[0];
 
     let fixed = fixed_all_group_lists(params, &inner.colloscope);
-    let model = common::build_legacy_model(params, &fixed);
+    let ir = common::build_specialized_ir(params, &fixed);
     let mut constrained = BTreeSet::new();
-    for (_constraint, source) in model.problem().get_constraints() {
-        if let ConstraintSource::User(ConstraintDesc::Level4(
-            PreferenceConstraint::MaxInterrogationsPerWeek { student, .. },
-        )) = source
+    for (_expr, desc) in ir.constraints() {
+        if let ConstraintDesc::Level4(PreferenceConstraint::MaxInterrogationsPerWeek {
+            student,
+            ..
+        }) = desc
         {
             constrained.insert(*student);
         }
@@ -107,25 +108,19 @@ fn rotation_footprint(fixture: &str) -> (SubjectId, BTreeSet<SubjectId>, BTreeSe
     );
 
     let fixed = fixed_all_group_lists(params, &inner.colloscope);
-    let model = common::build_legacy_model(params, &fixed);
+    let ir = common::build_specialized_ir(params, &fixed);
     let mut hard_constrained = BTreeSet::new();
+    for (_expr, desc) in ir.constraints() {
+        if let ConstraintDesc::Level4(PreferenceConstraint::BalancingRotation { subject, .. }) =
+            desc
+        {
+            hard_constrained.insert(*subject);
+        }
+    }
     let mut softened = BTreeSet::new();
-    for (_constraint, source) in model.problem().get_constraints() {
-        match source {
-            ConstraintSource::User(ConstraintDesc::Level4(
-                PreferenceConstraint::BalancingRotation { subject, .. },
-            )) => {
-                hard_constrained.insert(*subject);
-            }
-            // The soft path objectifies its rows, so they surface as the
-            // penalty variable's definition rather than as `User(..)`.
-            ConstraintSource::DefiningExtra {
-                extra: ExtraVarName::BalancingRotationPenalty { subject, .. },
-                ..
-            } => {
-                softened.insert(*subject);
-            }
-            _ => {}
+    for extra in ir.extra_names() {
+        if let ExtraVarName::BalancingRotationPenalty { subject, .. } = extra {
+            softened.insert(*subject);
         }
     }
 

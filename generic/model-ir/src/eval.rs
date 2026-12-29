@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use collomatique_ilp_modeler::{MinimalBlame, ViolationImplication};
+use crate::violation_implication::{MinimalBlame, ViolationImplication};
 
 use crate::arena::IrArena;
 use crate::errors::EvalError;

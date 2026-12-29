@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use collomatique_ilp::linexpr::LinExpr;
-use collomatique_ilp::solvers::{Solver, SolverModel, collo_cbc::ColloCbcSolver};
+use collomatique_ilp::solvers::{Solver, SolverModel, collo_highs::ColloHighsSolver};
 use collomatique_ilp::{IntConstraint, IntLinExpr, Objective, ObjectiveSense, Variable};
 
 use collomatique_ilp_modeler::{
@@ -69,7 +69,7 @@ fn bundle_only_objectives() {
     m.apply_bundle(bundle).unwrap();
     // Should maximize 2a + b → both 1 (binary).
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -227,7 +227,7 @@ fn reify_empty_bundle_pins_indicator_to_one() {
         "ref ind".into(),
     );
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -265,7 +265,7 @@ fn reify_and_with_solver() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -481,7 +481,7 @@ fn with_reified_matches_reify_behavior() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -516,7 +516,7 @@ fn reify_equality_constraint() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -552,7 +552,7 @@ fn reify_equality_constraint_forced_false() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -587,7 +587,7 @@ fn reify_non_binary_integer_variable() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -622,7 +622,7 @@ fn reify_non_binary_integer_variable_forced_false() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -700,7 +700,7 @@ fn objectify_single_inequality() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -730,7 +730,7 @@ fn objectify_single_equality() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -770,7 +770,7 @@ fn objectify_two_constraints(alpha: f64) -> f64 {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -819,7 +819,7 @@ fn objectify_int_bundle_convenience() {
     );
 
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -855,7 +855,7 @@ fn objectify_with_coef_scales_penalty() {
         m.maximize(1.5, LinExpr::var(base("x")));
 
         let pb = m.build(&()).unwrap().into_problem();
-        let cfg = ColloCbcSolver::new()
+        let cfg = ColloHighsSolver::new()
             .build_model(&pb)
             .solve()
             .expect("solvable");
@@ -893,7 +893,7 @@ fn fix_in_reify_closure() {
         },
     );
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -953,7 +953,7 @@ fn bundle_with_maximize() {
     let mut m = fresh();
     m.apply_bundle(bundle).unwrap();
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");
@@ -978,7 +978,7 @@ fn bundle_with_minimize() {
     let mut m = fresh();
     m.apply_bundle(bundle).unwrap();
     let pb = m.build(&()).unwrap().into_problem();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(&pb)
         .solve()
         .expect("solvable");

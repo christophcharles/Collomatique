@@ -20,7 +20,7 @@ use anyhow::Context as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use collomatique_python_runner::{EngineExe, Host, SendError, TakenDocument};
+use collomatique_python_runner::{Host, SendError, TakenDocument};
 use collomatique_state_colloscopes::Data;
 
 /// This process, as the hosted script's application
@@ -71,7 +71,6 @@ pub fn run(
     new: bool,
     file: Option<PathBuf>,
     out: Option<PathBuf>,
-    engine: Option<EngineExe>,
 ) -> anyhow::Result<()> {
     // The GUI reads `--new FILE` as "a new document destined for FILE"; a
     // script's document has `--out` for its destination, so here the pair
@@ -112,7 +111,6 @@ pub fn run(
         &script_name,
         &args,
         host.clone().map(|host| host as Arc<dyn Host>),
-        engine,
     );
 
     if let Some(host) = &host {

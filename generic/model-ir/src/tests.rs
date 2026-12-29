@@ -1707,7 +1707,6 @@ fn resolver_overflow_and_reexports_smoke() {
         }
     }
     fn _assert_usable<T: UsableData>() {}
-    fn _assert_describe<T: DescribeVar>() {}
     _assert_usable::<DummyConstraint>();
     let _blame: MinimalBlame<DummyConstraint> = MinimalBlame::default();
 }

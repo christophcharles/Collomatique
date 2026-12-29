@@ -1,9 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_ilp::{ConfigData, Problem, ProblemBuilder, UsableData, Variable};
-use collomatique_ilp_modeler::InternalVar;
 
 use crate::*;
 
@@ -62,23 +61,7 @@ fn count_ilp_helpers<B: UsableData, E: UsableData, C: UsableData>(
     (total, binary)
 }
 
-fn count_modeler_helpers<B: UsableData, E: UsableData, C: UsableData>(
-    problem: &Problem<InternalVar<B, E>, collomatique_ilp_modeler::ConstraintSource<E, C>>,
-) -> (usize, usize) {
-    let mut total = 0;
-    let mut binary = 0;
-    for (v, kind) in problem.get_variables() {
-        if matches!(v, InternalVar::Helper { .. }) {
-            total += 1;
-            if kind.is_binary() {
-                binary += 1;
-            }
-        }
-    }
-    (total, binary)
-}
-
-/// Brute-force oracle comparing `lower_to_ilp_problem` + `ColloCbcSolver` against
+/// Brute-force oracle comparing `lower_to_ilp_problem` + `ColloHighsSolver` against
 /// `CompiledEvaluator` on feasibility, optimal objective value, and solution validity.
 fn assert_ilp_matches_evaluator<B, E, C, O>(model: &IrModel<B, E, C, O>)
 where
@@ -104,7 +87,7 @@ where
     let problem = model
         .lower_to_ilp_problem()
         .expect("lower_to_ilp_problem should succeed");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver.build_model(&problem).solve();
 
     match (best_obj, sol) {
@@ -170,7 +153,7 @@ where
     let problem = model
         .lower_to_ilp_problem()
         .expect("lower_to_ilp_problem should succeed");
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let extra_name = model.extra_name(extra_id).clone();
 
     for assignment in enumerate_assignments(model) {
@@ -423,7 +406,7 @@ fn polarity_reverse_topo_propagation() {
 // ===========================================================================
 
 #[test]
-fn equity_int_max_minus_int_min_zero_helpers_in_ilp_and_exact_in_modeler() {
+fn equity_int_max_minus_int_min_zero_helpers_in_ilp() {
     let mut b = IrBuilder::<&str, &str, StrDesc>::new();
     let x0 = b
         .declare_base_var("x0", VarKind::Int { min: 0, max: 5 })
@@ -472,16 +455,10 @@ fn equity_int_max_minus_int_min_zero_helpers_in_ilp_and_exact_in_modeler() {
     assert_eq!(binary_helpers, 0);
     assert!(!ilp_pb.get_variables()[&IlpVar::Extra("z_max")].is_integer());
     assert!(!ilp_pb.get_variables()[&IlpVar::Extra("z_min")].is_integer());
-
-    // Modeler model: constraint-reachable extras promoted to Both -> 3 + 3 = 6 binary helpers.
-    let mod_model = model.lower_to_modeler_model().unwrap();
-    let (m_helpers, m_binary) = count_modeler_helpers(mod_model.problem());
-    assert_eq!(m_helpers, 6);
-    assert_eq!(m_binary, 6);
 }
 
 #[test]
-fn minimized_maxzero_and_abs_zero_helpers_in_both_backends_and_absent_from_checker() {
+fn minimized_maxzero_and_abs_zero_helpers_in_ilp() {
     let mut b = IrBuilder::<&str, &str, StrDesc>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -5, max: 5 })
@@ -513,22 +490,6 @@ fn minimized_maxzero_and_abs_zero_helpers_in_both_backends_and_absent_from_check
     // Direct ILP: 0 helpers.
     let ilp_pb = model.lower_to_ilp_problem().unwrap();
     assert_eq!(count_ilp_helpers(&ilp_pb), (0, 0));
-
-    // Modeler: 0 helpers in main problem, and objective-only extras absent from checker_problem!
-    let mod_model = model.lower_to_modeler_model().unwrap();
-    assert_eq!(count_modeler_helpers(mod_model.problem()), (0, 0));
-    assert!(
-        !mod_model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("mz"))
-    );
-    assert!(
-        !mod_model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("ab"))
-    );
 }
 
 #[test]
@@ -705,7 +666,7 @@ fn exact_helper_counts_on_non_convex_and_special_cases() {
 }
 
 #[test]
-fn non_clone_objective_tag_compiles_for_both_backends() {
+fn non_clone_objective_tag_compiles_for_ilp() {
     struct OpaqueTag(#[allow(dead_code)] u32);
 
     let mut b = IrBuilder::<&str, &str, &str, OpaqueTag>::new();
@@ -716,7 +677,6 @@ fn non_clone_objective_tag_compiles_for_both_backends() {
 
     let _pol = model.analyze_polarities();
     let _pb = model.lower_to_ilp_problem().unwrap();
-    let _mm = model.lower_to_modeler_model().unwrap();
 }
 
 #[test]
@@ -739,7 +699,6 @@ fn integer_precision_overflow_checks() {
         b.add_constraint(ConstraintExpr::Linear(LinPred::leq(ex, LIMIT)), "ok");
         let m = b.build().unwrap();
         assert!(m.lower_to_ilp_problem().is_ok());
-        assert!(m.lower_to_modeler_model().is_ok());
     }
 
     // Base variable upper bound > 2^53 fails.
@@ -757,12 +716,6 @@ fn integer_precision_overflow_checks() {
         let m = b.build().unwrap();
         assert_eq!(
             m.lower_to_ilp_problem().unwrap_err(),
-            IlpLoweringError::IntegerPrecisionOverflow {
-                value: i128::from(LIMIT) + 1
-            }
-        );
-        assert_eq!(
-            m.lower_to_modeler_model().unwrap_err(),
             IlpLoweringError::IntegerPrecisionOverflow {
                 value: i128::from(LIMIT) + 1
             }
@@ -812,10 +765,6 @@ fn integer_precision_overflow_checks() {
             m.lower_to_ilp_problem(),
             Err(IlpLoweringError::IntegerPrecisionOverflow { .. })
         ));
-        assert!(matches!(
-            m.lower_to_modeler_model(),
-            Err(IlpLoweringError::IntegerPrecisionOverflow { .. })
-        ));
     }
 
     // Objective linear coefficient > 2^53 fails.
@@ -835,11 +784,11 @@ fn integer_precision_overflow_checks() {
 }
 
 // ===========================================================================
-// GROUP 3: ColloCbcSolver brute-force equivalence tests
+// GROUP 3: ColloHighsSolver brute-force equivalence tests
 // ===========================================================================
 
 #[test]
-fn cbc_equivalence_bool_and_all_arities() {
+fn highs_equivalence_bool_and_all_arities() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -884,7 +833,7 @@ fn cbc_equivalence_bool_and_all_arities() {
 }
 
 #[test]
-fn cbc_equivalence_bool_or_all_arities() {
+fn highs_equivalence_bool_or_all_arities() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -925,7 +874,7 @@ fn cbc_equivalence_bool_or_all_arities() {
 }
 
 #[test]
-fn cbc_equivalence_bool_dot_all_cases() {
+fn highs_equivalence_bool_dot_all_cases() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x0 = b.declare_base_var("x0", VarKind::Bool).unwrap();
     let x1 = b.declare_base_var("x1", VarKind::Bool).unwrap();
@@ -996,7 +945,7 @@ fn cbc_equivalence_bool_dot_all_cases() {
 }
 
 #[test]
-fn cbc_equivalence_reify_all_operators_and_branches() {
+fn highs_equivalence_reify_all_operators_and_branches() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -2, max: 3 })
@@ -1096,7 +1045,7 @@ fn cbc_equivalence_reify_all_operators_and_branches() {
 }
 
 #[test]
-fn cbc_equivalence_maxzero_and_abs_convex_and_non_convex() {
+fn highs_equivalence_maxzero_and_abs_convex_and_non_convex() {
     // Convex MaxZero & Abs (minimized + <= constraint)
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1168,7 +1117,7 @@ fn cbc_equivalence_maxzero_and_abs_convex_and_non_convex() {
 }
 
 #[test]
-fn cbc_equivalence_int_max_and_int_min_convex_and_non_convex() {
+fn highs_equivalence_int_max_and_int_min_convex_and_non_convex() {
     // Convex: equity constraint IntMax - IntMin <= 2, minimizing 3*IntMax - 2*IntMin - x0
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1260,7 +1209,7 @@ fn cbc_equivalence_int_max_and_int_min_convex_and_non_convex() {
 }
 
 #[test]
-fn cbc_equivalence_implies_and_infeasible() {
+fn highs_equivalence_implies_and_infeasible() {
     // 1. Implies covering Leq, Geq, Eq, Neg cond, cond inside target.expr, tautological.
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1378,7 +1327,7 @@ fn cbc_equivalence_implies_and_infeasible() {
 }
 
 #[test]
-fn cbc_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
+fn highs_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
     // Tiny weight 1/1_000_000 (< TOLERANCE = 1e-5) MUST NOT be stripped!
     {
         let mut b = IrBuilder::<&str, &str, &str>::new();
@@ -1424,7 +1373,7 @@ fn cbc_equivalence_objectives_rational_tiny_negative_and_constant_offset() {
 }
 
 #[test]
-fn cbc_equivalence_nested_extra_dag() {
+fn highs_equivalence_nested_extra_dag() {
     let mut b = IrBuilder::<&str, &str, &str>::new();
     let x = b
         .declare_base_var("x", VarKind::Int { min: -2, max: 3 })
@@ -1468,345 +1417,20 @@ fn cbc_equivalence_nested_extra_dag() {
 }
 
 // ===========================================================================
-// GROUP 4: lower_to_modeler_model integration tests
+// GROUP 4: Edge cases and specialize -> ILP pipeline tests
 // ===========================================================================
 
 #[test]
-fn modeler_solve_and_solve_checker_and_log() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x = b
-        .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-    let y = b
-        .declare_base_var("y", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-
-    // Hard constraint: x + y >= 2
-    let sum = b.lin_expr([(x.into(), 1), (y.into(), 1)], 0);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::geq(sum, 2)),
-        StrDesc("sum_geq_2"),
-    );
-
-    // Soft objective-only extra: minimize Abs(x - y) + (1/1_000_000)*x + 1.5
-    let diff = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
-    let ab = b.define_extra("ab", ExtraDef::Abs(diff)).unwrap();
-    let o_ab = b.var_expr(ab);
-    b.add_objective(ObjectiveWeight::ONE, o_ab);
-    let o_tiny = b.var_expr(x);
-    b.add_objective(ObjectiveWeight::new(1, 1_000_000).unwrap(), o_tiny);
-    b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), LinExprRef::constant(1));
-
-    let ir = b.build().unwrap();
-    let mut logs: Vec<String> = Vec::new();
-    let model = ir
-        .lower_to_modeler_model_with_log(&mut |msg| logs.push(msg.to_string()))
-        .unwrap();
-    assert!(
-        !logs.is_empty(),
-        "expected progress logs from Modeler::build_with_log"
-    );
-
-    let solver = ColloCbcSolver::new();
-
-    // 1. solve()
-    let feasible = model.solve(&solver).expect("model should be feasible");
-    let sol = feasible.into_solution();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let base_data = sol.get_data();
-    let base_vals = vec![
-        base_data.get("x").unwrap().round() as i64,
-        base_data.get("y").unwrap().round() as i64,
-    ];
-    assert!(evaluator.is_feasible(&base_vals, &mut scratch).unwrap());
-    let eval_obj = evaluator.eval_objective(&base_vals, &mut scratch).unwrap();
-    assert!((sol.eval() - eval_obj).abs() < 1e-7);
-    // Minimum is x=1, y=1 => Abs(0) + 1e-6 + 1.5 = 1.500001
-    assert_eq!(base_vals, vec![1, 1]);
-
-    // 2. solve_checker()
-    let checker_sol = model
-        .solve_checker(&solver)
-        .expect("checker problem should be feasible")
-        .into_solution();
-    let c_data = checker_sol.get_data();
-    let c_vals = vec![
-        c_data.get("x").unwrap().round() as i64,
-        c_data.get("y").unwrap().round() as i64,
-    ];
-    assert!(evaluator.is_feasible(&c_vals, &mut scratch).unwrap());
-    assert!(
-        !model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&InternalVar::Extra("ab"))
-    );
-}
-
-#[test]
-fn modeler_checker_solution_from_data_sound_on_hard_convex_extras_with_zero_objective() {
-    // Crucially tests that hard IntMax - IntMin <= tol, Abs <= k, MaxZero <= k
-    // with ZERO objective reconstruct exact extra values under checker_solution_from_data
-    // (no false violations on feasible configs, and exact blame on infeasible configs!).
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x0 = b
-        .declare_base_var("x0", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-    let x1 = b
-        .declare_base_var("x1", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-
-    let e0 = b.var_expr(x0);
-    let e1 = b.var_expr(x1);
-    let sl_mx = b.lin_expr_slice([e0, e1]);
-    let sl_mn = b.lin_expr_slice([e0, e1]);
-
-    let z_max = b.define_extra("z_max", ExtraDef::IntMax(sl_mx)).unwrap();
-    let z_min = b.define_extra("z_min", ExtraDef::IntMin(sl_mn)).unwrap();
-    let diff_expr = b.lin_expr([(x0.into(), 1), (x1.into(), -1)], 0);
-    let z_abs = b.define_extra("z_abs", ExtraDef::Abs(diff_expr)).unwrap();
-    let sum_expr = b.lin_expr([(x0.into(), 1), (x1.into(), 1)], -1);
-    let z_mz = b.define_extra("z_mz", ExtraDef::MaxZero(sum_expr)).unwrap();
-
-    // Hard equity: z_max - z_min <= 2
-    let spread = b.lin_expr([(z_max.into(), 1), (z_min.into(), -1)], 0);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(spread, 2)),
-        StrDesc("equity"),
-    );
-
-    // Hard Abs: z_abs <= 1
-    let abs_e = b.var_expr(z_abs);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(abs_e, 1)),
-        StrDesc("abs_cap"),
-    );
-
-    // Hard MaxZero: z_mz <= 2
-    let mz_e = b.var_expr(z_mz);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::leq(mz_e, 2)),
-        StrDesc("mz_cap"),
-    );
-
-    // ZERO objective!
-    let ir = b.build().unwrap();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let model = ir.lower_to_modeler_model().unwrap();
-    let solver = ColloCbcSolver::new();
-
-    for assignment in enumerate_assignments(&ir) {
-        let data = ConfigData::from([("x0", assignment[0] as f64), ("x1", assignment[1] as f64)]);
-        let sol = model
-            .checker_solution_from_data(&data, &solver)
-            .expect("checker reconstruction must succeed");
-
-        let eval_feasible = evaluator.is_feasible(&assignment, &mut scratch).unwrap();
-        assert_eq!(
-            sol.is_feasible(),
-            eval_feasible,
-            "feasibility mismatch on {assignment:?}"
-        );
-
-        let eval_blame: HashSet<StrDesc> = evaluator
-            .minimal_blame(&assignment, &mut scratch)
-            .unwrap()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        let mod_blame: HashSet<StrDesc> = sol
-            .minimal_blame()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(mod_blame, eval_blame, "blame mismatch on {assignment:?}");
-    }
-}
-
-#[test]
-fn modeler_solution_from_data_with_objective_only_posonly_extras() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let x = b
-        .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-    let y = b
-        .declare_base_var("y", VarKind::Int { min: -3, max: 3 })
-        .unwrap();
-
-    // Constraint extra: Reify(x >= 0)
-    let ex = b.var_expr(x);
-    let r = b
-        .define_extra("r", ExtraDef::Reify(LinPred::geq(ex, 0)))
-        .unwrap();
-    let ey = b.var_expr(y);
-    b.add_constraint(
-        ConstraintExpr::Implies {
-            cond: BoolLit::Pos(r.into()),
-            target: LinPred::geq(ey, 0),
-        },
-        StrDesc("x_nonneg_implies_y_nonneg"),
-    );
-
-    // Objective-only PosOnly extras (0 binary helpers!)
-    let e_mz = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
-    let mz = b.define_extra("mz", ExtraDef::MaxZero(e_mz)).unwrap();
-    let e_ab = b.lin_expr([(x.into(), 1), (y.into(), 1)], -1);
-    let ab = b.define_extra("ab", ExtraDef::Abs(e_ab)).unwrap();
-
-    let o1 = b.var_expr(mz);
-    b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), o1);
-    let o2 = b.var_expr(ab);
-    b.add_objective(ObjectiveWeight::integer(2), o2);
-
-    let ir = b.build().unwrap();
-    let evaluator = ir.compile_evaluator();
-    let mut scratch = evaluator.new_scratch();
-    let model = ir.lower_to_modeler_model().unwrap();
-    let solver = ColloCbcSolver::new();
-
-    // Verify objective-only extras produced 0 helpers!
-    assert_eq!(count_modeler_helpers(model.problem()), (0, 0));
-
-    for assignment in enumerate_assignments(&ir) {
-        let data = ConfigData::from([("x", assignment[0] as f64), ("y", assignment[1] as f64)]);
-        let sol = model
-            .solution_from_data(&data, &solver)
-            .expect("full reconstruction must succeed");
-
-        let eval_feasible = evaluator.is_feasible(&assignment, &mut scratch).unwrap();
-        let eval_obj = evaluator.eval_objective(&assignment, &mut scratch).unwrap();
-
-        assert_eq!(sol.is_feasible(), eval_feasible);
-        assert!(
-            (sol.eval() - eval_obj).abs() < 1e-6,
-            "solution_from_data eval mismatch on {assignment:?}: got {}, expected {eval_obj}",
-            sol.eval()
-        );
-    }
-}
-
-#[test]
-fn modeler_dependency_graph_and_filter() {
-    let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-    let a = b.declare_base_var("a", VarKind::Bool).unwrap();
-    let b_var = b.declare_base_var("b", VarKind::Bool).unwrap();
-    let c = b
-        .declare_base_var("c", VarKind::Int { min: -2, max: 3 })
-        .unwrap();
-
-    // Component 1: base {a, b}, extra e_ab = BoolAnd([a, b]), constraint e_ab == 1
-    let lits_ab = b.bool_lits([BoolLit::Pos(a.into()), BoolLit::Pos(b_var.into())]);
-    let e_ab = b.define_extra("e_ab", ExtraDef::BoolAnd(lits_ab)).unwrap();
-    let c_ab = b.var_expr(e_ab);
-    b.add_constraint(
-        ConstraintExpr::Linear(LinPred::eq(c_ab, 1)),
-        StrDesc("ab_true"),
-    );
-
-    // Component 2: base {c}, extra e_c = Abs(c), objective minimize(e_c)
-    let ec_expr = b.var_expr(c);
-    let e_c = b.define_extra("e_c", ExtraDef::Abs(ec_expr)).unwrap();
-    let o_c = b.var_expr(e_c);
-    b.add_objective(ObjectiveWeight::ONE, o_c);
-
-    let ir = b.build().unwrap();
-    let model = ir.lower_to_modeler_model().unwrap();
-
-    let graph = model.dependency_graph();
-    assert_eq!(graph.base_footprint(&"e_ab"), &HashSet::from(["a", "b"]));
-    assert_eq!(graph.base_footprint(&"e_c"), &HashSet::from(["c"]));
-
-    // Filter to keep only Component 1 ({a, b}).
-    let blessed = HashSet::from(["a", "b"]);
-    let filtered = model
-        .filter(
-            |constraint, _desc| graph.constraint_footprint(constraint).is_subset(&blessed),
-            |base| blessed.contains(base),
-            |extra| graph.base_footprint(extra).is_subset(&blessed),
-            |var| graph.var_footprint(var).is_subset(&blessed),
-        )
-        .expect("footprint-consistent filter must succeed");
-
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("a"))
-    );
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("b"))
-    );
-    assert!(
-        filtered
-            .get_variables()
-            .contains_key(&InternalVar::Extra("e_ab"))
-    );
-    assert!(
-        !filtered
-            .get_variables()
-            .contains_key(&InternalVar::Base("c"))
-    );
-    assert!(
-        !filtered
-            .get_variables()
-            .contains_key(&InternalVar::Extra("e_c"))
-    );
-
-    let solver = ColloCbcSolver::new();
-    let sol = solver
-        .build_model(&filtered)
-        .solve()
-        .expect("filtered problem should be feasible");
-    assert!((sol.get(InternalVar::Base("a")).unwrap() - 1.0).abs() < 1e-5);
-    assert!((sol.get(InternalVar::Base("b")).unwrap() - 1.0).abs() < 1e-5);
-    assert!((sol.get(InternalVar::Extra("e_ab")).unwrap() - 1.0).abs() < 1e-5);
-}
-
-#[test]
-fn empty_model_and_infeasible_modeler_and_cancelling_objectives() {
-    let solver = ColloCbcSolver::new();
-
-    // 1. Empty model in both backends.
+fn empty_model_and_cancelling_objectives_in_ilp() {
+    // 1. Empty model.
     {
         let ir = IrBuilder::<&str, &str, StrDesc>::new().build().unwrap();
         let pb = ir.lower_to_ilp_problem().unwrap();
         assert!(pb.get_variables().is_empty());
         assert!(pb.get_constraints().is_empty());
-
-        let mm = ir.lower_to_modeler_model().unwrap();
-        assert!(mm.problem().get_variables().is_empty());
-        assert!(mm.problem().get_constraints().is_empty());
     }
 
-    // 2. Modeler handles Infeasible constraint cleanly in solve, solve_checker, and checker_solution_from_data.
-    {
-        let mut b = IrBuilder::<&str, &str, StrDesc>::new();
-        let _x = b.declare_base_var("x", VarKind::Bool).unwrap();
-        b.add_constraint(ConstraintExpr::Infeasible, StrDesc("always_infeasible"));
-        let ir = b.build().unwrap();
-        let mm = ir.lower_to_modeler_model().unwrap();
-
-        assert!(mm.solve(&solver).is_none());
-        assert!(mm.solve_checker(&solver).is_none());
-
-        let data = ConfigData::from([("x", 0.0)]);
-        let sol = mm.checker_solution_from_data(&data, &solver).unwrap();
-        assert!(!sol.is_feasible());
-        let blame: HashSet<StrDesc> = sol
-            .minimal_blame()
-            .into_vec()
-            .into_iter()
-            .cloned()
-            .collect();
-        assert_eq!(blame, HashSet::from([StrDesc("always_infeasible")]));
-    }
-
-    // 3. Cancelling objective terms strip exact 0.0 and Unused extras are omitted cleanly.
+    // 2. Cancelling objective terms strip exact 0.0 and Unused extras are omitted cleanly.
     {
         let mut b = IrBuilder::<&str, &str, StrDesc>::new();
         let x = b
@@ -1835,14 +1459,6 @@ fn empty_model_and_infeasible_modeler_and_cancelling_objectives() {
             pb.get_objective().get_function().get(IlpVar::Base("x")),
             None
         );
-
-        let mm = ir.lower_to_modeler_model().unwrap();
-        assert!(
-            !mm.problem()
-                .get_variables()
-                .contains_key(&InternalVar::Extra("unused_r"))
-        );
-        assert_eq!(count_modeler_helpers(mm.problem()), (0, 0));
         assert_ilp_matches_evaluator(&ir);
     }
 }
@@ -1905,9 +1521,853 @@ fn implies_eq_upper_bound_and_singleton_and_specialize_pipeline() {
     let pb = spec.lower_to_ilp_problem().unwrap();
     assert_eq!(count_ilp_helpers(&pb), (0, 0));
     assert_ilp_matches_evaluator(&spec);
+}
 
-    let mm = spec.lower_to_modeler_model().unwrap();
-    assert_eq!(count_modeler_helpers(mm.problem()), (0, 0));
-    let solver = ColloCbcSolver::new();
-    assert!(mm.solve(&solver).is_some());
+// ===========================================================================
+// GROUP 5: IlpColumnMap & lower_to_ilp_problem_with_desc tests (Plan 5.1)
+// ===========================================================================
+
+/// Verify `lower_to_ilp_problem_with_desc` + `IlpColumnMap` exhaustively across
+/// every integer assignment in the Cartesian product of base variable domains.
+fn assert_column_map_exhaustive<B, E, C, O>(
+    model: &IrModel<B, E, C, O>,
+    expected_polarities: &[(E, Polarity)],
+) where
+    B: UsableData,
+    E: UsableData,
+    C: UsableData,
+    O: Clone,
+{
+    let pols = model.analyze_polarities();
+    for (extra_name, expected_pol) in expected_polarities {
+        let eid = model
+            .extra_id(extra_name)
+            .unwrap_or_else(|| panic!("expected extra {extra_name:?} to exist"));
+        assert_eq!(
+            pols[eid.index()],
+            *expected_pol,
+            "polarity mismatch for extra {extra_name:?}"
+        );
+    }
+
+    let (desc, col_map) = model
+        .lower_to_ilp_problem_with_desc()
+        .expect("lower_to_ilp_problem_with_desc should succeed");
+    assert_eq!(col_map.num_cols(), desc.variables.len());
+    assert_eq!(col_map.num_base_vars(), model.num_base_vars());
+    assert_eq!(col_map.base_cols().len(), model.num_base_vars());
+    assert!(
+        (col_map.objective_constant() - desc.objective.constant).abs() < 1e-12,
+        "objective_constant mismatch: map={}, desc={}",
+        col_map.objective_constant(),
+        desc.objective.constant
+    );
+    for (base_id, _, _) in model.iter_base_vars() {
+        assert_eq!(
+            col_map.base_col(base_id),
+            Some(col_map.base_cols()[base_id.index()])
+        );
+    }
+    assert_eq!(
+        col_map.base_col(BaseVarId::new(model.num_base_vars() as u32)),
+        None
+    );
+
+    let problem =
+        ProblemBuilder::<usize, (), collomatique_ilp::DefaultRepr<usize>>::from_desc(desc)
+            .build()
+            .expect("ProblemDesc should rebuild cleanly");
+    let evaluator = model.compile_evaluator();
+    let mut scratch = evaluator.new_scratch();
+
+    for assignment in enumerate_assignments(model) {
+        let ilp_vals = col_map
+            .reconstruct_ilp_values(model, &evaluator, &assignment, &mut scratch)
+            .unwrap_or_else(|e| panic!("reconstruct failed for {assignment:?}: {e}"));
+        assert_eq!(ilp_vals.len(), col_map.num_cols());
+
+        let cfg_data = ConfigData::from(ilp_vals.iter().enumerate().map(|(i, &v)| (i, v)));
+        let cfg = problem
+            .build_config(cfg_data)
+            .expect("reconstructed vector must cover every ProblemDesc column");
+
+        let expected_feasible = evaluator.is_feasible(&assignment, &mut scratch).unwrap();
+        assert_eq!(
+            cfg.is_feasible(),
+            expected_feasible,
+            "feasibility mismatch on assignment {assignment:?}: ilp={}, eval={}",
+            cfg.is_feasible(),
+            expected_feasible
+        );
+
+        let expected_obj = evaluator.eval_objective(&assignment, &mut scratch).unwrap();
+        assert!(
+            (cfg.eval() - expected_obj).abs() < 1e-6,
+            "objective mismatch on assignment {assignment:?}: ilp={}, eval={}",
+            cfg.eval(),
+            expected_obj
+        );
+
+        let round_trip = col_map
+            .extract_base_values(model, &ilp_vals)
+            .unwrap_or_else(|| panic!("extract_base_values failed on {assignment:?}"));
+        assert_eq!(round_trip, assignment);
+    }
+}
+
+/// Attach a constraint and objective to `z` that induce the requested active polarity
+/// while exercising both feasible and infeasible assignments.
+fn attach_polarity_probe(
+    b: &mut IrBuilder<&'static str, &'static str, &'static str>,
+    z: ExtraId,
+    polarity: Polarity,
+    threshold: i64,
+) {
+    let ez = b.var_expr(z);
+    match polarity {
+        Polarity::PosOnly => {
+            b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), ez);
+            b.add_constraint(ConstraintExpr::Linear(LinPred::leq(ez, threshold)), "c_pos");
+        }
+        Polarity::NegOnly => {
+            b.add_objective(ObjectiveWeight::new(-5, 2).unwrap(), ez);
+            b.add_constraint(ConstraintExpr::Linear(LinPred::geq(ez, threshold)), "c_neg");
+        }
+        Polarity::Both => {
+            b.add_objective(ObjectiveWeight::integer(2), ez);
+            b.add_constraint(
+                ConstraintExpr::Linear(LinPred::geq(ez, threshold)),
+                "c_both",
+            );
+        }
+        Polarity::Unused => unreachable!("probe expects active polarity"),
+    }
+}
+
+#[test]
+fn ilp_column_map_all_extras_all_polarities_and_edge_cases() {
+    let active_polarities = [Polarity::PosOnly, Polarity::NegOnly, Polarity::Both];
+
+    for &pol in &active_polarities {
+        // 1. BoolAnd (empty, singleton, multi with Pos/Neg)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let a = b.declare_base_var("a", VarKind::Bool).unwrap();
+            let c = b.declare_base_var("c", VarKind::Bool).unwrap();
+            let d = b.declare_base_var("d", VarKind::Bool).unwrap();
+
+            let def_empty = b.extra_bool_and([]);
+            let z_empty = b.define_extra("and_empty", def_empty).unwrap();
+            let def_one = b.extra_bool_and([BoolLit::Neg(a.into())]);
+            let z_one = b.define_extra("and_one", def_one).unwrap();
+            let def_multi = b.extra_bool_and([
+                BoolLit::Pos(a.into()),
+                BoolLit::Neg(c.into()),
+                BoolLit::Pos(d.into()),
+            ]);
+            let z_multi = b.define_extra("and_multi", def_multi).unwrap();
+
+            attach_polarity_probe(&mut b, z_empty, pol, 1);
+            attach_polarity_probe(&mut b, z_one, pol, 0);
+            attach_polarity_probe(&mut b, z_multi, pol, 0);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("and_empty", pol), ("and_one", pol), ("and_multi", pol)],
+            );
+        }
+
+        // 2. BoolOr (empty, singleton, multi with Pos/Neg)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let a = b.declare_base_var("a", VarKind::Bool).unwrap();
+            let c = b.declare_base_var("c", VarKind::Bool).unwrap();
+            let d = b.declare_base_var("d", VarKind::Bool).unwrap();
+
+            let def_empty = b.extra_bool_or([]);
+            let z_empty = b.define_extra("or_empty", def_empty).unwrap();
+            let def_one = b.extra_bool_or([BoolLit::Pos(a.into())]);
+            let z_one = b.define_extra("or_one", def_one).unwrap();
+            let def_multi = b.extra_bool_or([
+                BoolLit::Pos(a.into()),
+                BoolLit::Neg(c.into()),
+                BoolLit::Pos(d.into()),
+            ]);
+            let z_multi = b.define_extra("or_multi", def_multi).unwrap();
+
+            attach_polarity_probe(&mut b, z_empty, pol, 0);
+            attach_polarity_probe(&mut b, z_one, pol, 1);
+            attach_polarity_probe(&mut b, z_multi, pol, 1);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("or_empty", pol), ("or_one", pol), ("or_multi", pol)],
+            );
+        }
+
+        // 3. BoolDot (0 pairs, 1 pair, multi-pair collapsing to 0 or 1 helper disjunct, and mixed multi-pair)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let a = b.declare_base_var("a", VarKind::Bool).unwrap();
+            let c = b.declare_base_var("c", VarKind::Bool).unwrap();
+            let d = b.declare_base_var("d", VarKind::Bool).unwrap();
+
+            let p_empty = b.bool_pairs([]);
+            let z_empty = b
+                .define_extra("dot_empty", ExtraDef::BoolDot(p_empty))
+                .unwrap();
+
+            let p_single = b.bool_pairs([(BoolLit::Pos(a.into()), BoolLit::Neg(c.into()))]);
+            let z_single = b
+                .define_extra("dot_single", ExtraDef::BoolDot(p_single))
+                .unwrap();
+
+            // Multi-pair collapsing to 1 Helper disjunct (disjuncts.len() == 1).
+            let p_one_helper = b.bool_pairs([
+                (BoolLit::Pos(c.into()), BoolLit::Neg(c.into())), // contradictory -> skipped
+                (BoolLit::Pos(a.into()), BoolLit::Pos(c.into())), // single helper disjunct
+            ]);
+            let z_one_helper = b
+                .define_extra("dot_one_helper", ExtraDef::BoolDot(p_one_helper))
+                .unwrap();
+
+            // Multi-pair collapsing to 0 disjuncts (all contradictory -> disjuncts.len() == 0).
+            let p_all_contra = b.bool_pairs([
+                (BoolLit::Pos(a.into()), BoolLit::Neg(a.into())),
+                (BoolLit::Neg(c.into()), BoolLit::Pos(c.into())),
+            ]);
+            let z_all_contra = b
+                .define_extra("dot_all_contra", ExtraDef::BoolDot(p_all_contra))
+                .unwrap();
+
+            let p_mixed = b.bool_pairs([
+                (BoolLit::Pos(a.into()), BoolLit::Pos(a.into())), // redundant a == b
+                (BoolLit::Pos(c.into()), BoolLit::Neg(c.into())), // contradictory a == !b
+                (BoolLit::Pos(a.into()), BoolLit::Pos(c.into())), // helper 1
+                (BoolLit::Neg(c.into()), BoolLit::Pos(d.into())), // helper 2
+            ]);
+            let z_mixed = b
+                .define_extra("dot_mixed", ExtraDef::BoolDot(p_mixed))
+                .unwrap();
+
+            attach_polarity_probe(&mut b, z_empty, pol, 0);
+            attach_polarity_probe(&mut b, z_single, pol, 0);
+            attach_polarity_probe(&mut b, z_one_helper, pol, 1);
+            attach_polarity_probe(&mut b, z_all_contra, pol, 0);
+            attach_polarity_probe(&mut b, z_mixed, pol, 1);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[
+                    ("dot_empty", pol),
+                    ("dot_single", pol),
+                    ("dot_one_helper", pol),
+                    ("dot_all_contra", pol),
+                    ("dot_mixed", pol),
+                ],
+            );
+        }
+
+        // 4. Reify (Leq, Geq, Eq interior hitting rhs-1/rhs/rhs+1, plus Eq at lo/hi boundaries)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let x = b
+                .declare_base_var("x", VarKind::Int { min: -2, max: 3 })
+                .unwrap();
+            let ex = b.lin_expr([(x.into(), 1)], 1); // range [-1, 4]
+
+            let z_leq = b
+                .define_extra("r_leq", ExtraDef::Reify(LinPred::leq(ex, 1)))
+                .unwrap();
+            let z_geq = b
+                .define_extra("r_geq", ExtraDef::Reify(LinPred::geq(ex, 1)))
+                .unwrap();
+            // Interior Eq: lo = -1 < rhs = 1 < hi = 4 (emits ReifyEqLeq + ReifyEqGeq helpers!)
+            let z_eq_int = b
+                .define_extra("r_eq_int", ExtraDef::Reify(LinPred::eq(ex, 1)))
+                .unwrap();
+            // Boundary Eq: lo == rhs and hi == rhs
+            let z_eq_lo = b
+                .define_extra("r_eq_lo", ExtraDef::Reify(LinPred::eq(ex, -1)))
+                .unwrap();
+            let z_eq_hi = b
+                .define_extra("r_eq_hi", ExtraDef::Reify(LinPred::eq(ex, 4)))
+                .unwrap();
+
+            attach_polarity_probe(&mut b, z_leq, pol, 1);
+            attach_polarity_probe(&mut b, z_geq, pol, 0);
+            attach_polarity_probe(&mut b, z_eq_int, pol, 1);
+            attach_polarity_probe(&mut b, z_eq_lo, pol, 0);
+            attach_polarity_probe(&mut b, z_eq_hi, pol, 0);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[
+                    ("r_leq", pol),
+                    ("r_geq", pol),
+                    ("r_eq_int", pol),
+                    ("r_eq_lo", pol),
+                    ("r_eq_hi", pol),
+                ],
+            );
+        }
+
+        // 5. MaxZero (straddling 0 hitting <0, ==0, >0; plus hi<=0 and lo>=0 shortcuts)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let x = b
+                .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
+                .unwrap();
+            let ex = b.var_expr(x);
+            let ex_neg = b.lin_expr([(x.into(), 1)], -5); // [-8, -2]
+            let ex_pos = b.lin_expr([(x.into(), 1)], 5); // [2, 8]
+
+            let z_straddle = b
+                .define_extra("mz_straddle", ExtraDef::MaxZero(ex))
+                .unwrap();
+            let z_neg = b.define_extra("mz_neg", ExtraDef::MaxZero(ex_neg)).unwrap();
+            let z_pos = b.define_extra("mz_pos", ExtraDef::MaxZero(ex_pos)).unwrap();
+
+            attach_polarity_probe(&mut b, z_straddle, pol, 1);
+            attach_polarity_probe(&mut b, z_neg, pol, 0);
+            attach_polarity_probe(&mut b, z_pos, pol, 4);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("mz_straddle", pol), ("mz_neg", pol), ("mz_pos", pol)],
+            );
+        }
+
+        // 6. Abs (straddling 0 hitting <0, ==0, >0; plus lo>=0 and hi<=0 shortcuts)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let x = b
+                .declare_base_var("x", VarKind::Int { min: -3, max: 3 })
+                .unwrap();
+            let ex = b.var_expr(x);
+            let ex_pos = b.lin_expr([(x.into(), 1)], 4); // [1, 7]
+            let ex_neg = b.lin_expr([(x.into(), 1)], -4); // [-7, -1]
+
+            let z_straddle = b.define_extra("abs_straddle", ExtraDef::Abs(ex)).unwrap();
+            let z_pos = b.define_extra("abs_pos", ExtraDef::Abs(ex_pos)).unwrap();
+            let z_neg = b.define_extra("abs_neg", ExtraDef::Abs(ex_neg)).unwrap();
+
+            attach_polarity_probe(&mut b, z_straddle, pol, 2);
+            attach_polarity_probe(&mut b, z_pos, pol, 3);
+            attach_polarity_probe(&mut b, z_neg, pol, 3);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("abs_straddle", pol), ("abs_pos", pol), ("abs_neg", pol)],
+            );
+        }
+
+        // 7. IntMax (3 overlapping expressions hitting unique winners & all tie combinations, plus dominance & singleton)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let x0 = b
+                .declare_base_var("x0", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let x1 = b
+                .declare_base_var("x1", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let x2 = b
+                .declare_base_var("x2", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let e0 = b.var_expr(x0);
+            let e1 = b.var_expr(x1);
+            let e2 = b.var_expr(x2);
+            let e_dom = b.lin_expr([(x0.into(), 1)], 10); // [9, 12], dominates e1
+
+            let sl_three = b.lin_expr_slice([e0, e1, e2]);
+            let sl_one = b.lin_expr_slice([e0]);
+            let sl_dom = b.lin_expr_slice([e_dom, e1]);
+
+            let z_three = b
+                .define_extra("imax_three", ExtraDef::IntMax(sl_three))
+                .unwrap();
+            let z_one = b
+                .define_extra("imax_one", ExtraDef::IntMax(sl_one))
+                .unwrap();
+            let z_dom = b
+                .define_extra("imax_dom", ExtraDef::IntMax(sl_dom))
+                .unwrap();
+
+            attach_polarity_probe(&mut b, z_three, pol, 1);
+            attach_polarity_probe(&mut b, z_one, pol, 0);
+            attach_polarity_probe(&mut b, z_dom, pol, 10);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("imax_three", pol), ("imax_one", pol), ("imax_dom", pol)],
+            );
+        }
+
+        // 8. IntMin (3 overlapping expressions hitting unique winners & all tie combinations, plus dominance & singleton)
+        {
+            let mut b = IrBuilder::<&str, &str, &str>::new();
+            let x0 = b
+                .declare_base_var("x0", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let x1 = b
+                .declare_base_var("x1", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let x2 = b
+                .declare_base_var("x2", VarKind::Int { min: -1, max: 2 })
+                .unwrap();
+            let e0 = b.var_expr(x0);
+            let e1 = b.var_expr(x1);
+            let e2 = b.var_expr(x2);
+            let e_dom = b.lin_expr([(x0.into(), 1)], -10); // [-11, -8], dominates e1
+
+            let sl_three = b.lin_expr_slice([e0, e1, e2]);
+            let sl_one = b.lin_expr_slice([e0]);
+            let sl_dom = b.lin_expr_slice([e_dom, e1]);
+
+            let z_three = b
+                .define_extra("imin_three", ExtraDef::IntMin(sl_three))
+                .unwrap();
+            let z_one = b
+                .define_extra("imin_one", ExtraDef::IntMin(sl_one))
+                .unwrap();
+            let z_dom = b
+                .define_extra("imin_dom", ExtraDef::IntMin(sl_dom))
+                .unwrap();
+
+            attach_polarity_probe(&mut b, z_three, pol, 0);
+            attach_polarity_probe(&mut b, z_one, pol, 0);
+            attach_polarity_probe(&mut b, z_dom, pol, -9);
+            let m = b.build().unwrap();
+            assert_column_map_exhaustive(
+                &m,
+                &[("imin_three", pol), ("imin_one", pol), ("imin_dom", pol)],
+            );
+        }
+    }
+}
+
+#[test]
+fn ilp_column_map_chained_extras_unused_objective_constant_and_highs_roundtrip() {
+    let mut b = IrBuilder::<&str, &str, &str>::new();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: -2, max: 2 })
+        .unwrap();
+    let y = b
+        .declare_base_var("y", VarKind::Int { min: -2, max: 2 })
+        .unwrap();
+    let p = b.declare_base_var("p", VarKind::Bool).unwrap();
+    let q = b.declare_base_var("q", VarKind::Bool).unwrap();
+
+    // Chained extra 1: diff = x - y -> mz = MaxZero(diff) -> ab = Abs(mz - 1)
+    let diff = b.lin_expr([(x.into(), 1), (y.into(), -1)], 0);
+    let mz = b.define_extra("mz", ExtraDef::MaxZero(diff)).unwrap();
+    let mz_minus_1 = b.lin_expr([(mz.into(), 1)], -1);
+    let ab = b.define_extra("ab", ExtraDef::Abs(mz_minus_1)).unwrap();
+
+    // Chained extra 2: imax = IntMax(x, y) -> eq_one = Reify(imax == 1)
+    let ex = b.var_expr(x);
+    let ey = b.var_expr(y);
+    let sl_xy = b.lin_expr_slice([ex, ey]);
+    let imax = b.define_extra("imax", ExtraDef::IntMax(sl_xy)).unwrap();
+    let e_imax = b.var_expr(imax);
+    let eq_one = b
+        .define_extra("eq_one", ExtraDef::Reify(LinPred::eq(e_imax, 1)))
+        .unwrap();
+
+    // Chained extra 3: dot = BoolDot((p, q), (!p, eq_one)) -> or_chain = BoolOr(dot, !q)
+    let pairs = b.bool_pairs([
+        (BoolLit::Pos(p.into()), BoolLit::Pos(q.into())),
+        (BoolLit::Neg(p.into()), BoolLit::Pos(eq_one.into())),
+    ]);
+    let dot = b.define_extra("dot", ExtraDef::BoolDot(pairs)).unwrap();
+    let def_or = b.extra_bool_or([BoolLit::Pos(dot.into()), BoolLit::Neg(q.into())]);
+    let or_chain = b.define_extra("or_chain", def_or).unwrap();
+
+    // Forced Unused extra (must be omitted from ProblemDesc and IlpColumnMap!)
+    let unused = b.define_extra("unused_abs", ExtraDef::Abs(diff)).unwrap();
+    b.force_extra(unused);
+
+    // Constraints involving chained extras (ab gets NegOnly from `ab >= 1` and PosOnly from the
+    // objective below -> Both; or_chain gets Both as an Implies condition).
+    let e_ab = b.var_expr(ab);
+    b.add_constraint(ConstraintExpr::Linear(LinPred::geq(e_ab, 1)), "ab_geq_1");
+    let sum_xy = b.lin_expr([(x.into(), 1), (y.into(), 1)], 0);
+    b.add_constraint(
+        ConstraintExpr::Implies {
+            cond: BoolLit::Pos(or_chain.into()),
+            target: LinPred::leq(sum_xy, 2),
+        },
+        "or_imp",
+    );
+
+    // Objective with non-zero constant offset: (3/2) * (ab + 5) - 2 * dot + (-1/2) * (x - 4)
+    // Constant part = (3/2)*5 + (-1/2)*(-4) = 7.5 + 2.0 = 9.5
+    let o1 = b.lin_expr([(ab.into(), 1)], 5);
+    b.add_objective(ObjectiveWeight::new(3, 2).unwrap(), o1);
+    let o2 = b.var_expr(dot);
+    b.add_objective(ObjectiveWeight::integer(-2), o2);
+    let o3 = b.lin_expr([(x.into(), 1)], -4);
+    b.add_objective(ObjectiveWeight::new(-1, 2).unwrap(), o3);
+
+    let model = b.build().unwrap();
+    let pols = model.analyze_polarities();
+    assert_eq!(
+        pols[model.extra_id(&"unused_abs").unwrap().index()],
+        Polarity::Unused
+    );
+
+    // Exhaustively check all assignments first.
+    assert_column_map_exhaustive(
+        &model,
+        &[
+            ("unused_abs", Polarity::Unused),
+            ("ab", Polarity::Both),
+            ("mz", Polarity::Both),
+            ("imax", Polarity::Both),
+            ("eq_one", Polarity::Both),
+            ("dot", Polarity::Both),
+            ("or_chain", Polarity::Both),
+        ],
+    );
+
+    let (desc, col_map) = model.lower_to_ilp_problem_with_desc().unwrap();
+    assert!(
+        (col_map.objective_constant() - 9.5).abs() < 1e-12,
+        "expected objective constant 9.5, got {}",
+        col_map.objective_constant()
+    );
+
+    // Confirm Unused extra is omitted by comparing variable count against lower_to_ilp_problem.
+    let direct_pb = model.lower_to_ilp_problem().unwrap();
+    assert!(
+        !direct_pb
+            .get_variables()
+            .contains_key(&IlpVar::Extra("unused_abs"))
+    );
+    assert_eq!(col_map.num_cols(), direct_pb.get_variables().len());
+
+    // End-to-end HiGHS solve on rebuilt ProblemDesc -> extract_base_values -> CompiledEvaluator.
+    let problem =
+        ProblemBuilder::<usize, (), collomatique_ilp::DefaultRepr<usize>>::from_desc(desc)
+            .build()
+            .unwrap();
+    let solver = ColloHighsSolver::new();
+    let sol = solver
+        .build_model(&problem)
+        .solve()
+        .expect("chained model should be feasible");
+
+    let sol_vec: Vec<f64> = (0..col_map.num_cols())
+        .map(|col| {
+            sol.get(col)
+                .expect("every column must be in HiGHS solution")
+        })
+        .collect();
+    let base_vals = col_map
+        .extract_base_values(&model, &sol_vec)
+        .expect("HiGHS solution should extract cleanly");
+
+    let evaluator = model.compile_evaluator();
+    let mut scratch = evaluator.new_scratch();
+    assert!(
+        evaluator.is_feasible(&base_vals, &mut scratch).unwrap(),
+        "HiGHS base assignment {base_vals:?} should satisfy CompiledEvaluator"
+    );
+    let eval_obj = evaluator.eval_objective(&base_vals, &mut scratch).unwrap();
+    assert!(
+        (eval_obj - sol.eval()).abs() < 1e-6,
+        "HiGHS eval ({}) != CompiledEvaluator ({eval_obj})",
+        sol.eval()
+    );
+
+    // Reconstruct from HiGHS's extracted base_vals and verify feasibility & objective.
+    let reconstructed = col_map
+        .reconstruct_ilp_values(&model, &evaluator, &base_vals, &mut scratch)
+        .unwrap();
+    let recon_cfg = problem
+        .build_config(ConfigData::from(
+            reconstructed.iter().enumerate().map(|(i, &v)| (i, v)),
+        ))
+        .unwrap();
+    assert!(recon_cfg.is_feasible());
+    assert!((recon_cfg.eval() - eval_obj).abs() < 1e-6);
+    assert_eq!(
+        col_map.extract_base_values(&model, &reconstructed),
+        Some(base_vals)
+    );
+}
+
+#[test]
+fn ilp_column_map_empty_model_and_large_i128_values() {
+    // 1. Completely empty model (0 base vars, 0 extras, 0 constraints, 0 objectives).
+    {
+        let model = IrBuilder::<&str, &str, &str>::new().build().unwrap();
+        let (desc, col_map) = model.lower_to_ilp_problem_with_desc().unwrap();
+        assert_eq!(col_map.num_cols(), 0);
+        assert_eq!(col_map.num_base_vars(), 0);
+        assert!(col_map.base_cols().is_empty());
+        assert_eq!(col_map.base_col(BaseVarId::new(0)), None);
+        assert_eq!(col_map.objective_constant(), 0.0);
+        assert!(desc.variables.is_empty());
+
+        let evaluator = model.compile_evaluator();
+        let mut scratch = evaluator.new_scratch();
+        let vals = col_map
+            .reconstruct_ilp_values(&model, &evaluator, &[], &mut scratch)
+            .unwrap();
+        assert!(vals.is_empty());
+        assert_eq!(col_map.extract_base_values(&model, &[]), Some(vec![]));
+    }
+
+    // 2. Empty-variable model with a non-zero constant objective.
+    {
+        let mut b = IrBuilder::<&str, &str, &str>::new();
+        b.add_objective(ObjectiveWeight::new(7, 2).unwrap(), LinExprRef::constant(4));
+        let model = b.build().unwrap();
+        let (desc, col_map) = model.lower_to_ilp_problem_with_desc().unwrap();
+        assert_eq!(col_map.num_cols(), 0);
+        assert_eq!(col_map.objective_constant(), 14.0);
+        let pb = ProblemBuilder::<usize, (), collomatique_ilp::DefaultRepr<usize>>::from_desc(desc)
+            .build()
+            .unwrap();
+        let cfg = pb.build_config(ConfigData::new()).unwrap();
+        assert!(cfg.is_feasible());
+        assert!((cfg.eval() - 14.0).abs() < 1e-12);
+    }
+
+    // 3. Large values near 2^50..2^52 exercising exact i128 helper evaluation and exact f64 round-trip.
+    {
+        const BIG: i64 = 1i64 << 50; // 1_125_899_906_842_624 (> i32::MAX by ~500_000x; 2*BIG = 2^51 <= 2^53)
+        let mut b = IrBuilder::<&str, &str, &str>::new();
+        let x = b
+            .declare_base_var(
+                "x",
+                VarKind::Int {
+                    min: -BIG,
+                    max: BIG,
+                },
+            )
+            .unwrap();
+        let y = b
+            .declare_base_var(
+                "y",
+                VarKind::Int {
+                    min: -BIG,
+                    max: BIG,
+                },
+            )
+            .unwrap();
+
+        let ex = b.var_expr(x);
+        let ey = b.var_expr(y);
+        let mz = b.define_extra("mz", ExtraDef::MaxZero(ex)).unwrap();
+        let ab = b.define_extra("ab", ExtraDef::Abs(ex)).unwrap();
+        let eq0 = b
+            .define_extra("eq0", ExtraDef::Reify(LinPred::eq(ex, 0)))
+            .unwrap();
+        let sl = b.lin_expr_slice([ex, ey]);
+        let imax = b.define_extra("imax", ExtraDef::IntMax(sl)).unwrap();
+        let imin = b.define_extra("imin", ExtraDef::IntMin(sl)).unwrap();
+
+        // Force non-convex helpers on all five extras.
+        let emz = b.var_expr(mz);
+        b.add_objective(ObjectiveWeight::integer(-1), emz);
+        let eab = b.var_expr(ab);
+        b.add_objective(ObjectiveWeight::integer(-1), eab);
+        let eeq = b.var_expr(eq0);
+        b.add_objective(ObjectiveWeight::integer(1), eeq);
+        let eimax = b.var_expr(imax);
+        b.add_objective(ObjectiveWeight::integer(-1), eimax);
+        let eimin = b.var_expr(imin);
+        b.add_objective(ObjectiveWeight::integer(1), eimin);
+
+        let model = b.build().unwrap();
+        let (desc, col_map) = model.lower_to_ilp_problem_with_desc().unwrap();
+        let pb = ProblemBuilder::<usize, (), collomatique_ilp::DefaultRepr<usize>>::from_desc(desc)
+            .build()
+            .unwrap();
+        let evaluator = model.compile_evaluator();
+        let mut scratch = evaluator.new_scratch();
+
+        let samples = [
+            vec![-BIG, -BIG],
+            vec![-BIG, BIG],
+            vec![BIG, -BIG],
+            vec![BIG, BIG],
+            vec![-1, 0],
+            vec![0, 0],
+            vec![1, 0],
+            vec![BIG - 1, BIG],
+            vec![-BIG, -BIG + 1],
+        ];
+        for assignment in samples {
+            let ilp_vals = col_map
+                .reconstruct_ilp_values(&model, &evaluator, &assignment, &mut scratch)
+                .unwrap();
+            let cfg = pb
+                .build_config(ConfigData::from(
+                    ilp_vals.iter().enumerate().map(|(i, &v)| (i, v)),
+                ))
+                .unwrap();
+            assert!(
+                cfg.is_feasible(),
+                "large assignment {assignment:?} should yield a feasible ILP config"
+            );
+            let eval_obj = evaluator.eval_objective(&assignment, &mut scratch).unwrap();
+            assert!(
+                (cfg.eval() - eval_obj).abs() <= 1.0,
+                "large objective mismatch on {assignment:?}: ilp={}, eval={eval_obj}",
+                cfg.eval()
+            );
+            assert_eq!(
+                col_map.extract_base_values(&model, &ilp_vals),
+                Some(assignment)
+            );
+        }
+    }
+}
+
+#[test]
+fn ilp_column_map_extract_and_reconstruct_error_cases() {
+    let mut b = IrBuilder::<&str, &str, &str>::new();
+    let flag = b.declare_base_var("flag", VarKind::Bool).unwrap();
+    let x = b
+        .declare_base_var("x", VarKind::Int { min: -3, max: 5 })
+        .unwrap();
+    let ex = b.var_expr(x);
+    let ab = b.define_extra("ab", ExtraDef::Abs(ex)).unwrap();
+    let o = b.lin_expr([(ab.into(), -1), (flag.into(), 1)], 0);
+    b.add_objective(ObjectiveWeight::ONE, o);
+    let model = b.build().unwrap();
+
+    // A second model with a different number of base variables for mismatch tests.
+    let mut b2 = IrBuilder::<&str, &str, &str>::new();
+    let _only = b2.declare_base_var("only", VarKind::Bool).unwrap();
+    let other_model = b2.build().unwrap();
+    let other_eval = other_model.compile_evaluator();
+
+    let (_desc, col_map) = model.lower_to_ilp_problem_with_desc().unwrap();
+    let evaluator = model.compile_evaluator();
+    let mut scratch = evaluator.new_scratch();
+
+    let base_valid = vec![1i64, -2i64];
+    let valid_sol = col_map
+        .reconstruct_ilp_values(&model, &evaluator, &base_valid, &mut scratch)
+        .unwrap();
+    let flag_col = col_map.base_col(flag).unwrap();
+    let x_col = col_map.base_col(x).unwrap();
+
+    // --- extract_base_values error & tolerance cases ---
+
+    // 1. Wrong ilp_solution length (too short / too long).
+    assert_eq!(
+        col_map.extract_base_values(&model, &valid_sol[..valid_sol.len() - 1]),
+        None
+    );
+    let mut too_long = valid_sol.clone();
+    too_long.push(0.0);
+    assert_eq!(col_map.extract_base_values(&model, &too_long), None);
+
+    // 2. Mismatched model (different num_base_vars).
+    assert_eq!(col_map.extract_base_values(&other_model, &valid_sol), None);
+
+    // 3. Non-finite values: NaN, +Inf, -Inf.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut s = valid_sol.clone();
+        s[x_col] = bad;
+        assert_eq!(col_map.extract_base_values(&model, &s), None);
+    }
+
+    // 4. Fractional deviation > 1e-4 rejected.
+    for bad in [1.0 + 2e-4, 1.0 - 2e-4, 0.5, -2.001] {
+        let mut s = valid_sol.clone();
+        s[x_col] = bad;
+        assert_eq!(col_map.extract_base_values(&model, &s), None);
+    }
+
+    // 5. Near-integer deviation <= 1e-4 accepted and rounded cleanly (including -0.0).
+    {
+        let mut s = valid_sol.clone();
+        s[flag_col] = 1.0 - 5e-5;
+        s[x_col] = -2.0 + 9e-5;
+        assert_eq!(col_map.extract_base_values(&model, &s), Some(vec![1, -2]));
+
+        let mut s_neg_zero = valid_sol.clone();
+        s_neg_zero[flag_col] = -0.0;
+        s_neg_zero[x_col] = 5.0 - 1e-5;
+        assert_eq!(
+            col_map.extract_base_values(&model, &s_neg_zero),
+            Some(vec![0, 5])
+        );
+    }
+
+    // 6. Out-of-bounds integer values rejected (both Int and Bool).
+    for (col, bad) in [
+        (x_col, -4.0),
+        (x_col, 6.0),
+        (flag_col, -1.0),
+        (flag_col, 2.0),
+    ] {
+        let mut s = valid_sol.clone();
+        s[col] = bad;
+        assert_eq!(col_map.extract_base_values(&model, &s), None);
+    }
+
+    // 7. Saturating float values rejected (never saturate to i64::MIN / i64::MAX).
+    for bad in [i64::MAX as f64, 1e30, -1e30, (i64::MIN as f64) * 2.0] {
+        let mut s = valid_sol.clone();
+        s[x_col] = bad;
+        assert_eq!(col_map.extract_base_values(&model, &s), None);
+    }
+
+    // --- reconstruct_ilp_values error cases ---
+
+    // 8. EvalError::WrongBaseVarCount (too few, too many, mismatched evaluator).
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &evaluator, &[0], &mut scratch),
+        Err(EvalError::WrongBaseVarCount {
+            expected: 2,
+            got: 1,
+        })
+    );
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &evaluator, &[0, 0, 0], &mut scratch),
+        Err(EvalError::WrongBaseVarCount {
+            expected: 2,
+            got: 3,
+        })
+    );
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &other_eval, &base_valid, &mut scratch),
+        Err(EvalError::WrongBaseVarCount {
+            expected: 1,
+            got: 2,
+        })
+    );
+
+    // 9. EvalError::ValueOutOfBounds (Bool and Int).
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &evaluator, &[2, 0], &mut scratch),
+        Err(EvalError::ValueOutOfBounds {
+            var: flag,
+            value: 2,
+            bounds: Bounds::BOOL,
+        })
+    );
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &evaluator, &[0, -4], &mut scratch),
+        Err(EvalError::ValueOutOfBounds {
+            var: x,
+            value: -4,
+            bounds: Bounds { min: -3, max: 5 },
+        })
+    );
+    assert_eq!(
+        col_map.reconstruct_ilp_values(&model, &evaluator, &[1, 6], &mut scratch),
+        Err(EvalError::ValueOutOfBounds {
+            var: x,
+            value: 6,
+            bounds: Bounds { min: -3, max: 5 },
+        })
+    );
 }

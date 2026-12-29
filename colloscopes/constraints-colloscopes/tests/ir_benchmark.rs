@@ -10,8 +10,6 @@
 //! 2. Synthetic large class: 48 students, 5 subjects, 16 groups, 30 weeks, hard
 //!    all-windows `teacher_rotation` (`ExactlyPeriodic` $O(W^2)$ windows).
 
-mod common;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::ops::RangeInclusive;
@@ -20,8 +18,7 @@ use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
     BuildMode, ColloscopeEvaluator, ConfiguredColloscopeEvaluator, SolveConfig, build_ir,
-    fixed_all_group_lists, lower_to_ilp_problem, lower_to_modeler_model,
-    specialize_for_fixed_group_lists,
+    fixed_all_group_lists, lower_to_ilp_problem, specialize_for_fixed_group_lists,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
@@ -340,7 +337,7 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         warmup_blame.len(),
     );
 
-    // Metric 3: build_ir(Full) + specialize + lower_to_modeler_model / lower_to_ilp_problem / build_model
+    // Metric 3: build_ir(Full) + specialize + lower_to_ilp_problem
     let fixed = fixed_all_group_lists(params, colloscope);
 
     let t0 = Instant::now();
@@ -354,19 +351,8 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
     let spec_stats = ir_spec.stats();
 
     let t0 = Instant::now();
-    let modeler_model = lower_to_modeler_model(&ir_spec).expect("lower_to_modeler_model succeeds");
-    let dt_lower_modeler = t0.elapsed();
-
-    let t0 = Instant::now();
     let ilp_problem = lower_to_ilp_problem(&ir_spec).expect("lower_to_ilp_problem succeeds");
     let dt_lower_ilp = t0.elapsed();
-
-    let t0 = Instant::now();
-    let built_model = common::build_legacy_model(params, &fixed);
-    let dt_build_model = t0.elapsed();
-
-    let modeler_mstats = modeler_model.stats();
-    let built_mstats = built_model.stats();
 
     println!(
         "[Metric 3] build_ir(Full):              {} (base={}, extras={}, constraints={}, objectives={})",
@@ -385,30 +371,10 @@ fn run_scenario(name: &str, params: &Parameters, colloscope: &Colloscope) {
         spec_stats.num_objectives,
     );
     println!(
-        "[Metric 3] lower_to_modeler_model():    {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
-        fmt_ms(dt_lower_modeler),
-        modeler_model.problem().get_variables().len(),
-        modeler_model.problem().get_constraints().len(),
-        modeler_mstats.base_variable_count,
-        modeler_mstats.user_constraint_count,
-        modeler_mstats.constraint_extra_count,
-        modeler_mstats.objective_extra_count,
-    );
-    println!(
         "[Metric 3] lower_to_ilp_problem():      {} (problem vars={}, rows={})",
         fmt_ms(dt_lower_ilp),
         ilp_problem.get_variables().len(),
         ilp_problem.get_constraints().len(),
-    );
-    println!(
-        "[Metric 3] build_legacy_model() (e2e):  {} (problem vars={}, rows={}, base={}, user_rows={}, c_extras={}, o_extras={})",
-        fmt_ms(dt_build_model),
-        built_model.problem().get_variables().len(),
-        built_model.problem().get_constraints().len(),
-        built_mstats.base_variable_count,
-        built_mstats.user_constraint_count,
-        built_mstats.constraint_extra_count,
-        built_mstats.objective_extra_count,
     );
 
     // Metric 4: SolveConfig::default().sanitize(params).build_ir + full & checker

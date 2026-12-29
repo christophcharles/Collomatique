@@ -39,8 +39,8 @@ const WORKER_THREAD_COUNT: usize = 4;
 // other whole mode, `--rpc-engine`. What the application would open, a script
 // can be hosted with: `[FILE]` and `--new` name its document (see
 // `cli_script`), so neither conflicts with the group. The group is also what
-// `--python-no-engine` and `--out` hang off: those only mean anything about a
-// script, so without one they are a mistake rather than a no-op.
+// `--out` hangs off: it only means something about a script, so without one it
+// is a mistake rather than a no-op.
 #[command(group(
     ArgGroup::new("script")
         .args(["python", "python_file"])
@@ -63,11 +63,6 @@ struct Args {
     /// Run the given python script with the collomatique module, no UI
     #[arg(long)]
     python_file: Option<PathBuf>,
-
-    /// With --python/--python-file: do not offer this executable as the
-    /// solve engine (the script then needs engine= or COLLOMATIQUE_ENGINE)
-    #[arg(long, default_value_t = false, requires = "script")]
-    python_no_engine: bool,
 
     /// With --python/--python-file: save the script's document here when it
     /// ends (combine with [FILE] or --new for what it starts from)
@@ -102,14 +97,6 @@ fn main() -> Result<(), anyhow::Error> {
     }
 
     if let Some(script) = python_script(&args)? {
-        // This process is a collomatique binary, so it is an engine a solve
-        // can re-execute, and it says so — unless `--python-no-engine`
-        // withholds it, which is what lets a script (or a test) exercise the
-        // other rungs of `python`'s engine resolution. Everything else — the
-        // document `[FILE]` or `--new` gives the script, and where `--out`
-        // saves it — is `cli_script`'s.
-        let engine =
-            (!args.python_no_engine).then_some(collomatique_python_runner::EngineExe::Current);
         return cli_script::run(
             script.code,
             script.script_name,
@@ -117,7 +104,6 @@ fn main() -> Result<(), anyhow::Error> {
             args.new,
             args.file,
             args.out,
-            engine,
         );
     }
 

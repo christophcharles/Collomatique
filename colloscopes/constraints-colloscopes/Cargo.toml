@@ -6,14 +6,18 @@ authors.workspace = true
 
 [dependencies]
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
-collomatique-ilp = { path = "../../generic/ilp" }
+collomatique-ilp = { path = "../../generic/ilp", default-features = false }
 collomatique-time = { path = "../../generic/time" }
-collomatique-ilp-modeler = { path = "../../generic/ilp-modeler" }
 collomatique-model-ir = { path = "../../generic/model-ir" }
+collomatique-ir-solver = { path = "../../generic/ir-solver" }
 ordered-float.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+collomatique-ir-coop = { path = "../../generic/ir-coop" }
+
 [dev-dependencies]
+collomatique-ilp = { path = "../../generic/ilp" }
 collomatique-storage = { path = "../../colloscopes/storage" }
 collomatique-state = { path = "../../generic/state" }
 chrono.workspace = true

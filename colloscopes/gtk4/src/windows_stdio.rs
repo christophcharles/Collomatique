@@ -16,10 +16,10 @@
 //! executable, at build time, and a program cannot be both. The way back was
 //! tried and abandoned: `AttachConsole(ATTACH_PARENT_PROCESS)` plus
 //! `SetStdHandle`, plus `_open_osfhandle`/`_dup2` for the C runtime's separate
-//! descriptor table. It restored Rust's output but never CBC's, and PowerShell
-//! redirection stayed unreliable because it does not hand a
-//! `windows`-subsystem program a real handle at all. Not worth the machinery
-//! for a command line no teacher runs.
+//! descriptor table. It restored Rust's output only inconsistently across C
+//! runtimes, and PowerShell redirection stayed unreliable because it does not
+//! hand a `windows`-subsystem program a real handle at all. Not worth the
+//! machinery for a command line no teacher runs.
 
 use std::fs::OpenOptions;
 use std::os::windows::io::IntoRawHandle;
@@ -43,10 +43,10 @@ pub fn discard_output() {
 ///
 /// The "unless" is what makes this safe to run unconditionally, and it is not a
 /// detail: the `--rpc-engine` worker is this same executable, and its whole log
-/// -- the engine's messages, a script's `print()`, CBC's solver output -- goes
-/// out on a pipe the parent handed it at creation time. That is a real handle,
-/// so it is left alone. Replacing it would throw away the one output stream
-/// that anybody reads.
+/// -- the engine's messages, a script's `print()`, C library output -- goes out
+/// on a pipe the parent handed it at creation time. That is a real handle, so
+/// it is left alone. Replacing it would throw away the one output stream that
+/// anybody reads.
 ///
 /// A shell redirection is the same case and survives for the same reason.
 fn silence_if_unset(id: STD_HANDLE) {

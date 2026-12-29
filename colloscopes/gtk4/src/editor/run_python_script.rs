@@ -463,7 +463,6 @@ impl Component for Dialog {
                             "cette commande n'est disponible que dans la console Python",
                         )));
                     }
-                    CmdMsg::Solver(_) | CmdMsg::Strategy(_) => {}
                 },
                 Err(e) => {
                     if !e.payload().is_empty() {

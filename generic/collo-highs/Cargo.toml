@@ -1,0 +1,9 @@
+[package]
+name = "collo-highs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+highs-sys = { version = "1.16", default-features = false, features = ["build", "highs_release"] }
+thiserror.workspace = true

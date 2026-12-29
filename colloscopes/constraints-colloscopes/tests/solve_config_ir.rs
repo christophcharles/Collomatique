@@ -1,10 +1,11 @@
 //! Differential oracles for [`SolveConfig::build_ir`] and [`ConfiguredIrModel`].
 //!
 //! Verifies strict mathematical and structural equivalence across:
-//! - direct ILP lowering (`lower_to_ilp_problem(&ir)` with full polarity analysis),
-//! - the transitional legacy bridge (`SolveConfig::build_model`), and
+//! - direct ILP lowering (`lower_to_ilp_problem(&ir)` with full polarity analysis), and
 //! - programmatic evaluation (`CompiledEvaluator::from_model(&ir)` and
 //!   `ConfiguredColloscopeEvaluator::new`).
+
+mod common;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -16,12 +17,11 @@ use collomatique_constraints_colloscopes::ids::GlobalWeek;
 use collomatique_constraints_colloscopes::{
     CompiledEvaluator, ConfiguredColloscopeEvaluator, ConfiguredConstraintDesc, ConfiguredExtra,
     ConfiguredIrModel, ConfiguredObjectiveTag, ConstraintDesc, GroupListRecompute,
-    GroupListSolveData, InternalVar, MinimalBlame, ObjectiveTag, PeriodSolveData, SolveConfig, Var,
+    GroupListSolveData, IlpVar, MinimalBlame, ObjectiveTag, PeriodSolveData, SolveConfig, Var,
     check_group_lists, lower_to_ilp_problem,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver, SolverModel};
-use collomatique_model_ir::IlpVar;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
+use collomatique_ilp::solvers::{Solver, SolverModel};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
@@ -167,7 +167,7 @@ fn add_week(
     }
 }
 
-/// Result of running the CoinCBC + `CompiledEvaluator` optimization oracle on a [`SolveConfig`].
+/// Result of running the HiGHS + `CompiledEvaluator` optimization oracle on a [`SolveConfig`].
 struct OracleSolveResult {
     ir: ConfiguredIrModel,
     opt_value: f64,
@@ -176,13 +176,12 @@ struct OracleSolveResult {
 }
 
 /// Assert strict equivalence between:
-/// 1. `lower_to_ilp_problem(&config.build_ir(&data))` solved by CoinCBC,
-/// 2. `config.build_model(&data).problem()` solved by CoinCBC, and
-/// 3. `CompiledEvaluator::from_model(&ir)` (`is_feasible`, `eval_objective`,
+/// 1. `lower_to_ilp_problem(&config.build_ir(&data))` solved by HiGHS, and
+/// 2. `CompiledEvaluator::from_model(&ir)` (`is_feasible`, `eval_objective`,
 ///    `eval_objective_by_tag`).
 ///
-/// Returns `None` if both ILP formulations are infeasible, or `Some(OracleSolveResult)`
-/// when both are feasible with matching optimal objective values.
+/// Returns `None` if the ILP formulation is infeasible, or `Some(OracleSolveResult)`
+/// when feasible with verified optimal objective value.
 fn run_optimization_oracle(
     label: &str,
     config: &SolveConfig,
@@ -203,116 +202,54 @@ fn run_optimization_oracle(
     assert!(ir_markers[1].contains("(2/3)"));
     assert!(ir_markers[2].contains("(3/3)"));
 
-    let mut model_logs = Vec::new();
-    let model = config
-        .build_model(data, &mut |line| model_logs.push(line.to_owned()))
-        .unwrap_or_else(|e| panic!("[{label}] build_model failed: {e}"));
-
-    let model_markers: Vec<&String> = model_logs.iter().filter(|l| l.starts_with("---")).collect();
-    assert_eq!(
-        model_markers.len(),
-        3,
-        "[{label}] build_model must emit exactly 3 '---' phase markers, got {model_markers:?}"
-    );
-    assert!(model_markers[0].contains("(1/3)"));
-    assert!(model_markers[1].contains("(2/3)"));
-    assert!(model_markers[2].contains("(3/3)"));
-
     let direct_pb = lower_to_ilp_problem(&ir)
         .unwrap_or_else(|e| panic!("[{label}] lower_to_ilp_problem failed: {e}"));
-    let legacy_pb = model.problem();
 
-    let solver = ColloCbcSolver::new();
-    let direct_sol = solver.build_model(&direct_pb).solve();
-    let legacy_sol = solver.build_model(legacy_pb).solve();
+    let solver = ColloHighsSolver::new();
+    let d_sol = solver.build_model(&direct_pb).solve()?;
+    let d_obj = d_sol.eval();
 
-    match (direct_sol, legacy_sol) {
-        (None, None) => None,
-        (Some(_), None) => {
-            panic!("[{label}] direct ILP feasible but legacy build_model infeasible")
-        }
-        (None, Some(_)) => {
-            panic!("[{label}] direct ILP infeasible but legacy build_model feasible")
-        }
-        (Some(d_sol), Some(l_sol)) => {
-            let d_obj = d_sol.eval();
-            let l_obj = l_sol.eval();
+    let eval = CompiledEvaluator::from_model(&ir);
+    let mut scratch = eval.new_scratch();
 
-            assert!(
-                (d_obj - l_obj).abs() < 1e-6,
-                "[{label}] optimal objective mismatch: direct={d_obj} vs legacy={l_obj}"
-            );
+    let direct_base_vals: Vec<i64> = ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            let v = d_sol.get(IlpVar::Base(var.clone())).unwrap_or_else(|| {
+                panic!("[{label}] missing base var {var:?} in direct ILP solution")
+            });
+            v.round() as i64
+        })
+        .collect();
+    assert!(
+        eval.is_feasible(&direct_base_vals, &mut scratch)
+            .expect("direct base vals valid"),
+        "[{label}] direct ILP optimal solution must be feasible in CompiledEvaluator"
+    );
+    let direct_eval_obj = eval
+        .eval_objective(&direct_base_vals, &mut scratch)
+        .expect("direct eval_objective valid");
+    assert!(
+        (direct_eval_obj - d_obj).abs() < 1e-6,
+        "[{label}] CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct HiGHS optimal ({d_obj})"
+    );
 
-            let eval = CompiledEvaluator::from_model(&ir);
-            let mut scratch = eval.new_scratch();
+    let by_tag = eval
+        .eval_objective_by_tag(&direct_base_vals, &mut scratch)
+        .expect("eval_objective_by_tag valid");
+    let tag_sum: f64 = by_tag.values().sum();
+    assert!(
+        (tag_sum - direct_eval_obj).abs() < 1e-6,
+        "[{label}] sum of eval_objective_by_tag ({tag_sum}) != eval_objective ({direct_eval_obj})"
+    );
 
-            // Check direct ILP solution against CompiledEvaluator.
-            let direct_base_vals: Vec<i64> = ir
-                .base_vars()
-                .iter()
-                .map(|(var, _)| {
-                    let v = d_sol.get(IlpVar::Base(var.clone())).unwrap_or_else(|| {
-                        panic!("[{label}] missing base var {var:?} in direct ILP solution")
-                    });
-                    v.round() as i64
-                })
-                .collect();
-            assert!(
-                eval.is_feasible(&direct_base_vals, &mut scratch)
-                    .expect("direct base vals valid"),
-                "[{label}] direct ILP optimal solution must be feasible in CompiledEvaluator"
-            );
-            let direct_eval_obj = eval
-                .eval_objective(&direct_base_vals, &mut scratch)
-                .expect("direct eval_objective valid");
-            assert!(
-                (direct_eval_obj - d_obj).abs() < 1e-6,
-                "[{label}] CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct CBC optimal ({d_obj})"
-            );
-
-            let by_tag = eval
-                .eval_objective_by_tag(&direct_base_vals, &mut scratch)
-                .expect("eval_objective_by_tag valid");
-            let tag_sum: f64 = by_tag.values().sum();
-            assert!(
-                (tag_sum - direct_eval_obj).abs() < 1e-6,
-                "[{label}] sum of eval_objective_by_tag ({tag_sum}) != eval_objective ({direct_eval_obj})"
-            );
-
-            // Also check legacy ILP solution against CompiledEvaluator.
-            let legacy_base_vals: Vec<i64> = ir
-                .base_vars()
-                .iter()
-                .map(|(var, _)| {
-                    let v = l_sol
-                        .get(InternalVar::Base(var.clone()))
-                        .unwrap_or_else(|| {
-                            panic!("[{label}] missing base var {var:?} in legacy ILP solution")
-                        });
-                    v.round() as i64
-                })
-                .collect();
-            assert!(
-                eval.is_feasible(&legacy_base_vals, &mut scratch)
-                    .expect("legacy base vals valid"),
-                "[{label}] legacy ILP optimal solution must be feasible in CompiledEvaluator"
-            );
-            let legacy_eval_obj = eval
-                .eval_objective(&legacy_base_vals, &mut scratch)
-                .expect("legacy eval_objective valid");
-            assert!(
-                (legacy_eval_obj - l_obj).abs() < 1e-6,
-                "[{label}] CompiledEvaluator::eval_objective ({legacy_eval_obj}) != legacy CBC optimal ({l_obj})"
-            );
-
-            Some(OracleSolveResult {
-                ir,
-                opt_value: d_obj,
-                base_vals: direct_base_vals,
-                by_tag,
-            })
-        }
-    }
+    Some(OracleSolveResult {
+        ir,
+        opt_value: d_obj,
+        base_vals: direct_base_vals,
+        by_tag,
+    })
 }
 
 /// Compact 2-period fixture:
@@ -1195,7 +1132,7 @@ fn oracle_without_objectives_checker_mode() {
     );
 
     // Solve checker problem and verify the solution is feasible on the full IR evaluator.
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let sol = solver
         .build_model(&checker_pb)
         .solve()
@@ -1376,7 +1313,7 @@ fn oracle_hogwarts_build_ir_and_consistency() {
         "hogwarts mixed checker ILP must have strictly fewer variables than full ILP"
     );
 
-    // Verify ConfiguredColloscopeEvaluator::new matches the CoinCBC ILP checker oracle on hogwarts mixed config.
+    // Verify ConfiguredColloscopeEvaluator::new matches the HiGHS ILP checker oracle on hogwarts mixed config.
     let fixed = mixed_cfg.fixed_group_lists(params, &inner.colloscope);
     let fixed_ids: BTreeSet<GroupListId> = fixed.keys().copied().collect();
     let eval = ConfiguredColloscopeEvaluator::new(params, &ir_mixed, &fixed);
@@ -1396,23 +1333,12 @@ fn oracle_hogwarts_build_ir_and_consistency() {
         "hogwarts mixed compiled_evaluator() must retain Fixed pin constraints"
     );
 
-    let model_mixed = mixed_cfg
-        .build_model(&inner, &mut |_| {})
-        .expect("hogwarts mixed build_model should succeed");
     let complete_cfg = build_complete_config(params, &inner.colloscope, &fixed_ids)
         .expect("hogwarts colloscope compatible with params");
-    let solver = ColloCbcSolver::new();
-    let sol = model_mixed
-        .checker_solution_from_data_with(&complete_cfg, |pb| {
-            solver
-                .build_model(pb)
-                .solve_with_callback(|progress| progress.incumbent_info().is_none())
-                .config
-        })
-        .expect("hogwarts mixed ILP checker reconstruction should succeed");
+    let ilp_base_blame = common::ilp_check_blame_from_ir(&ir_mixed, &complete_cfg);
     let mut ilp_merged: MinimalBlame<ConfiguredConstraintDesc> = MinimalBlame::new();
-    for desc in sol.minimal_blame().iter() {
-        ilp_merged.push((*desc).clone());
+    for desc in ilp_base_blame.iter() {
+        ilp_merged.push(desc.clone());
     }
     for v in check_group_lists(params, &inner.colloscope) {
         ilp_merged.push(ConfiguredConstraintDesc::Inner(ConstraintDesc::from(v)));
@@ -1422,6 +1348,6 @@ fn oracle_hogwarts_build_ir_and_consistency() {
     let eval_blame: HashSet<_> = eval.check(&inner.colloscope).iter().cloned().collect();
     assert_eq!(
         eval_blame, ilp_blame,
-        "hogwarts mixed evaluator must match CoinCBC ILP checker oracle"
+        "hogwarts mixed evaluator must match HiGHS ILP checker oracle"
     );
 }

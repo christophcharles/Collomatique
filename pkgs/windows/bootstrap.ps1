@@ -7,19 +7,20 @@
 # Running it again on a machine that already has the tools is safe; it skips
 # what is already installed and reports what it found.
 #
-# Eight tools, and that is the whole list:
+# Ten tools, and that is the whole list:
 #
 #   VS Build Tools   the MSVC compiler and the Windows SDK. No IDE. Using it
 #                    requires a valid Visual Studio licence; Visual Studio
 #                    Community grants one, free, to an individual developer.
 #   git              needed to get vcpkg, which is a git checkout.
-#   vcpkg            CBC and the Python the application embeds come from here,
-#                    built from source. That Python is not a tool: the app
-#                    links against libpython, so it is a build dependency like
-#                    the others, and taking it from vcpkg means the interpreter
-#                    we link and the interpreter we ship are the same one.
-#                    winget has no vcpkg package, so this one is cloned and
-#                    bootstrapped instead. See the clone section below.
+#   vcpkg            the Python the application embeds and pkgconf come from
+#                    here, built from source. That Python is not a tool: the
+#                    app links against libpython, so it is a build dependency
+#                    like the others, and taking it from vcpkg means the
+#                    interpreter we link and the interpreter we ship are the
+#                    same one. winget has no vcpkg package, so this one is
+#                    cloned and bootstrapped instead. See the clone section
+#                    below.
 #   Python 3.12      a second Python, and this one *is* a tool: gvsbuild is
 #                    written in Python. Nothing links against this one and
 #                    nothing ships it.
@@ -38,17 +39,22 @@
 #                    pinned to a version: Cargo.lock already pins every
 #                    dependency, and the flatpak tracks rust-stable the same
 #                    way, so all platforms build with roughly the same compiler.
+#   CMake            used by `highs-sys` at cargo build time to compile the
+#                    bundled HiGHS C++ solver into a static library.
+#   LLVM (libclang)  used by `bindgen` inside `highs-sys` at cargo build time
+#                    to generate Rust bindings from HiGHS's C headers. Only
+#                    libclang.dll is needed at build time; nothing is shipped.
 #   Inno Setup 7     compiles the installer at the end of the build. The current
 #                    line, rather than the 6 that winget also still offers.
 #
-# GTK and libadwaita are the reason the list grew to seven. vcpkg cannot build
-# them for MSVC -- libadwaita needs appstream, appstream needs libxmlb, and
+# GTK and libadwaita are why Python, uv and MSYS2 are on the list. vcpkg cannot
+# build them for MSVC -- libadwaita needs appstream, appstream needs libxmlb, and
 # vcpkg's libxmlb port declares "supports": "!windows | mingw", so it is refused
 # before anything compiles. gtk.org names MSYS2 and gvsbuild for Windows and
 # never vcpkg, so gvsbuild is the path taken, and Python and MSYS2 are what it
 # needs to run.
 #
-# gvsbuild also publishes prebuilt zips, which would have kept the list at five.
+# gvsbuild also publishes prebuilt zips, which would have kept the list shorter.
 # Its own README argues against them for anything distributed: they are the raw
 # output of a CI run, and the project cannot promise timely updates even for
 # security issues. We ship an installer to teachers, and that zip carries zlib,
@@ -186,6 +192,25 @@ $Packages = @(
         Verify = { [bool](Get-Command rustup -ErrorAction SilentlyContinue) }
     }
     @{
+        # Used by highs-sys at cargo build time to compile the bundled HiGHS
+        # solver. CMake >= 4.2 is required for the "Visual Studio 18 2026"
+        # generator that cmake-rs selects when VS 2026 is installed.
+        # --scope machine installs it under Program Files; --force lets winget
+        # upgrade an older preinstalled CMake in place when Verify rejects it.
+        Id     = 'Kitware.CMake'
+        Name   = 'CMake'
+        Extra  = @('--scope', 'machine', '--force')
+        Verify = { [bool](Get-CmakePath) }
+    }
+    @{
+        # Provides libclang.dll for bindgen when highs-sys generates Rust
+        # bindings to HiGHS. --scope machine installs it under Program Files.
+        Id     = 'LLVM.LLVM'
+        Name   = 'LLVM (libclang)'
+        Extra  = @('--scope', 'machine')
+        Verify = { [bool](Get-LibClangPath) }
+    }
+    @{
         # The unsuffixed JRSoftware.InnoSetup id is the older 6.x line. The
         # suffix is the version, so a move to 8 later is an edit here.
         #
@@ -223,6 +248,14 @@ $IsccCandidates = @(
     (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7\ISCC.exe')
 )
 
+# CMake and LLVM may not be on PATH in the current session right after install
+# (or if the installer did not add them to PATH), so fall back to their standard
+# machine-wide install locations. CMake >= 4.2 is needed for the
+# "Visual Studio 18 2026" generator.
+$CmakeMinVersion     = [version]'4.2'
+$CmakeDefaultPath    = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+$LibClangDefaultPath = Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'
+
 # The host triple is named rather than left to rustup's autodetection, so the
 # script says out loud which toolchain the build expects. msvc, not gnu: every
 # C and C++ library the app links, vcpkg's and gvsbuild's alike, is built with
@@ -254,6 +287,59 @@ function Update-SessionPath {
 # Where the Inno Setup compiler is, or $null.
 function Get-IsccPath {
     return ($IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)
+}
+
+# Version of a cmake.exe binary, or $null.
+function Get-CmakeVersion {
+    param([string]$ExePath)
+    if (-not (Test-Path $ExePath -PathType Leaf)) { return $null }
+    $line = (& $ExePath --version 2>$null | Select-Object -First 1)
+    if ("$line" -match 'cmake version (\d+\.\d+(?:\.\d+)?)') {
+        return [version]$Matches[1]
+    }
+    return $null
+}
+
+# Where a usable cmake.exe (>= $CmakeMinVersion) is, or $null. Checks the
+# standard Kitware install under Program Files first so an older cmake bundled
+# by another tool on PATH cannot shadow it.
+function Get-CmakePath {
+    $candidates = @()
+    if (Test-Path $CmakeDefaultPath -PathType Leaf) {
+        $candidates += $CmakeDefaultPath
+    }
+    $cmds = @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue)
+    foreach ($cmd in $cmds) {
+        if ($cmd.Source -and ($candidates -notcontains $cmd.Source)) {
+            $candidates += $cmd.Source
+        }
+    }
+    foreach ($exe in $candidates) {
+        $ver = Get-CmakeVersion $exe
+        if ($ver -and ($ver -ge $CmakeMinVersion)) {
+            return $exe
+        }
+    }
+    return $null
+}
+
+# Where libclang.dll is, or $null. Checks LIBCLANG_PATH (file or directory),
+# the default LLVM install location, and the directory beside clang on PATH.
+function Get-LibClangPath {
+    $envPath = [Environment]::GetEnvironmentVariable('LIBCLANG_PATH')
+    if ($envPath) {
+        if (Test-Path $envPath -PathType Leaf) { return $envPath }
+        $candidate = Join-Path $envPath 'libclang.dll'
+        if (Test-Path $candidate) { return $candidate }
+    }
+    if (Test-Path $LibClangDefaultPath) { return $LibClangDefaultPath }
+    $clang = Get-Command clang -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($clang) {
+        $beside = Join-Path (Split-Path -Parent $clang.Source) 'libclang.dll'
+        if (Test-Path $beside) { return $beside }
+    }
+    return $null
 }
 
 # Where the MSVC toolset is, or $null. vswhere.exe ships with any Visual Studio
@@ -615,6 +701,22 @@ foreach ($probe in @(
     } else {
         Write-Note "$($probe.Label): NOT FOUND in PATH"
     }
+}
+
+# CMake and LLVM may not be on PATH in this session yet, so check through the
+# helpers that fall back to Program Files.
+$cmake = Get-CmakePath
+if ($cmake) {
+    Write-Note "cmake: $(& $cmake --version 2>$null | Select-Object -First 1) ($cmake)"
+} else {
+    Write-Note "cmake: NOT FOUND >= $CmakeMinVersion (checked $CmakeDefaultPath and PATH)"
+}
+
+$libclang = Get-LibClangPath
+if ($libclang) {
+    Write-Note "libclang: $libclang"
+} else {
+    Write-Note "libclang: NOT FOUND (checked LIBCLANG_PATH, $LibClangDefaultPath, and PATH)"
 }
 
 # The build script will have to name ISCC.exe's path, so report which one was

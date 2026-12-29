@@ -1,0 +1,20 @@
+[package]
+name = "collomatique-ir-coop"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "collomatique-ir-solver/serde"]
+
+[dependencies]
+collo-highs = { path = "../collo-highs" }
+collomatique-model-ir = { path = "../model-ir" }
+collomatique-ir-solver = { path = "../ir-solver" }
+collomatique-ilp = { path = "../ilp", default-features = false }
+serde = { workspace = true, features = ["derive"], optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

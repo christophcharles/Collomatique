@@ -71,8 +71,7 @@ fn a_file_is_opened_solved_and_saved() {
             "E2E_FIXTURE",
             manifest_path("tests/e2e/fixtures/hogwarts.collomatique"),
         )
-        .env("E2E_SAVE", &saved)
-        .env_remove("COLLOMATIQUE_ENGINE");
+        .env("E2E_SAVE", &saved);
 
     succeeds(command);
 

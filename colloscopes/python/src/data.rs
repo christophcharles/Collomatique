@@ -17,11 +17,13 @@ use pyo3::PyClass;
 use pyo3::exceptions::{PyAttributeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::boolean_struct::True;
-use pyo3::types::{PyDict, PyList, PySet};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySet};
 
 use collomatique_constraints_colloscopes::{
-    GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
+    CooperativeConfig, EngineMode, GroupListRecompute, GroupListSolveData, PeriodSolveData,
+    SolveConfig, resolve_engine_slots,
 };
+use collomatique_ir_solver::HeuristicConfig;
 use collomatique_ops::{ColloscopeContents, DisplayConfigContents};
 use collomatique_state::{OrderedTable, Table};
 use collomatique_state_colloscopes::display_config::{
@@ -41,11 +43,6 @@ use collomatique_state_colloscopes::{
 };
 use collomatique_state_colloscopes::{
     SlotId as RawSlotId, TextOrientation as RawTextOrientation, WeekId as RawWeekId,
-};
-use collomatique_strategies::{
-    ConductorStrategy as RawConductorStrategy, DefaultConfig as RawDefaultConfig,
-    FuzzyConfig as RawFuzzyConfig, IncrementalConfig as RawIncrementalConfig,
-    WarmStartConfig as RawWarmStartConfig,
 };
 use collomatique_time::WeekStart;
 
@@ -428,74 +425,6 @@ fn checked_weight(site: Site<'_>, name: &str, number: f64) -> PyResult<f64> {
     if !number.is_finite() {
         return Err(PyValueError::new_err(format!(
             "{} is a finite weight, and {number} is not one",
-            site.field(name),
-        )));
-    }
-    if number < 0.0 {
-        return Err(PyValueError::new_err(format!(
-            "{} is zero or more, and {number} is negative",
-            site.field(name),
-        )));
-    }
-
-    Ok(number)
-}
-
-/// A field the solver counts in whole seconds, or `None` for no limit
-///
-/// Zero is refused rather than read as "no limit". `None` is how no limit is
-/// said here, and the model's own `TimeLimit` has no room for a zero on
-/// purpose: a raw `Option<u32>` would let `Some(0)` mean "stop immediately" in
-/// one reading and "run forever" in the other, and python must not resurrect
-/// that.
-fn time_limit(
-    site: Site<'_>,
-    name: &str,
-    obj: &Bound<'_, PyAny>,
-) -> PyResult<collomatique_time::TimeLimit> {
-    let value = field(site, name, obj)?;
-    if value.is_none() {
-        return Ok(collomatique_time::TimeLimit::none());
-    }
-
-    let seconds: u32 = value.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{} is a number of seconds or None, and {} is neither",
-            site.field(name),
-            shown(&value, "that value"),
-        ))
-    })?;
-
-    NonZeroU32::new(seconds)
-        .map(collomatique_time::TimeLimit::seconds)
-        .ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "{} is at least one second, and None is how no limit is said",
-                site.field(name),
-            ))
-        })
-}
-
-/// A field that measures without a sign — a sigma, a tolerance
-///
-/// Zero is a value here: a tolerance of zero asks for the exact optimum, and a
-/// sigma of zero perturbs nothing. What is refused is a negative number, which
-/// no distance is, and a non-finite one, which no solver knob can carry.
-/// [checked_weight]'s shape, in the words a measurement wants rather than the
-/// ones a price does.
-fn nonnegative_number(site: Site<'_>, name: &str, obj: &Bound<'_, PyAny>) -> PyResult<f64> {
-    let value = field(site, name, obj)?;
-    let number: f64 = value.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{} is a number, and {} is not one",
-            site.field(name),
-            shown(&value, "that value"),
-        ))
-    })?;
-
-    if !number.is_finite() {
-        return Err(PyValueError::new_err(format!(
-            "{} is a finite number, and {number} is not one",
             site.field(name),
         )));
     }
@@ -3254,217 +3183,247 @@ impl Value for ColloscopeSolveConfig {
     }
 }
 
-/// One optional sub-config: `None` disables the substrategy, an object tunes it
-///
-/// The `Option` is the switch, so there is nothing to say about the absence
-/// itself. What is there is read at a site *inside* this field, so a refusal
-/// names the path a script wrote down — « a ConductorStrategy's
-/// incremental_config.epoch_time_limit » — rather than a class it never named.
-fn sub_config<T>(
+/// An optional thread count (`None` or non-negative integer, rejecting `bool`).
+fn optional_thread_count(
     site: Site<'_>,
-    name: &'static str,
+    name: &str,
     obj: &Bound<'_, PyAny>,
-    read: impl Fn(Site<'_>, &Bound<'_, PyAny>) -> PyResult<T>,
-) -> PyResult<Option<T>> {
+) -> PyResult<Option<usize>> {
     let value = field(site, name, obj)?;
     if value.is_none() {
         return Ok(None);
     }
-
-    read(site.inside(name), &value).map(Some)
-}
-
-/// The complete solve's knobs, read at the site the script wrote them
-fn default_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawDefaultConfig> {
-    Ok(RawDefaultConfig {
-        time_limit: time_limit(site, "time_limit", obj)?,
-        incumbent_time_limit: time_limit(site, "incumbent_time_limit", obj)?,
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "{} is a non-negative integer or None, and {} is neither",
+            site.field(name),
+            shown(&value, "that value"),
+        )));
+    }
+    value.extract::<usize>().map(Some).map_err(|_| {
+        PyValueError::new_err(format!(
+            "{} is a non-negative integer or None, and {} is out of range",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
     })
 }
 
-/// The warm start's one knob, read at the site the script wrote it
-fn warm_start_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawWarmStartConfig> {
-    Ok(RawWarmStartConfig {
-        time_limit: time_limit(site, "time_limit", obj)?,
+/// An optional time limit in whole seconds (`None` or `>= 1`, rejecting `bool`).
+fn optional_time_limit_secs(
+    site: Site<'_>,
+    name: &str,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<Option<u64>> {
+    let value = field(site, name, obj)?;
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{} is a number of seconds or None, and {} is neither",
+            site.field(name),
+            shown(&value, "that value"),
+        )));
+    }
+    let seconds: u64 = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "{} is a number of seconds or None, and {} is neither",
+            site.field(name),
+            shown(&value, "that value"),
+        ))
+    })?;
+    if seconds == 0 {
+        return Err(PyValueError::new_err(format!(
+            "{} is at least one second, and None is how no limit is said",
+            site.field(name),
+        )));
+    }
+    Ok(Some(seconds))
+}
+
+/// An optional deterministic PRNG seed (`None` or integer in `0..=u64::MAX`, rejecting `bool`).
+fn optional_seed(site: Site<'_>, name: &str, obj: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    let value = field(site, name, obj)?;
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+        return Err(PyTypeError::new_err(format!(
+            "{} is a non-negative integer or None, and {} is neither",
+            site.field(name),
+            shown(&value, "that value"),
+        )));
+    }
+    value.extract::<u64>().map(Some).map_err(|_| {
+        PyValueError::new_err(format!(
+            "{} is between 0 and {}, and {} is out of range",
+            site.field(name),
+            u64::MAX,
+            shown(&value, "that value"),
+        ))
     })
 }
 
-/// The incremental solve's knobs, read at the site the script wrote them
-fn incremental_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawIncrementalConfig> {
-    Ok(RawIncrementalConfig {
-        // A price the solver pays per step away from the epoch before, so the
-        // weight helper's rules are exactly this field's.
-        l1_weight: weight(site, "l1_weight", obj)?,
-        distance_tolerance: nonnegative_number(site, "distance_tolerance", obj)?,
-        epoch_time_limit: time_limit(site, "epoch_time_limit", obj)?,
-        epoch_incumbent_time_limit: time_limit(site, "epoch_incumbent_time_limit", obj)?,
-    })
+/// Validated Rust representation of a Python `SolverOptions` dataclass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedSolverOptions {
+    pub heuristic_threads: Option<usize>,
+    pub highs_threads: Option<usize>,
+    pub stop_on_first_solution: bool,
+    pub time_limit_secs: Option<u64>,
+    pub seed: Option<u64>,
 }
 
-/// The fuzzy exploration's knobs, read at the site the script wrote them
-///
-/// `fuzzy_sigma` refuses a negative number here rather than deeper in: it
-/// becomes the standard deviation of a normal distribution inside the engine,
-/// which errors on a negative one, and this is the last place the field can
-/// still be named.
-fn fuzzy_config(site: Site<'_>, obj: &Bound<'_, PyAny>) -> PyResult<RawFuzzyConfig> {
-    Ok(RawFuzzyConfig {
-        fuzzy_sigma: nonnegative_number(site, "fuzzy_sigma", obj)?,
-        find_closest_tolerance: nonnegative_number(site, "find_closest_tolerance", obj)?,
-        time_limit: time_limit(site, "time_limit", obj)?,
-        incumbent_time_limit: time_limit(site, "incumbent_time_limit", obj)?,
-    })
-}
+impl ParsedSolverOptions {
+    /// Canonical « Optimisation complète » preset.
+    pub const fn optimize() -> Self {
+        Self {
+            heuristic_threads: None,
+            highs_threads: None,
+            stop_on_first_solution: false,
+            time_limit_secs: None,
+            seed: None,
+        }
+    }
 
-/// A time limit as python writes one: whole seconds, or `None` for no limit
-fn written_seconds(limit: collomatique_time::TimeLimit) -> Option<u32> {
-    limit.get_seconds().map(NonZeroU32::get)
-}
+    /// Canonical « Recherche simple » preset.
+    pub const fn search() -> Self {
+        Self {
+            heuristic_threads: Some(1),
+            highs_threads: Some(0),
+            stop_on_first_solution: true,
+            time_limit_secs: None,
+            seed: None,
+        }
+    }
 
-/// The python value for one `DefaultConfig`
-fn default_config_to_py<'py>(
-    py: Python<'py>,
-    config: &RawDefaultConfig,
-) -> PyResult<Bound<'py, PyAny>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("time_limit", written_seconds(config.time_limit))?;
-    kwargs.set_item(
-        "incumbent_time_limit",
-        written_seconds(config.incumbent_time_limit),
-    )?;
+    /// Map `(heuristic_threads, highs_threads, stop_on_first_solution)` to the
+    /// effective `(EngineMode, heuristic_workers_override, exact_threads_override)`.
+    pub const fn resolve_mode_and_overrides(&self) -> (EngineMode, Option<usize>, Option<usize>) {
+        match (
+            self.heuristic_threads,
+            self.highs_threads,
+            self.stop_on_first_solution,
+        ) {
+            (None, None, false) => (EngineMode::HybridCooperative, None, None),
+            (None, None, true) => (EngineMode::HeuristicOnly, Some(1), None),
+            (None, Some(0), false) => (EngineMode::HeuristicOnly, None, None),
+            (None, Some(0), true) => (EngineMode::HeuristicOnly, Some(1), None),
+            (None, Some(e), _) => (EngineMode::HybridCooperative, None, Some(e)),
+            (Some(0), None, _) => (EngineMode::ExactOnly, None, None),
+            (Some(h), None, _) => (EngineMode::HybridCooperative, Some(h), None),
+            (Some(0), Some(0), _) => (EngineMode::HeuristicOnly, Some(1), None),
+            (Some(0), Some(e), _) => (EngineMode::ExactOnly, None, Some(e)),
+            (Some(h), Some(0), _) => (EngineMode::HeuristicOnly, Some(h), None),
+            (Some(h), Some(e), _) => (EngineMode::HybridCooperative, Some(h), Some(e)),
+        }
+    }
 
-    class(py, "DefaultConfig")?.call((), Some(&kwargs))
-}
+    /// Convert these validated options into a [`CooperativeConfig`] targeting in-process HiGHS.
+    pub fn to_cooperative_config(
+        &self,
+        fallback_seed: u64,
+        disable_logging: bool,
+    ) -> CooperativeConfig {
+        let (engine_mode, heuristic_workers_override, exact_threads_override) =
+            self.resolve_mode_and_overrides();
+        let heuristic = HeuristicConfig {
+            seed: self.seed.unwrap_or(fallback_seed),
+            stop_on_first_solution: self.stop_on_first_solution,
+            time_limit_ms: self.time_limit_secs.map(|s| s.saturating_mul(1_000)),
+            threads: None,
+            ..HeuristicConfig::default()
+        };
+        CooperativeConfig {
+            engine_mode,
+            total_threads: None,
+            heuristic_workers_override,
+            exact_threads_override,
+            exact_disable_logging: disable_logging,
+            heuristic,
+            ..CooperativeConfig::default()
+        }
+    }
 
-/// The python value for one `WarmStartConfig`
-fn warm_start_config_to_py<'py>(
-    py: Python<'py>,
-    config: &RawWarmStartConfig,
-) -> PyResult<Bound<'py, PyAny>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("time_limit", written_seconds(config.time_limit))?;
+    /// Compute non-blocking preflight warnings in fixed declaration order for a
+    /// host with `available_cpus` logical CPUs.
+    pub fn warnings(&self, available_cpus: usize) -> Vec<crate::solve::SolverWarning> {
+        let (engine_mode, heuristic_workers_override, exact_threads_override) =
+            self.resolve_mode_and_overrides();
+        let slots = resolve_engine_slots(
+            engine_mode,
+            None,
+            heuristic_workers_override,
+            exact_threads_override,
+            available_cpus,
+        );
 
-    class(py, "WarmStartConfig")?.call((), Some(&kwargs))
-}
-
-/// The python value for one `IncrementalConfig`
-fn incremental_config_to_py<'py>(
-    py: Python<'py>,
-    config: &RawIncrementalConfig,
-) -> PyResult<Bound<'py, PyAny>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("l1_weight", config.l1_weight)?;
-    kwargs.set_item("distance_tolerance", config.distance_tolerance)?;
-    kwargs.set_item("epoch_time_limit", written_seconds(config.epoch_time_limit))?;
-    kwargs.set_item(
-        "epoch_incumbent_time_limit",
-        written_seconds(config.epoch_incumbent_time_limit),
-    )?;
-
-    class(py, "IncrementalConfig")?.call((), Some(&kwargs))
-}
-
-/// The python value for one `FuzzyConfig`
-fn fuzzy_config_to_py<'py>(
-    py: Python<'py>,
-    config: &RawFuzzyConfig,
-) -> PyResult<Bound<'py, PyAny>> {
-    let kwargs = PyDict::new(py);
-    kwargs.set_item("fuzzy_sigma", config.fuzzy_sigma)?;
-    kwargs.set_item("find_closest_tolerance", config.find_closest_tolerance)?;
-    kwargs.set_item("time_limit", written_seconds(config.time_limit))?;
-    kwargs.set_item(
-        "incumbent_time_limit",
-        written_seconds(config.incumbent_time_limit),
-    )?;
-
-    class(py, "FuzzyConfig")?.call((), Some(&kwargs))
+        let mut warnings = Vec::new();
+        if engine_mode == EngineMode::ExactOnly && self.stop_on_first_solution {
+            warnings.push(crate::solve::SolverWarning::FirstSolutionWithExactOnly);
+        }
+        if engine_mode == EngineMode::ExactOnly && self.seed.is_some() {
+            warnings.push(crate::solve::SolverWarning::SeedIgnoredWithoutHeuristic);
+        }
+        if (self.heuristic_threads, self.highs_threads) != (None, None)
+            && slots.heuristic_workers.saturating_add(slots.exact_threads) > available_cpus.max(1)
+        {
+            warnings.push(crate::solve::SolverWarning::ExceedsAvailableCpus);
+        }
+        warnings
+    }
 }
 
 /// How a solve is run — the one value family with no document behind it
 ///
 /// Not a [Value], and it cannot be one: that trait's `from_py` takes the
-/// document a field naming an entity is resolved against, and a strategy names
-/// none. Its callers hold no document either — a strategy is handed to a
-/// model, which was built from one long before. So the reading shape stays,
-/// marker struct and all, and only the argument goes.
-///
-/// The four sub-configs have no marker struct of their own. They are read and
-/// written by the free functions above, because a script never hands one over
-/// on its own: it hands over the strategy that holds it, which is the class a
-/// refusal has to name.
-pub struct ConductorStrategy;
+/// document a field naming an entity is resolved against, and `SolverOptions`
+/// names none.
+pub struct SolverOptions;
 
-impl ConductorStrategy {
+impl SolverOptions {
     /// The python class name — the same role [Value::CLASS] plays
-    pub const CLASS: &'static str = "ConductorStrategy";
+    pub const CLASS: &'static str = "SolverOptions";
 
-    /// The strategy one python value names
-    pub fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<RawConductorStrategy> {
+    /// The validated solver options one python value names
+    pub fn from_py(obj: &Bound<'_, PyAny>) -> PyResult<ParsedSolverOptions> {
         let site = Site::whole(Self::CLASS);
 
-        // The fields are read in the order they are declared in the dataclass,
-        // so the first bad one is the one a refusal names.
-        Ok(RawConductorStrategy {
-            // `non_zero_count`'s sentence — « is a number of slots » — is
-            // exactly what a worker count is, so the helper is reused whole.
-            worker_count: non_zero_count(site, "worker_count", obj)?,
-            default_config: sub_config(site, "default_config", obj, default_config)?,
-            warm_start_config: sub_config(site, "warm_start_config", obj, warm_start_config)?,
-            incremental_config: sub_config(site, "incremental_config", obj, incremental_config)?,
-            fuzzy_config: sub_config(site, "fuzzy_config", obj, fuzzy_config)?,
-            // Read like any other field, and inert like no other: it decides what the conductor
-            // does with a solution handed to the run as warm start, and a script's solve hands
-            // none over. The field is here so a strategy built in a script is the application's
-            // structure, whole.
-            warm_start_incumbent: flag(site, "warm_start_incumbent", obj)?,
+        // Read fields in the order they are declared in `data.py`, so the first
+        // bad one is the one a refusal names.
+        let heuristic_threads = optional_thread_count(site, "heuristic_threads", obj)?;
+        let highs_threads = optional_thread_count(site, "highs_threads", obj)?;
+        if heuristic_threads == Some(0) && highs_threads == Some(0) {
+            return Err(PyValueError::new_err(
+                "a SolverOptions needs at least one active thread \
+                 (heuristic_threads and highs_threads cannot both be 0)",
+            ));
+        }
+        let stop_on_first_solution = flag(site, "stop_on_first_solution", obj)?;
+        let time_limit_secs = optional_time_limit_secs(site, "time_limit", obj)?;
+        let seed = optional_seed(site, "seed", obj)?;
+
+        Ok(ParsedSolverOptions {
+            heuristic_threads,
+            highs_threads,
+            stop_on_first_solution,
+            time_limit_secs,
+            seed,
         })
     }
 
-    /// The python value for one strategy
-    ///
-    /// A fresh object every call, and a plain one: this is what the two
-    /// presets of `solve.rs` hand back, so what a classmethod answers is an
-    /// ordinary value a script may then edit.
+    /// The python value for one [ParsedSolverOptions]
     pub fn to_py<'py>(
         py: Python<'py>,
-        strategy: &RawConductorStrategy,
+        options: &ParsedSolverOptions,
     ) -> PyResult<Bound<'py, PyAny>> {
         let kwargs = PyDict::new(py);
-        kwargs.set_item("worker_count", strategy.worker_count.get())?;
-        kwargs.set_item(
-            "default_config",
-            strategy
-                .default_config
-                .as_ref()
-                .map(|config| default_config_to_py(py, config))
-                .transpose()?,
-        )?;
-        kwargs.set_item(
-            "warm_start_config",
-            strategy
-                .warm_start_config
-                .as_ref()
-                .map(|config| warm_start_config_to_py(py, config))
-                .transpose()?,
-        )?;
-        kwargs.set_item(
-            "incremental_config",
-            strategy
-                .incremental_config
-                .as_ref()
-                .map(|config| incremental_config_to_py(py, config))
-                .transpose()?,
-        )?;
-        kwargs.set_item(
-            "fuzzy_config",
-            strategy
-                .fuzzy_config
-                .as_ref()
-                .map(|config| fuzzy_config_to_py(py, config))
-                .transpose()?,
-        )?;
-        kwargs.set_item("warm_start_incumbent", strategy.warm_start_incumbent)?;
+        kwargs.set_item("heuristic_threads", options.heuristic_threads)?;
+        kwargs.set_item("highs_threads", options.highs_threads)?;
+        kwargs.set_item("stop_on_first_solution", options.stop_on_first_solution)?;
+        kwargs.set_item("time_limit", options.time_limit_secs)?;
+        kwargs.set_item("seed", options.seed)?;
 
         class(py, Self::CLASS)?.call((), Some(&kwargs))
     }
@@ -3472,7 +3431,7 @@ impl ConductorStrategy {
 
 /// What one group-list generation is asked to build
 ///
-/// A [Value] where the strategy above is not, and for the reason that one
+/// A [Value] where [SolverOptions] above is not, and for the reason that one
 /// gives: this request names entities of a document — the pairs to rebuild,
 /// the lists to keep — so it has one to be resolved against.
 ///
@@ -3569,4 +3528,215 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solve::SolverWarning;
+
+    #[test]
+    fn parsed_solver_options_all_10_combinations_validate_and_match_spec() {
+        type ModeCase = (
+            Option<usize>,
+            Option<usize>,
+            bool,
+            EngineMode,
+            Option<usize>,
+            Option<usize>,
+        );
+        let cases: &[ModeCase] = &[
+            (None, None, false, EngineMode::HybridCooperative, None, None),
+            (None, None, true, EngineMode::HeuristicOnly, Some(1), None),
+            (None, Some(0), false, EngineMode::HeuristicOnly, None, None),
+            (
+                None,
+                Some(0),
+                true,
+                EngineMode::HeuristicOnly,
+                Some(1),
+                None,
+            ),
+            (
+                None,
+                Some(3),
+                false,
+                EngineMode::HybridCooperative,
+                None,
+                Some(3),
+            ),
+            (
+                None,
+                Some(3),
+                true,
+                EngineMode::HybridCooperative,
+                None,
+                Some(3),
+            ),
+            (
+                Some(2),
+                None,
+                false,
+                EngineMode::HybridCooperative,
+                Some(2),
+                None,
+            ),
+            (
+                Some(2),
+                None,
+                true,
+                EngineMode::HybridCooperative,
+                Some(2),
+                None,
+            ),
+            (Some(0), None, false, EngineMode::ExactOnly, None, None),
+            (Some(0), None, true, EngineMode::ExactOnly, None, None),
+            (
+                Some(2),
+                Some(4),
+                false,
+                EngineMode::HybridCooperative,
+                Some(2),
+                Some(4),
+            ),
+            (
+                Some(2),
+                Some(4),
+                true,
+                EngineMode::HybridCooperative,
+                Some(2),
+                Some(4),
+            ),
+            (
+                Some(3),
+                Some(0),
+                false,
+                EngineMode::HeuristicOnly,
+                Some(3),
+                None,
+            ),
+            (
+                Some(3),
+                Some(0),
+                true,
+                EngineMode::HeuristicOnly,
+                Some(3),
+                None,
+            ),
+            (
+                Some(0),
+                Some(4),
+                false,
+                EngineMode::ExactOnly,
+                None,
+                Some(4),
+            ),
+            (Some(0), Some(4), true, EngineMode::ExactOnly, None, Some(4)),
+        ];
+
+        for &(h, e, first, expected_mode, expected_h_ov, expected_e_ov) in cases {
+            let opts = ParsedSolverOptions {
+                heuristic_threads: h,
+                highs_threads: e,
+                stop_on_first_solution: first,
+                time_limit_secs: Some(15),
+                seed: Some(42),
+            };
+            let (mode, h_ov, e_ov) = opts.resolve_mode_and_overrides();
+            assert_eq!(
+                (mode, h_ov, e_ov),
+                (expected_mode, expected_h_ov, expected_e_ov),
+                "unexpected mode/overrides for ({h:?}, {e:?}, first={first})"
+            );
+
+            for disable_logging in [true, false] {
+                let cfg = opts.to_cooperative_config(999, disable_logging);
+                assert!(
+                    cfg.validate().is_ok(),
+                    "cfg.validate() failed for ({h:?}, {e:?}, first={first}): {:?}",
+                    cfg.validate()
+                );
+                assert_eq!(cfg.engine_mode, expected_mode);
+                assert_eq!(cfg.total_threads, None);
+                assert_eq!(cfg.heuristic_workers_override, expected_h_ov);
+                assert_eq!(cfg.exact_threads_override, expected_e_ov);
+                assert_eq!(cfg.exact_disable_logging, disable_logging);
+                assert_eq!(cfg.heuristic.seed, 42);
+                assert_eq!(cfg.heuristic.stop_on_first_solution, first);
+                assert_eq!(cfg.heuristic.time_limit_ms, Some(15_000));
+            }
+        }
+
+        // Verify fallback seed when seed is None.
+        let no_seed = ParsedSolverOptions::optimize();
+        let cfg = no_seed.to_cooperative_config(123_456, true);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.heuristic.seed, 123_456);
+        assert_eq!(cfg.heuristic.time_limit_ms, None);
+    }
+
+    #[test]
+    fn parsed_solver_options_warnings_order_and_auto_invariants() {
+        // Pure auto (None, None) never warns, even on 1 CPU or with stop_on_first_solution + seed.
+        assert!(ParsedSolverOptions::optimize().warnings(1).is_empty());
+        assert!(
+            ParsedSolverOptions {
+                heuristic_threads: None,
+                highs_threads: None,
+                stop_on_first_solution: true,
+                time_limit_secs: Some(10),
+                seed: Some(7),
+            }
+            .warnings(1)
+            .is_empty()
+        );
+        assert!(ParsedSolverOptions::search().warnings(1).is_empty());
+
+        // ExactOnly with all three warnings in fixed declaration order.
+        let all_three = ParsedSolverOptions {
+            heuristic_threads: Some(0),
+            highs_threads: Some(6),
+            stop_on_first_solution: true,
+            time_limit_secs: None,
+            seed: Some(42),
+        };
+        assert_eq!(
+            all_three.warnings(4),
+            vec![
+                SolverWarning::FirstSolutionWithExactOnly,
+                SolverWarning::SeedIgnoredWithoutHeuristic,
+                SolverWarning::ExceedsAvailableCpus,
+            ]
+        );
+
+        // ExactOnly with automatic HiGHS threads does not exceed CPUs, still warns on first_solution + seed.
+        let exact_auto = ParsedSolverOptions {
+            heuristic_threads: Some(0),
+            highs_threads: None,
+            stop_on_first_solution: true,
+            time_limit_secs: None,
+            seed: Some(42),
+        };
+        assert_eq!(
+            exact_auto.warnings(4),
+            vec![
+                SolverWarning::FirstSolutionWithExactOnly,
+                SolverWarning::SeedIgnoredWithoutHeuristic,
+            ]
+        );
+
+        // Hybrid oversubscription when explicit threads exceed available CPUs (and available_cpus == 0 clamps to 1).
+        let oversub = ParsedSolverOptions {
+            heuristic_threads: Some(1),
+            highs_threads: Some(1),
+            stop_on_first_solution: false,
+            time_limit_secs: None,
+            seed: None,
+        };
+        assert_eq!(
+            oversub.warnings(0),
+            vec![SolverWarning::ExceedsAvailableCpus]
+        );
+        assert!(oversub.warnings(2).is_empty());
+    }
 }

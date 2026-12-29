@@ -60,7 +60,6 @@ assert sys.argv == expected, f"got {sys.argv!r}, expected {expected!r}"
         "/chemin/avec espaces/import élèves.py",
         &args,
         None,
-        None,
     )
     .expect("script should receive script_name and all args in sys.argv");
 }
@@ -75,7 +74,7 @@ assert sys.argv == ["-c"], f"unexpected sys.argv: {sys.argv!r}"
 "#
     .to_string();
 
-    collomatique_python_runner::run_python_script(script, "-c", &[], None, None)
+    collomatique_python_runner::run_python_script(script, "-c", &[], None)
         .expect("empty args should leave sys.argv with only script_name");
 }
 
@@ -111,7 +110,6 @@ assert ns.verbose is True
         "/tmp/scripts/import_eleves.py",
         &args,
         None,
-        None,
     )
     .expect("argparse should parse sys.argv normally");
 }
@@ -144,7 +142,7 @@ except SystemExit:
 
     let args = vec!["--help".to_string()];
 
-    collomatique_python_runner::run_python_script(script, "import_eleves.py", &args, None, None)
+    collomatique_python_runner::run_python_script(script, "import_eleves.py", &args, None)
         .expect("argparse --help raises SystemExit(0) and should return Ok");
 }
 
@@ -158,14 +156,8 @@ fn system_exit_none_and_zero_succeed() {
         "import sys\nsys.exit(0)",
         "import sys\nsys.exit(False)",
     ] {
-        collomatique_python_runner::run_python_script(
-            script.to_string(),
-            "<exit-ok>",
-            &[],
-            None,
-            None,
-        )
-        .unwrap_or_else(|e| panic!("script {script:?} should succeed, got {e:?}"));
+        collomatique_python_runner::run_python_script(script.to_string(), "<exit-ok>", &[], None)
+            .unwrap_or_else(|e| panic!("script {script:?} should succeed, got {e:?}"));
     }
 }
 
@@ -178,7 +170,6 @@ fn system_exit_nonzero_and_message_fail() {
         "<exit-2>",
         &[],
         None,
-        None,
     )
     .expect_err("sys.exit(2) should return Err");
     assert!(
@@ -190,7 +181,6 @@ fn system_exit_nonzero_and_message_fail() {
         "import sys\nsys.exit('boom')".to_string(),
         "<exit-msg>",
         &[],
-        None,
         None,
     )
     .expect_err("sys.exit('boom') should return Err");
@@ -240,13 +230,8 @@ sys.exit({exit_arg})
         );
 
         let args = vec![log_path.to_string_lossy().into_owned()];
-        let result = collomatique_python_runner::run_python_script(
-            script,
-            "<flush-test>",
-            &args,
-            None,
-            None,
-        );
+        let result =
+            collomatique_python_runner::run_python_script(script, "<flush-test>", &args, None);
 
         // Always restore real stdout/stderr even before checking assertions.
         Python::attach(|py| {
@@ -313,7 +298,6 @@ fn sys_argv_is_restored_after_mutation_and_errors() {
         "run1.py",
         &["a".to_string()],
         None,
-        None,
     )
     .expect("mutating script should succeed");
     assert_eq!(read_argv(), Some(sentinel.clone()));
@@ -324,7 +308,6 @@ fn sys_argv_is_restored_after_mutation_and_errors() {
         "run2.py",
         &["b".to_string()],
         None,
-        None,
     )
     .expect_err("script raising RuntimeError should fail");
     assert_eq!(read_argv(), Some(sentinel.clone()));
@@ -334,7 +317,6 @@ fn sys_argv_is_restored_after_mutation_and_errors() {
         "import sys\ndel sys.argv\nsys.exit(0)".to_string(),
         "run3.py",
         &[],
-        None,
         None,
     )
     .expect("deleting sys.argv then sys.exit(0) should succeed");
@@ -349,7 +331,6 @@ fn sys_argv_is_restored_after_mutation_and_errors() {
         "import sys\nassert sys.argv == ['run4.py', 'x']".to_string(),
         "run4.py",
         &["x".to_string()],
-        None,
         None,
     )
     .expect("script should still see sys.argv when none existed beforehand");

@@ -128,7 +128,7 @@ fn the_console_runs_a_session_of_typed_lines() {
         }),
     });
 
-    collomatique_python_runner::run_python_repl(Some(host.clone()), None, io.clone())
+    collomatique_python_runner::run_python_repl(Some(host.clone()), io.clone())
         .expect("the session ends when the lines run out");
 
     // The document arrived named `Some(42)`, and each send renamed it: a
@@ -169,7 +169,7 @@ fn the_console_asks_for_plain_text_output() {
         }),
     });
 
-    collomatique_python_runner::run_python_repl(Some(host.clone()), None, io)
+    collomatique_python_runner::run_python_repl(Some(host.clone()), io)
         .expect("the session ends when the lines run out");
 
     assert_eq!(host.sent(), vec![Some(42)]);

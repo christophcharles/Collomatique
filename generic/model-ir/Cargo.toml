@@ -10,7 +10,6 @@ serde = ["dep:serde"]
 
 [dependencies]
 collomatique-ilp = { path = "../../generic/ilp", default-features = false }
-collomatique-ilp-modeler = { path = "../../generic/ilp-modeler", default-features = false }
 serde = { workspace = true, features = ["derive"], optional = true }
 thiserror.workspace = true
 

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
 use collomatique_rooms::ScheduleError;
 use collomatique_rooms::parsing;
 use collomatique_rooms::{
@@ -770,7 +770,7 @@ fn assert_checker_feasible(rooms: &str, requests: &str) {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     assert!(
         model.solve_checker(&solver).is_some(),
         "expected feasible checker problem for {rooms} + {requests}"
@@ -1088,7 +1088,7 @@ fn exclusion_constraint_assigns_other_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1186,7 +1186,7 @@ fn continuity_same_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1400,7 +1400,7 @@ fn accepted_boards_assigns_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1423,7 +1423,7 @@ fn demanded_boards_assigns_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1449,7 +1449,7 @@ fn accepted_windows_assigns_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1475,7 +1475,7 @@ fn demanded_windows_assigns_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve_checker(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1495,7 +1495,7 @@ fn soft_boards_prefers_good_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1513,7 +1513,7 @@ fn soft_windows_prefers_good_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1533,7 +1533,7 @@ fn heat_map_prefers_proximity_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);
@@ -1551,7 +1551,7 @@ fn prep_heat_map_prefers_proximity_room() {
     )
     .unwrap();
     let model = collomatique_constraints_rooms::build_model(&data);
-    let solver = ColloCbcSolver::with_disable_logging(true);
+    let solver = ColloHighsSolver::with_disable_logging(true);
     let solved = model.solve(&solver).unwrap();
     let config = solved.get_data();
     let assignments = collomatique_constraints_rooms::extract_assignments(&data, &config);

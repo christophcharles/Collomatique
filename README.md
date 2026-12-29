@@ -1,6 +1,6 @@
 # Collomatique
 
-Collomatique est un outil de construction automatique de **colloscopes** — les plannings de colles en classes préparatoires (CPGE). Il modélise le problème comme un **programme linéaire en nombres entiers** (ILP) et le résout avec un solveur (actuellement COIN-CBC).
+Collomatique est un outil de construction automatique de **colloscopes** — les plannings de colles en classes préparatoires (CPGE). Il modélise le problème dans une représentation intermédiaire (IR) abaissable en **programme linéaire en nombres entiers** (ILP) et le résout avec un moteur hybride coopératif combinant recherche heuristique et solveur exact **HiGHS** (*in-process*).
 
 ## Avertissement
 
@@ -65,13 +65,11 @@ nix run
 
 Sous Ubuntu, il faut d'abord installer Rust (dernière version recommandée) via [rustup](https://rustup.rs), puis :
 ```bash
-sudo apt install build-essential libglib2.0-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libgraphene-1.0-dev libgtk-4-dev libadwaita-1-dev coinor-libcbc-dev coinor-cbc libpython3-dev
+sudo apt install build-essential pkg-config cmake libclang-dev libglib2.0-dev libpango1.0-dev libgdk-pixbuf-2.0-dev libgraphene-1.0-dev libgtk-4-dev libadwaita-1-dev libpython3-dev
 cargo build --release
 cargo rr --release
 ```
-`cargo rr` est un alias défini dans `.cargo/config.toml` qui lance l'interface graphique GTK4 (`collomatique-gtk4`). Le mode `--release` est fortement recommandé : le solveur ILP est très lent en mode debug.
-
-Le paquet `coinor-cbc` n'est nécessaire que pour l'exécution des tests.
+`cargo rr` est un alias défini dans `.cargo/config.toml` qui lance l'interface graphique GTK4 (`collomatique-gtk4`). Le mode `--release` est fortement recommandé : le solveur est très lent en mode debug.
 
 Adwaita 1.7 est nécessaire. Collomatique ne compile pas sur Ubuntu 24.04 mais a été testé avec succès sur Ubuntu 25.10 et Ubuntu 26.04 (LTS au moment d'écrire).
 
@@ -118,14 +116,17 @@ Le projet est un workspace Rust rangé en trois groupes : `generic/` est la mach
 | `ilp/` | Primitives ILP : expressions linéaires, contraintes, objectifs, variables, construction de problèmes, interface solveur |
 | `ilp-modeler/` | Modéliseur ILP indépendant du problème : expansion paresseuse de variables, réification, objectification, composition par bundles |
 | `ilp-modeler-derive/` | Macros dérivées pour `ilp-modeler` (`#[derive(DescribeVar)]`) |
-| `collo-cbc/` | Interface C++ pour le solveur CBC, avec `CbcEventHandler` |
-| `strategies/` | Stratégies de résolution au-dessus du solveur : résolution par étapes successives, recherche de la solution réalisable la plus proche d'une configuration donnée, perturbation aléatoire de celle-ci |
+| `collo-highs/` | Interface Rust sûre *in-process* vers le solveur HiGHS (via `highs-sys`) |
+| `model-ir/` | Représentation intermédiaire typée, évaluateur compilé et abaissement vers ILP |
+| `ir-solver/` | Moteur heuristique incrémental et portefeuille LNS/ILS sur la représentation intermédiaire |
+| `ir-coop/` | Orchestrateur coopératif hybride combinant heuristiques IR et solveur exact HiGHS multicoeur |
 | `mps/` | Export de problèmes ILP au format MPS |
+| `sheets/` | Lecture unifiée de fichiers tabulaires (CSV et classeurs) |
 | `state/` | Traits et structures d'état d'un éditeur, indépendants de l'interface |
 | `state-derive/` | Macros dérivées pour `state` : identifiants typés et références |
-| `subprocesses/` | Exécution de la résolution dans un sous-processus, indépendante de l'interface |
-| `rpc/` | Moitié générique du protocole RPC : transport, jobs ILP et stratégies |
-| `rpc-engine/` | Moteur qui exécute ces jobs et rend compte de leur avancement |
+| `subprocesses/` | Gestion de sous-processus et de workers RPC, indépendante de l'interface |
+| `rpc/` | Moitié générique du protocole RPC : transport et enveloppes `AppProtocol` |
+| `rpc-engine/` | Moteur générique exécutant les jobs `AppProtocol` et rendant compte de leur avancement |
 | `time/` | Types pour représenter les jours, heures et durées dans Collomatique |
 
 ### `colloscopes/`
@@ -136,7 +137,7 @@ Le projet est un workspace Rust rangé en trois groupes : `generic/` est la mach
 | `state-colloscopes/` | État du document colloscope et opérations élémentaires dessus |
 | `ops/` | Opérations de haut niveau sur le document, telles qu'un utilisateur les fait (interface graphique et Python) |
 | `storage/` | Lecture et écriture du fichier (JSON) ; le format est spécifié dans [`docs/file_format`](docs/file_format/file_format.md) |
-| `constraints-colloscopes/` | Traduction des règles du colloscope en modèle ILP : périodicités, appariements, équilibrage, structure d'emploi du temps |
+| `constraints-colloscopes/` | Traduction des règles du colloscope en modèle IR/ILP : périodicités, appariements, équilibrage, structure d'emploi du temps |
 | `greedy-groups/` | Remplissage automatique des listes de groupes : un algorithme glouton, sans solveur |
 | `settings/` | Ce qui relève de l'installation et de la personne, pas du document : version du build, réglages persistants |
 | `ui-text/` | Les mots employés par l'application pour parler de ses propres données, partagés entre l'interface et l'API Python |

@@ -221,3 +221,59 @@ fn a_student_pinned_out_of_a_group() {
          groupe 2 de la liste Sixième année, mais le colloscope ne le respecte pas."
     );
 }
+
+#[test]
+fn solve_verdict_texts_match_french_vocabulary() {
+    assert_eq!(
+        solve_verdict_text(SolveVerdict::Optimal),
+        "Solution optimale trouvée !"
+    );
+    assert_eq!(
+        solve_verdict_text(SolveVerdict::Feasible),
+        "Solution trouvée !"
+    );
+    assert_eq!(
+        solve_verdict_text(SolveVerdict::Infeasible),
+        "Problème infaisable !"
+    );
+    assert_eq!(
+        solve_verdict_text(SolveVerdict::NoSolution),
+        "Pas de solution !"
+    );
+    assert_eq!(
+        solve_verdict_text(SolveVerdict::Error),
+        "Erreur pendant l'exécution"
+    );
+}
+
+#[test]
+fn solver_warning_texts_match_french_vocabulary() {
+    assert_eq!(
+        solver_warning_text(SolverWarning::NoActiveThreads),
+        "Aucun fil de calcul actif : augmentez le nombre de fils heuristiques ou HiGHS pour pouvoir lancer la résolution."
+    );
+    assert_eq!(
+        solver_warning_text(SolverWarning::FirstSolutionWithExactOnly),
+        "L'option « S'arrêter à la première solution » ne s'applique pas au solveur exact seul : HiGHS recherche une solution optimale."
+    );
+    assert_eq!(
+        solver_warning_text(SolverWarning::SeedIgnoredWithoutHeuristic),
+        "La graine déterministe n'a pas d'effet lorsqu'aucun fil heuristique n'est actif."
+    );
+    assert_eq!(
+        solver_warning_text(SolverWarning::ExceedsAvailableCpus),
+        "Le nombre total de fils demandé dépasse le nombre de fils logiques disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
+    );
+}
+
+#[test]
+fn exceeds_available_cpus_text_handles_singular_and_plural() {
+    assert_eq!(
+        exceeds_available_cpus_text(2, 1),
+        "Le nombre total de fils demandé (2) dépasse les 1 fil logique disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
+    );
+    assert_eq!(
+        exceeds_available_cpus_text(6, 4),
+        "Le nombre total de fils demandé (6) dépasse les 4 fils logiques disponibles sur cet ordinateur, ce qui peut ralentir la résolution."
+    );
+}

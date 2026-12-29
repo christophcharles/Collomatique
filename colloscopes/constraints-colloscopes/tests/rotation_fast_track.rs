@@ -20,7 +20,7 @@
 mod common;
 
 use collomatique_constraints_colloscopes::{
-    ConstraintDesc, ConstraintSource, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
+    ConstraintDesc, ExtraVarName, PreferenceConstraint, fixed_all_group_lists,
 };
 use collomatique_storage::deserialize_data;
 
@@ -30,41 +30,35 @@ const FIXTURE: &str = include_str!("fixtures/single_teacher_single_slot.collomat
 fn single_teacher_single_slot_subjects_skip_rotation_entirely() {
     let (inner, _caveats) = deserialize_data(FIXTURE).expect("fixture should decode");
     let fixed = fixed_all_group_lists(&inner.params, &inner.colloscope);
-    let model = common::build_legacy_model(&inner.params, &fixed);
+    let ir = common::build_specialized_ir(&inner.params, &fixed);
 
-    for (_constraint, source) in model.problem().get_constraints() {
-        match source {
-            // The hard path attributes its rows to the constraint description.
-            ConstraintSource::User(desc) => {
-                let is_rotation_row = matches!(
-                    desc,
-                    ConstraintDesc::Level4(
-                        PreferenceConstraint::BalancingRotation { .. }
-                            | PreferenceConstraint::BalancingRotationRegularity { .. }
-                            | PreferenceConstraint::BalancingSlotRotation { .. }
-                            | PreferenceConstraint::BalancingSlotRotationRegularity { .. }
-                    )
-                );
-                assert!(
-                    !is_rotation_row,
-                    "a subject with a single teacher and a single slot must emit no rotation \
-                     constraints, found {desc:?}"
-                );
-            }
-            // The soft path objectifies its rows, so they surface as the
-            // penalty variable's definition rather than as `User(..)`.
-            ConstraintSource::DefiningExtra { extra, .. } => {
-                let is_rotation_penalty = matches!(
-                    extra,
-                    ExtraVarName::BalancingRotationPenalty { .. }
-                        | ExtraVarName::BalancingSlotRotationPenalty { .. }
-                );
-                assert!(
-                    !is_rotation_penalty,
-                    "a subject with a single teacher and a single slot must emit no rotation \
-                     penalty rows, found {extra:?}"
-                );
-            }
-        }
+    for (_expr, desc) in ir.constraints() {
+        let is_rotation_row = matches!(
+            desc,
+            ConstraintDesc::Level4(
+                PreferenceConstraint::BalancingRotation { .. }
+                    | PreferenceConstraint::BalancingRotationRegularity { .. }
+                    | PreferenceConstraint::BalancingSlotRotation { .. }
+                    | PreferenceConstraint::BalancingSlotRotationRegularity { .. }
+            )
+        );
+        assert!(
+            !is_rotation_row,
+            "a subject with a single teacher and a single slot must emit no rotation \
+             constraints, found {desc:?}"
+        );
+    }
+
+    for extra in ir.extra_names() {
+        let is_rotation_penalty = matches!(
+            extra,
+            ExtraVarName::BalancingRotationPenalty { .. }
+                | ExtraVarName::BalancingSlotRotationPenalty { .. }
+        );
+        assert!(
+            !is_rotation_penalty,
+            "a subject with a single teacher and a single slot must emit no rotation \
+             penalty rows, found {extra:?}"
+        );
     }
 }

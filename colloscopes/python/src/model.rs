@@ -17,21 +17,20 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use collomatique_constraints_colloscopes::{
-    ConfiguredColloscopeEvaluator, ConfiguredColloscopeModel, ConfiguredConstraintDesc,
-    ConfiguredIrModel,
+    ConfiguredColloscopeEvaluator, ConfiguredConstraintDesc, ConfiguredIrModel,
 };
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 use collomatique_state_colloscopes::ids::{GroupListId, StudentId};
 
 use crate::blame::{ConstraintViolation, SeverityLevel};
-use crate::errors::{ExportError, SolveError};
+use crate::errors::ExportError;
 
 /// What a colloscope the model's own parameters cannot read is refused with
 ///
@@ -43,6 +42,21 @@ use crate::errors::{ExportError, SolveError};
 const INCOMPATIBLE: &str = "this colloscope is not compatible with the model: it names \
                             something the model's parameters do not hold, or places a \
                             student the model does not place";
+
+/// Immutable snapshot shared in $O(1)$ between a [`ColloscopeModel`] and each
+/// in-process [`crate::solve::SolveRun`] launched from it.
+pub(crate) struct ModelSnapshot {
+    /// Configured IR model built by `SolveConfig::build_ir`.
+    pub(crate) ir: ConfiguredIrModel,
+    /// The parameters the model was built against.
+    ///
+    /// Kept because a solution is a vector of base variable values and nothing
+    /// more: decoding it back into a colloscope needs the exact snapshot of
+    /// periods, weeks, slots, and students the model was built against.
+    pub(crate) params: Parameters,
+    /// Fixed group-list placements pinned when the model was built.
+    pub(crate) fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+}
 
 /// A colloscope problem, built and ready to be written out or solved
 ///
@@ -59,29 +73,11 @@ const INCOMPATIBLE: &str = "this colloscope is not compatible with the model: it
 /// it holds cannot be looked at, only used.
 #[pyclass(module = "collomatique", frozen)]
 pub struct ColloscopeModel {
-    /// Configured IR model built by `SolveConfig::build_ir`.
-    ir: ConfiguredIrModel,
-    /// The parameters the model was built against
-    ///
-    /// Kept because a solution is a set of variable values and nothing more:
-    /// turning one back into a colloscope is `convert::build_colloscope`, and
-    /// that reads the periods, the weeks, the slots and the students out of
-    /// these. Only the parameters, not the whole `InnerData` — the colloscope
-    /// the document happens to hold is not part of the question.
-    ///
-    /// Part of the same snapshot as the model itself, taken in the same
-    /// breath: so the two can never disagree, and neither goes stale when the
-    /// document is edited afterwards.
-    params: Parameters,
-    /// Fixed group-list placements pinned when the model was built.
-    fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    snapshot: Arc<ModelSnapshot>,
     /// Lazily compiled in-process IR evaluator for `blame()`: zero overhead
     /// for scripts that only call `export_mps()` or `solve()`, and reused
     /// across repeated `blame()` calls on the same model.
     evaluator: OnceLock<ConfiguredColloscopeEvaluator>,
-    /// Lazily lowered legacy `ilp-modeler` model, built only if `solve()` is
-    /// called (transitional Strangler bridge until the native IR solver lands).
-    legacy_model: OnceLock<Result<ConfiguredColloscopeModel, String>>,
 }
 
 impl ColloscopeModel {
@@ -92,24 +88,13 @@ impl ColloscopeModel {
         fixed_group_lists: BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
     ) -> Self {
         ColloscopeModel {
-            ir,
-            params,
-            fixed_group_lists,
+            snapshot: Arc::new(ModelSnapshot {
+                ir,
+                params,
+                fixed_group_lists,
+            }),
             evaluator: OnceLock::new(),
-            legacy_model: OnceLock::new(),
         }
-    }
-
-    /// Lazily lowers the configured IR into the legacy `ilp-modeler` model
-    /// expected by `SolveRun::start`.
-    fn legacy_model(&self) -> Result<&ConfiguredColloscopeModel, String> {
-        self.legacy_model
-            .get_or_init(|| {
-                collomatique_constraints_colloscopes::lower_to_modeler_model(&self.ir)
-                    .map_err(|e| format!("failed to lower model for solver: {e}"))
-            })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     /// What a solution of this model is read against
@@ -118,12 +103,7 @@ impl ColloscopeModel {
     /// structures, and publishing them would publish a second way of reading a
     /// document alongside the collections.
     pub(crate) fn params(&self) -> &Parameters {
-        &self.params
-    }
-
-    /// Fixed group-list placements pinned at build time.
-    pub(crate) fn fixed_group_lists(&self) -> &BTreeMap<GroupListId, BTreeMap<StudentId, u32>> {
-        &self.fixed_group_lists
+        &self.snapshot.params
     }
 }
 
@@ -135,7 +115,7 @@ impl ColloscopeModel {
     /// extras) and constraint count. No names: what a variable *is* is not part
     /// of the API.
     fn __repr__(&self) -> String {
-        let stats = self.ir.stats();
+        let stats = self.snapshot.ir.stats();
         let variables = stats.num_base_vars + stats.num_extras;
         let constraints = stats.num_constraints;
 
@@ -180,10 +160,10 @@ impl ColloscopeModel {
         py.detach(|| -> Result<(), String> {
             let stripped;
             let target = if checker {
-                stripped = self.ir.without_objectives();
+                stripped = self.snapshot.ir.without_objectives();
                 &stripped
             } else {
-                &self.ir
+                &self.snapshot.ir
             };
             let problem = collomatique_constraints_colloscopes::lower_to_ilp_problem(target)
                 .map_err(|e| format!("failed to lower model to ILP: {e}"))?;
@@ -194,72 +174,48 @@ impl ColloscopeModel {
         .map_err(ExportError::new_err)
     }
 
-    /// Launches the solver on this model
+    /// Launches the cooperative IR + HiGHS solver in-process on this model
     ///
     /// ```python
-    /// run = model.solve(collomatique.ConductorStrategy.optimize(), on_log=print)
+    /// run = model.solve(collomatique.SolverOptions.optimize(), on_log=print)
     /// outcome = run.wait()
     /// if outcome.colloscope is not None:
     ///     doc.colloscope.install(outcome.colloscope)
     /// ```
     ///
-    /// This does not block: the engine runs in its own process, and what comes
-    /// back is a `SolveRun` — the handle that answers `progress()`, `stop()`,
-    /// `kill()` and `wait()`. Dropping the run kills the engine, so a script
-    /// holds it for as long as the solve should live.
+    /// This does not block: the cooperative solver runs on native worker
+    /// threads in-process, and what comes back is a `SolveRun` — the handle
+    /// that answers `progress()`, `stop()` and `wait()`. Dropping the run
+    /// cancels the solve, so a script holds it for as long as the solve should
+    /// live.
     ///
-    /// `strategy` is a `ConductorStrategy` — how hard to look, with how many
-    /// workers, for how long. `ConductorStrategy.search()` and
-    /// `.optimize()` are the application's own two presets.
+    /// `options` is a `SolverOptions` (defaulting to `SolverOptions.optimize()`
+    /// when omitted). `SolverOptions.search()` and `.optimize()` are the
+    /// application's two presets.
     ///
-    /// `engine=` names the collomatique executable the workers re-execute.
-    /// Without it, the module uses the application it is running inside, then
-    /// the `COLLOMATIQUE_ENGINE` environment variable, and raises `NoEngine`
-    /// when neither says anything — a bare python interpreter is not an engine,
-    /// and guessing one would spawn the wrong program.
-    ///
-    /// `on_log` is called with one line of the engine's log at a time,
-    /// `on_progress` with a `SolveProgress` each time the engine improves on
-    /// itself. Both run on another thread, and neither may call `wait()`. A
-    /// callback that raises is not called again, and its exception comes out of
-    /// `wait()` with no outcome — the rule `build_colloscope_model` follows for
-    /// its own log.
+    /// `on_log` is called with one line of HiGHS's log at a time,
+    /// `on_progress` with a `SolveProgress` whenever the best objective or
+    /// proven dual bound changes. Both run on a worker thread, and neither may
+    /// call `wait()`. A callback that raises stops the solve immediately, is
+    /// not called again, and its exception comes out of `wait()` with no
+    /// outcome.
     ///
     /// Nothing is written to the document, so a solve takes no undo slot: what
     /// it produces is a value, and `doc.colloscope.install(...)` is what lands
-    /// it. Two solves on one model are fine and independent — each starts its
-    /// own engine.
-    ///
-    /// An engine that cannot be started raises `SolveError`.
-    #[pyo3(signature = (strategy, *, engine=None, on_progress=None, on_log=None))]
+    /// it. Two solves on one model are fine and independent.
+    #[pyo3(signature = (options=None, *, on_progress=None, on_log=None))]
     fn solve(
         &self,
-        py: Python<'_>,
-        strategy: &Bound<'_, PyAny>,
-        engine: Option<PathBuf>,
+        options: Option<&Bound<'_, PyAny>>,
         on_progress: Option<Py<PyAny>>,
         on_log: Option<Py<PyAny>>,
     ) -> PyResult<crate::solve::SolveRun> {
-        // The refusal order a script can reason about: what it wrote down
-        // first, then what the machine was asked for, and only then lowering
-        // and spawning the engine.
-        let strategy = crate::data::ConductorStrategy::from_py(strategy)?;
-        let engine = crate::engine::resolve(engine)?;
+        let parsed = match options {
+            Some(obj) => crate::data::SolverOptions::from_py(obj)?,
+            None => crate::data::ParsedSolverOptions::optimize(),
+        };
 
-        let legacy_model = py
-            .detach(|| self.legacy_model())
-            .map_err(SolveError::new_err)?;
-
-        crate::solve::SolveRun::start(
-            py,
-            legacy_model,
-            self.params(),
-            self.fixed_group_lists(),
-            &strategy,
-            &engine,
-            on_progress,
-            on_log,
-        )
+        crate::solve::SolveRun::start(Arc::clone(&self.snapshot), parsed, on_progress, on_log)
     }
 
     /// The constraints one colloscope violates, worst first
@@ -324,13 +280,17 @@ impl ColloscopeModel {
             .detach(|| {
                 let evaluator = self.evaluator.get_or_init(|| {
                     ConfiguredColloscopeEvaluator::new(
-                        &self.params,
-                        &self.ir,
-                        &self.fixed_group_lists,
+                        &self.snapshot.params,
+                        &self.snapshot.ir,
+                        &self.snapshot.fixed_group_lists,
                     )
                 });
                 evaluator
-                    .validate_compatible(&self.params, &rebuilt, &self.fixed_group_lists)
+                    .validate_compatible(
+                        &self.snapshot.params,
+                        &rebuilt,
+                        &self.snapshot.fixed_group_lists,
+                    )
                     .map(|()| evaluator.check(&rebuilt))
             })
             .map_err(|_| PyValueError::new_err(INCOMPATIBLE))?;
@@ -530,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_legacy_model_is_untouched_by_build_repr_blame_and_mps() {
+    fn model_repr_blame_and_mps_work_directly_on_ir() {
         let (data, gl0) = make_small_document();
         let inner = data.get_inner_data();
         let config = SolveConfig {
@@ -550,36 +510,32 @@ mod tests {
             .expect("configured IR builds");
 
         let model = ColloscopeModel::new(ir, inner.params.clone(), fixed);
-        assert!(
-            model.legacy_model.get().is_none(),
-            "building ColloscopeModel must not trigger legacy lowering"
-        );
 
         let repr = model.__repr__();
         assert!(repr.starts_with("<ColloscopeModel: "));
-        assert!(
-            model.legacy_model.get().is_none(),
-            "__repr__ must not trigger legacy lowering"
-        );
 
         let evaluator = model.evaluator.get_or_init(|| {
-            ConfiguredColloscopeEvaluator::new(&model.params, &model.ir, &model.fixed_group_lists)
+            ConfiguredColloscopeEvaluator::new(
+                &model.snapshot.params,
+                &model.snapshot.ir,
+                &model.snapshot.fixed_group_lists,
+            )
         });
         evaluator
-            .validate_compatible(&model.params, &inner.colloscope, &model.fixed_group_lists)
+            .validate_compatible(
+                &model.snapshot.params,
+                &inner.colloscope,
+                &model.snapshot.fixed_group_lists,
+            )
             .expect("compatible colloscope");
         assert!(evaluator.check(&inner.colloscope).is_empty());
-        assert!(
-            model.legacy_model.get().is_none(),
-            "ConfiguredColloscopeEvaluator::new blame must not trigger legacy lowering"
-        );
 
-        let full_pb = lower_to_ilp_problem(&model.ir).expect("full ILP lowers");
+        let full_pb = lower_to_ilp_problem(&model.snapshot.ir).expect("full ILP lowers");
         let full_mps =
             collomatique_mps::generate_mps(&full_pb, &collomatique_mps::generate_names(&full_pb));
         assert!(full_mps.starts_with("NAME"));
 
-        let checker_ir = model.ir.without_objectives();
+        let checker_ir = model.snapshot.ir.without_objectives();
         let checker_pb = lower_to_ilp_problem(&checker_ir).expect("checker ILP lowers");
         let checker_mps = collomatique_mps::generate_mps(
             &checker_pb,
@@ -587,21 +543,5 @@ mod tests {
         );
         assert!(checker_mps.starts_with("NAME"));
         assert!(checker_mps.len() < full_mps.len());
-        assert!(
-            model.legacy_model.get().is_none(),
-            "full and checker MPS lowering must not trigger legacy lowering"
-        );
-
-        let first = model
-            .legacy_model()
-            .expect("lazy legacy lowering succeeds when requested");
-        assert!(model.legacy_model.get().is_some());
-        let second = model
-            .legacy_model()
-            .expect("cached legacy model succeeds on second call");
-        assert!(
-            std::ptr::eq(first, second),
-            "legacy_model() must return the same cached instance"
-        );
     }
 }

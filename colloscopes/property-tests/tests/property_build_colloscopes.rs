@@ -5,7 +5,7 @@
 //! the state property tests) to reach many arbitrary-but-valid documents, and
 //! at each probe point builds the constraint model. The crate is riddled with
 //! `panic`/`expect` invariant assertions ("valid state ⇒ never fires") and the
-//! `Err` paths of [`SolveConfig::build_model`] are the same family of internal
+//! `Err` paths of [`SolveConfig::build_ir`] are the same family of internal
 //! modeler-inconsistency conditions propagated as `Result`; both count as
 //! failures. So the assertion is simply: **building never panics and never
 //! returns `Err` on a reachable valid state.**
@@ -24,8 +24,7 @@ use collomatique_state_colloscopes::colloscope_params::Parameters;
 
 use collomatique_constraints_colloscopes::{
     ConfiguredColloscopeEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData,
-    SolveConfig, build_incremental_epochs, check_group_lists, lower_to_ilp_problem,
-    lower_to_modeler_model,
+    SolveConfig, build_ir_epoch_plan, check_group_lists, lower_to_ilp_problem,
 };
 
 use harness::RunConfig;
@@ -118,11 +117,8 @@ fn build_and_check(rng: &mut ChaCha8Rng, inner: &InnerData) {
         .expect("valid state colloscope must be compatible with configured evaluator");
     let _blame = evaluator.check(&inner.colloscope);
 
-    let model =
-        lower_to_modeler_model(&ir).expect("legacy modeler lowering must succeed on a valid state");
-
-    // Cheap generic no-panic passes over the built model and group-list checker.
-    let _epochs = build_incremental_epochs(&model);
+    // Cheap generic no-panic passes over the built IR and group-list checker.
+    let _epochs = build_ir_epoch_plan(&inner.params, &ir);
     let _violations = check_group_lists(&inner.params, &inner.colloscope);
 }
 
