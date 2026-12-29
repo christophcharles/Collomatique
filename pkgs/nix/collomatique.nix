@@ -2,6 +2,7 @@
     rustPlatform,
     lib,
     cbc,
+    cmake,
     pkg-config,
     gettext,
     wrapGAppsHook4,
@@ -39,8 +40,13 @@ rustPlatform.buildRustPackage rec {
     # The test suite is run from the dev shell, not from the package build.
     doCheck = false;
 
+    # `cmake` is only needed by Cargo build scripts (e.g. `highs-sys`), not as a
+    # top-level CMake configure phase for the Rust workspace.
+    dontUseCmakeConfigure = true;
+
     nativeBuildInputs = [
         rustPlatform.bindgenHook
+        cmake
         gettext
         pkg-config
         wrapGAppsHook4
