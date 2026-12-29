@@ -472,6 +472,7 @@ pub struct Dialog {
 
     // Imperative GTK4 containers mounted via `#[local_ref]` in `view!`.
     view_stack: adw::ViewStack,
+    pane_header_size_group: gtk::SizeGroup,
     cards_strip_box: gtk::Box,
     dashboard_card: DashboardCardWidgets,
     left_breakdown_slot: gtk::Box,
@@ -897,11 +898,19 @@ impl Dialog {
         self.dashboard_card.card_button.set_active(true);
 
         for ui in self.worker_uis.drain(..) {
+            self.pane_header_size_group
+                .remove_widget(&ui.tab.left_header);
+            self.pane_header_size_group
+                .remove_widget(&ui.tab.right_header);
             ui.card.card_button.set_group(gtk::ToggleButton::NONE);
             self.view_stack.remove(&ui.tab.page_root);
             self.cards_strip_box.remove(&ui.card.card_button);
         }
         if let Some(cbc_ui) = self.cbc_ui.take() {
+            self.pane_header_size_group
+                .remove_widget(&cbc_ui.tab.left_header);
+            self.pane_header_size_group
+                .remove_widget(&cbc_ui.tab.right_header);
             cbc_ui.card.card_button.set_group(gtk::ToggleButton::NONE);
             self.view_stack.remove(&cbc_ui.tab.page_root);
             self.cards_strip_box.remove(&cbc_ui.card.card_button);
@@ -923,6 +932,8 @@ impl Dialog {
                 },
             );
 
+            self.pane_header_size_group.add_widget(&ui.tab.left_header);
+            self.pane_header_size_group.add_widget(&ui.tab.right_header);
             self.view_stack
                 .add_named(&ui.tab.page_root, Some(&state.page_name()));
             self.cards_strip_box.append(&ui.card.card_button);
@@ -955,6 +966,10 @@ impl Dialog {
                 },
             );
 
+            self.pane_header_size_group
+                .add_widget(&cbc_ui.tab.left_header);
+            self.pane_header_size_group
+                .add_widget(&cbc_ui.tab.right_header);
             self.view_stack
                 .add_named(&cbc_ui.tab.page_root, Some(EXACT_TAB));
             self.cards_strip_box.append(&cbc_ui.card.card_button);
@@ -1456,6 +1471,7 @@ impl Component for Dialog {
 
                     #[name(local_scale_check)]
                     gtk::CheckButton {
+                        add_css_class: "solver-header-check",
                         set_label: Some("Afficher les 5 dernières minutes"),
                         set_tooltip_text: Some(
                             "Afficher une fenêtre glissante sur les 5 dernières minutes",
@@ -1531,6 +1547,7 @@ impl Component for Dialog {
         ensure_solver_tabs_css();
 
         let view_stack = adw::ViewStack::new();
+        let pane_header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
         let cards_strip_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         cards_strip_box.set_hexpand(true);
 
@@ -1595,6 +1612,7 @@ impl Component for Dialog {
             scale_mode: ScaleMode::Global,
             active_tab: DASHBOARD_TAB.to_string(),
             view_stack,
+            pane_header_size_group,
             cards_strip_box,
             dashboard_card,
             left_breakdown_slot,
@@ -1635,13 +1653,17 @@ impl Component for Dialog {
         let cards_strip_widget = &model.cards_strip_box;
         let widgets = view_output!();
 
-        // Keep left ("Meilleure solution") and right ("Convergence" or
-        // "Décomposition du score") column headers strictly aligned vertically
-        // so both cards start at the exact same Y offset.
-        let pane_header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
-        pane_header_size_group.add_widget(&widgets.left_pane_header);
-        pane_header_size_group.add_widget(&widgets.right_pane_header);
-        pane_header_size_group.add_widget(&widgets.right_breakdown_header);
+        // Keep section headers strictly aligned vertically across the dashboard
+        // AND every worker/exact detail tab so the top card edge never jumps on tab switch.
+        model
+            .pane_header_size_group
+            .add_widget(&widgets.left_pane_header);
+        model
+            .pane_header_size_group
+            .add_widget(&widgets.right_pane_header);
+        model
+            .pane_header_size_group
+            .add_widget(&widgets.right_breakdown_header);
 
         model.sync_breakdown_placement();
         model

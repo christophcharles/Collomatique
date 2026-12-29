@@ -63,6 +63,11 @@ pub(crate) fn ensure_solver_tabs_css() {
                 }\n\
                 button.solver-tab-card:checked:hover {\n\
                     background-color: alpha(@accent_bg_color, 0.14);\n\
+                }\n\
+                checkbutton.solver-header-check {\n\
+                    min-height: 0;\n\
+                    padding-top: 0;\n\
+                    padding-bottom: 0;\n\
                 }",
             );
             gtk::style_context_add_provider_for_display(
@@ -897,6 +902,8 @@ impl HeuristicCardWidgets {
 /// sidebar on the right.
 pub(crate) struct HeuristicTabWidgets {
     pub page_root: gtk::Box,
+    pub left_header: gtk::Box,
+    pub right_header: gtk::Box,
     leader_badge: gtk::Label,
     phase_label: gtk::Label,
     epoch_label: gtk::Label,
@@ -1020,15 +1027,13 @@ impl HeuristicTabWidgets {
         right_col.append(&right_header);
         right_col.append(&stats_card);
 
-        let header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
-        header_size_group.add_widget(&left_header);
-        header_size_group.add_widget(&right_header);
-
         page_root.append(&left_col);
         page_root.append(&right_col);
 
         Self {
             page_root,
+            left_header,
+            right_header,
             leader_badge,
             phase_label,
             epoch_label,
@@ -1240,6 +1245,8 @@ impl CbcCardWidgets {
 /// permanently visible live console on the left, ILP & cooperation metrics sidebar on the right.
 pub(crate) struct CbcTabWidgets {
     pub page_root: gtk::Box,
+    pub left_header: gtk::Box,
+    pub right_header: gtk::Box,
     phase_label: gtk::Label,
     status_detail_label: gtk::Label,
     ilp_dims_val: gtk::Label,
@@ -1348,15 +1355,13 @@ impl CbcTabWidgets {
         right_col.append(&right_header);
         right_col.append(&kpi_card);
 
-        let header_size_group = gtk::SizeGroup::new(gtk::SizeGroupMode::Vertical);
-        header_size_group.add_widget(&left_header);
-        header_size_group.add_widget(&right_header);
-
         page_root.append(&left_col);
         page_root.append(&right_col);
 
         Self {
             page_root,
+            left_header,
+            right_header,
             phase_label,
             status_detail_label,
             ilp_dims_val,
