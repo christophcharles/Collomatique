@@ -12,6 +12,11 @@ use collomatique_constraints_colloscopes::{
     Var,
 };
 
+use super::worker_views::format_objective;
+
+/// Tolerance below which per-family deltas are treated as equal (`0.0`).
+const DELTA_EPS: f64 = 1e-9;
+
 /// Canonical display order for all 10 [`ConfiguredObjectiveTag`] families.
 pub const TAG_DISPLAY_ORDER: [ConfiguredObjectiveTag; 10] = [
     ConfiguredObjectiveTag::L1Anchor,
@@ -50,6 +55,44 @@ pub struct ScoreBreakdownItem {
     pub score: f64,
     /// Relative share of positive penalties in `[0.0, 1.0]` (`0.0` if sum `<= 1e-9`).
     pub share: f64,
+}
+
+/// Relative direction of a per-family score delta compared against a reference solution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaDirection {
+    /// Strictly lower penalty than the reference (`delta < -1e-9`).
+    Better,
+    /// Strictly higher penalty than the reference (`delta > 1e-9`).
+    Worse,
+    /// Within numerical equality (`|delta| <= 1e-9`).
+    Equal,
+}
+
+/// Signed per-family score difference `candidate - reference` paired with its direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScoreBreakdownDelta {
+    pub delta: f64,
+    pub direction: DeltaDirection,
+}
+
+/// Format a [`ScoreBreakdownDelta`] for compact right-aligned UI display.
+///
+/// Returns `None` for [`DeltaDirection::Equal`], non-finite values, or `|delta| <= 1e-9`.
+/// Uses Unicode minus sign `−` (U+2212) for improvements (`Better`) and `+` for
+/// degradations (`Worse`).
+pub fn format_score_delta(delta: ScoreBreakdownDelta) -> Option<String> {
+    if delta.direction == DeltaDirection::Equal
+        || !delta.delta.is_finite()
+        || delta.delta.abs() <= DELTA_EPS
+    {
+        return None;
+    }
+    let abs_str = format_objective(Some(delta.delta.abs()));
+    match delta.direction {
+        DeltaDirection::Better => Some(format!("\u{2212}{abs_str}")),
+        DeltaDirection::Worse => Some(format!("+{abs_str}")),
+        DeltaDirection::Equal => None,
+    }
 }
 
 /// Complete per-family objective breakdown for an incumbent solution.
@@ -126,6 +169,41 @@ impl ScoreBreakdown {
             .iter()
             .filter(|item| item.score.abs() > 1e-9)
             .count()
+    }
+
+    /// Sanitized score recorded for `tag`, or `+0.0` if absent from this breakdown.
+    pub fn score_for_tag(&self, tag: ConfiguredObjectiveTag) -> f64 {
+        self.items
+            .iter()
+            .find(|item| item.tag == tag)
+            .map_or(0.0, |item| sanitize_score(item.score))
+    }
+
+    /// Compute the signed delta `self - reference` for `tag`.
+    ///
+    /// Equal (or non-finite) deltas always carry `+0.0` (never `-0.0`).
+    pub fn delta_for_tag(
+        &self,
+        tag: ConfiguredObjectiveTag,
+        reference: &ScoreBreakdown,
+    ) -> ScoreBreakdownDelta {
+        let diff = self.score_for_tag(tag) - reference.score_for_tag(tag);
+        if !diff.is_finite() || diff.abs() <= DELTA_EPS {
+            ScoreBreakdownDelta {
+                delta: 0.0,
+                direction: DeltaDirection::Equal,
+            }
+        } else if diff < -DELTA_EPS {
+            ScoreBreakdownDelta {
+                delta: diff,
+                direction: DeltaDirection::Better,
+            }
+        } else {
+            ScoreBreakdownDelta {
+                delta: diff,
+                direction: DeltaDirection::Worse,
+            }
+        }
     }
 }
 
@@ -398,5 +476,119 @@ mod tests {
         assert!(fallback.is_empty());
         assert_eq!(fallback.total, 0.0);
         assert!(fallback.total.is_sign_positive());
+    }
+
+    #[test]
+    fn score_delta_computation_and_formatting_cover_all_directions_and_edge_cases() {
+        let mut ref_map = HashMap::new();
+        ref_map.insert(ConfiguredObjectiveTag::L1Anchor, 1_000.0);
+        ref_map.insert(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::TeacherRotation),
+            3_500.0,
+        );
+        ref_map.insert(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::SlotRotation),
+            200.0,
+        );
+        ref_map.insert(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::InterrogationCost),
+            -0.0,
+        );
+        let reference = ScoreBreakdown::from_tag_map(&ref_map, 4_700.0);
+
+        let mut alt_map = HashMap::new();
+        alt_map.insert(ConfiguredObjectiveTag::L1Anchor, 5_000.0);
+        alt_map.insert(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::TeacherRotation),
+            700.0,
+        );
+        alt_map.insert(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::SlotRotation),
+            200.0 + 5e-10,
+        );
+        alt_map.insert(ConfiguredObjectiveTag::CrossPeriod, 125.5);
+        let alt = ScoreBreakdown::from_tag_map(&alt_map, 6_025.5);
+
+        // Worse (+4 000,0)
+        let d_worse = alt.delta_for_tag(ConfiguredObjectiveTag::L1Anchor, &reference);
+        assert_eq!(d_worse.direction, DeltaDirection::Worse);
+        assert!((d_worse.delta - 4_000.0).abs() < 1e-9);
+        assert_eq!(
+            format_score_delta(d_worse),
+            Some("+4\u{202f}000,0".to_string())
+        );
+
+        // Better (−2 800,0 with Unicode minus U+2212)
+        let d_better = alt.delta_for_tag(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::TeacherRotation),
+            &reference,
+        );
+        assert_eq!(d_better.direction, DeltaDirection::Better);
+        assert!((d_better.delta - (-2_800.0)).abs() < 1e-9);
+        assert_eq!(
+            format_score_delta(d_better),
+            Some("\u{2212}2\u{202f}800,0".to_string())
+        );
+
+        // Equal within DELTA_EPS -> +0.0 (never -0.0) and formatted as None
+        let d_eq = alt.delta_for_tag(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::SlotRotation),
+            &reference,
+        );
+        assert_eq!(d_eq.direction, DeltaDirection::Equal);
+        assert_eq!(d_eq.delta, 0.0);
+        assert!(d_eq.delta.is_sign_positive());
+        assert_eq!(format_score_delta(d_eq), None);
+
+        // Tag present only on candidate (absent on reference -> treated as 0.0)
+        let d_alt_only = alt.delta_for_tag(ConfiguredObjectiveTag::CrossPeriod, &reference);
+        assert_eq!(d_alt_only.direction, DeltaDirection::Worse);
+        assert!((d_alt_only.delta - 125.5).abs() < 1e-9);
+        assert_eq!(format_score_delta(d_alt_only), Some("+125,5".to_string()));
+
+        // Tag present only on reference with -0.0 -> Equal (+0.0)
+        let d_neg_zero = alt.delta_for_tag(
+            ConfiguredObjectiveTag::Inner(ObjectiveTag::InterrogationCost),
+            &reference,
+        );
+        assert_eq!(d_neg_zero.direction, DeltaDirection::Equal);
+        assert_eq!(d_neg_zero.delta, 0.0);
+        assert!(d_neg_zero.delta.is_sign_positive());
+        assert_eq!(format_score_delta(d_neg_zero), None);
+
+        // Tag present only on reference with positive score -> Better on candidate
+        let d_ref_only = reference.delta_for_tag(ConfiguredObjectiveTag::CrossPeriod, &alt);
+        assert_eq!(d_ref_only.direction, DeltaDirection::Better);
+        assert!((d_ref_only.delta - (-125.5)).abs() < 1e-9);
+        assert_eq!(
+            format_score_delta(d_ref_only),
+            Some("\u{2212}125,5".to_string())
+        );
+
+        // Defensive guards in format_score_delta (non-finite, tiny <= 1e-9, -0.0)
+        for bad in [
+            ScoreBreakdownDelta {
+                delta: f64::NAN,
+                direction: DeltaDirection::Worse,
+            },
+            ScoreBreakdownDelta {
+                delta: f64::INFINITY,
+                direction: DeltaDirection::Worse,
+            },
+            ScoreBreakdownDelta {
+                delta: f64::NEG_INFINITY,
+                direction: DeltaDirection::Better,
+            },
+            ScoreBreakdownDelta {
+                delta: -0.0,
+                direction: DeltaDirection::Better,
+            },
+            ScoreBreakdownDelta {
+                delta: -5e-10,
+                direction: DeltaDirection::Better,
+            },
+        ] {
+            assert_eq!(format_score_delta(bad), None);
+        }
     }
 }

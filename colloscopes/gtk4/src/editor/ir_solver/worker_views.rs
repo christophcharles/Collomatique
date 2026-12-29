@@ -68,6 +68,22 @@ pub(crate) fn ensure_solver_tabs_css() {
                     min-height: 0;\n\
                     padding-top: 0;\n\
                     padding-bottom: 0;\n\
+                }\n\
+                list.pareto-candidates-list {\n\
+                    background-color: transparent;\n\
+                }\n\
+                list.pareto-candidates-list row {\n\
+                    border-radius: 6px;\n\
+                    margin: 1px 2px;\n\
+                    transition: box-shadow 120ms ease, background-color 120ms ease;\n\
+                }\n\
+                list.pareto-candidates-list row:selected {\n\
+                    box-shadow: inset 3px 0 0 0 @accent_bg_color;\n\
+                    background-color: alpha(@accent_bg_color, 0.12);\n\
+                    color: inherit;\n\
+                }\n\
+                list.pareto-candidates-list row:selected:hover {\n\
+                    background-color: alpha(@accent_bg_color, 0.16);\n\
                 }",
             );
             gtk::style_context_add_provider_for_display(

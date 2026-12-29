@@ -3,7 +3,7 @@
 //! [`ColloscopeMinimap`], per-worker detail tabs, and permanently integrated exact-solver
 //! console (Plans 6–6b).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,19 +17,23 @@ use gtk::prelude::{
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    CompiledEvaluator, CooperativeEvent, EngineMode, EngineSlotPlan, ExactPhase, ExactTelemetry,
-    SolveConfig, decode_ir_solution, solve_configured_ir_cooperative_with_telemetry,
+    CompiledEvaluator, ConfiguredConstraintDesc, ConfiguredIrModel, ConfiguredObjectiveTag,
+    CooperativeEvent, EngineMode, EngineSlotPlan, EvalScratch, ExactPhase, ExactTelemetry,
+    ParetoArchive, ParetoRole, SolveConfig, Var, decode_ir_solution, label_pareto_archive,
+    solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverStats,
     VisualSnapshot,
 };
 use collomatique_model_ir::IrStats;
-use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
+use collomatique_state_colloscopes::{GroupListId, InnerData, StudentId};
 
-use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
+use crate::editor::ir_solver::candidates::{
+    CandidateOrigin, CandidateSolution, CandidateStore, PreparedCandidate,
+};
 use crate::editor::ir_solver::convergence_chart::{
     ConvergenceChart, ConvergenceSeries, ScaleMode, format_time_label,
 };
@@ -37,7 +41,10 @@ use crate::editor::ir_solver::exact_console::ConsoleRingBuffer;
 use crate::editor::ir_solver::minimap::{
     ColloscopeMinimap, MinimapFrame, MinimapLayout, extract_root_fixed_mask,
 };
-use crate::editor::ir_solver::score_breakdown::{ScoreBreakdown, compute_score_breakdown};
+use crate::editor::ir_solver::pareto_list::{ParetoCandidatesCard, format_signed_objective_delta};
+use crate::editor::ir_solver::score_breakdown::{
+    DeltaDirection, ScoreBreakdown, compute_score_breakdown, format_score_delta,
+};
 use crate::editor::ir_solver::worker_views::{
     DASHBOARD_TAB, DashboardCardWidgets, EXACT_TAB, ExactWorkerUi, HeuristicWorkerState,
     HeuristicWorkerUi, ensure_solver_tabs_css, format_count, format_dashboard_card_subtitle,
@@ -86,13 +93,91 @@ pub(crate) enum WorkerMsg {
         origin: CandidateOrigin,
         found_at_ms: u64,
     },
+    ParetoArchive {
+        candidates: Vec<PreparedCandidate>,
+        front_size: usize,
+        active_axes: Vec<bool>,
+    },
     ExactStatus(Box<ExactTelemetry>),
     ExactLogBatch(Vec<String>),
     Finished {
         outcome: Box<SolveOutcome>,
         final_snapshots: Vec<VisualSnapshot>,
+        final_pareto: Option<(Vec<PreparedCandidate>, usize, Vec<bool>)>,
     },
     Failed(String),
+}
+
+/// Decode and label a [`ParetoArchive`] off the UI thread, reusing cached `(Colloscope,
+/// ScoreBreakdown)` pairs by [`collomatique_ir_solver::ParetoSolution::id`] and pruning
+/// stale cache entries to the current archive's IDs (`<= 8`).
+fn prepare_pareto_archive(
+    archive: &ParetoArchive,
+    params: &Parameters,
+    ir: &ConfiguredIrModel,
+    fixed_group_lists: &BTreeMap<GroupListId, BTreeMap<StudentId, u32>>,
+    breakdown_evaluator: &CompiledEvaluator<Var, ConfiguredConstraintDesc, ConfiguredObjectiveTag>,
+    breakdown_scratch: &mut EvalScratch,
+    decode_cache: &mut HashMap<u64, Arc<(Colloscope, ScoreBreakdown)>>,
+) -> Option<(Vec<PreparedCandidate>, usize, Vec<bool>)> {
+    if archive.solutions.is_empty() {
+        decode_cache.clear();
+        return None;
+    }
+
+    let labels = label_pareto_archive(archive);
+    let mut prepared = Vec::with_capacity(archive.solutions.len());
+
+    for (sol, label) in archive.solutions.iter().zip(labels) {
+        let decoded_entry = if let Some(cached) = decode_cache.get(&sol.id) {
+            Arc::clone(cached)
+        } else {
+            let Some(decoded) = decode_ir_solution(params, ir, fixed_group_lists, &sol.base_values)
+            else {
+                continue;
+            };
+            let breakdown = compute_score_breakdown(
+                breakdown_evaluator,
+                &sol.base_values,
+                sol.objective,
+                breakdown_scratch,
+            );
+            let entry = Arc::new((decoded, breakdown));
+            decode_cache.insert(sol.id, Arc::clone(&entry));
+            entry
+        };
+
+        let inc_solution = IncumbentSolution {
+            base_values: sol.base_values.clone(),
+            objective: sol.objective,
+            stats: SolverStats {
+                best_objective: Some(sol.objective),
+                elapsed_ms: sol.found_at_ms,
+                ..SolverStats::default()
+            },
+            source: sol.source,
+        };
+
+        prepared.push(PreparedCandidate {
+            pareto_id: sol.id,
+            role: sol.role.clone(),
+            label,
+            solution: inc_solution,
+            colloscope: decoded_entry.0.clone(),
+            breakdown: decoded_entry.1.clone(),
+            axis_scores: sol.axis_scores.clone(),
+            found_at_ms: sol.found_at_ms,
+            origin: CandidateOrigin::from_incumbent_source(sol.source),
+        });
+    }
+
+    decode_cache.retain(|id, _| archive.solutions.iter().any(|sol| sol.id == *id));
+
+    if prepared.is_empty() {
+        None
+    } else {
+        Some((prepared, archive.front_size, archive.active_axes.clone()))
+    }
 }
 
 /// Execute IR construction, minimap layout precomputation, per-incumbent score
@@ -147,6 +232,7 @@ pub(crate) fn run_worker(
 
     let breakdown_evaluator = CompiledEvaluator::from_model(&ir);
     let mut breakdown_scratch = breakdown_evaluator.new_scratch();
+    let mut pareto_decode_cache: HashMap<u64, Arc<(Colloscope, ScoreBreakdown)>> = HashMap::new();
 
     let coop_cfg = options.to_cooperative_config(fallback_seed);
     let mut last_worker_snapshots: BTreeMap<Option<usize>, VisualSnapshot> = BTreeMap::new();
@@ -200,7 +286,24 @@ pub(crate) fn run_worker(
                     }
                 }
             }
-            CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(_)) => {}
+            CooperativeEvent::Solver(IrSolverEvent::ParetoArchive(archive)) => {
+                if let Some((candidates, front_size, active_axes)) = prepare_pareto_archive(
+                    &archive,
+                    &params,
+                    &ir,
+                    &fixed_group_lists,
+                    &breakdown_evaluator,
+                    &mut breakdown_scratch,
+                    &mut pareto_decode_cache,
+                ) {
+                    // Drop silently on backpressure; final archive is guaranteed via `Finished`.
+                    let _ = tx.try_send(WorkerMsg::ParetoArchive {
+                        candidates,
+                        front_size,
+                        active_axes,
+                    });
+                }
+            }
             CooperativeEvent::Solver(IrSolverEvent::Finished(outcome)) => {
                 if decode_error.is_none() {
                     sent_finished = true;
@@ -208,9 +311,19 @@ pub(crate) fn run_worker(
                         std::mem::take(&mut last_worker_snapshots)
                             .into_values()
                             .collect();
+                    let final_pareto = prepare_pareto_archive(
+                        &outcome.pareto_archive,
+                        &params,
+                        &ir,
+                        &fixed_group_lists,
+                        &breakdown_evaluator,
+                        &mut breakdown_scratch,
+                        &mut pareto_decode_cache,
+                    );
                     let _ = tx.blocking_send(WorkerMsg::Finished {
                         outcome: Box::new(outcome),
                         final_snapshots,
+                        final_pareto,
                     });
                 }
             }
@@ -246,9 +359,19 @@ pub(crate) fn run_worker(
         && !sent_finished
     {
         let final_snapshots: Vec<VisualSnapshot> = last_worker_snapshots.into_values().collect();
+        let final_pareto = prepare_pareto_archive(
+            &outcome.pareto_archive,
+            &params,
+            &ir,
+            &fixed_group_lists,
+            &breakdown_evaluator,
+            &mut breakdown_scratch,
+            &mut pareto_decode_cache,
+        );
         let _ = tx.blocking_send(WorkerMsg::Finished {
             outcome: Box::new(outcome),
             final_snapshots,
+            final_pareto,
         });
     }
 }
@@ -367,14 +490,22 @@ fn format_solutions_kpi(solutions_found: u64, incumbent_count: u64) -> String {
     }
 }
 
-fn format_candidate_header(selected: Option<&CandidateSolution>, phase: &DialogPhase) -> String {
+fn format_candidate_header(
+    selected: Option<&CandidateSolution>,
+    global_best: Option<&CandidateSolution>,
+    phase: &DialogPhase,
+) -> String {
     if let Some(cand) = selected {
-        format!(
-            "{} · {} · {}",
-            cand.label,
-            format_objective(Some(cand.objective())),
-            cand.origin.short_label()
-        )
+        let score_str = format_objective(Some(cand.objective()));
+        let origin_str = cand.origin.short_label();
+        if !matches!(cand.role, ParetoRole::GlobalBest)
+            && let Some(best) = global_best
+            && let Some(delta_str) =
+                format_signed_objective_delta(cand.objective() - best.objective())
+        {
+            return format!("{} · {score_str} ({delta_str}) · {origin_str}", cand.label);
+        }
+        format!("{} · {score_str} · {origin_str}", cand.label)
     } else {
         match phase {
             DialogPhase::BuildingIr => "Construction du modèle IR…".to_string(),
@@ -387,6 +518,52 @@ fn format_candidate_header(selected: Option<&CandidateSolution>, phase: &DialogP
             DialogPhase::Running => "Recherche de la première solution…".to_string(),
         }
     }
+}
+
+fn format_import_button_label(is_running: bool, inspecting_alternative: bool) -> &'static str {
+    match (is_running, inspecting_alternative) {
+        (true, false) => "Importer la solution",
+        (false, false) => "Accepter la solution",
+        (true, true) => "Importer l'alternative",
+        (false, true) => "Accepter l'alternative",
+    }
+}
+
+fn format_import_button_tooltip(
+    selected: Option<&CandidateSolution>,
+    is_running: bool,
+    import_redundant: bool,
+) -> String {
+    if import_redundant && selected.is_some() {
+        return "Le document contient déjà cette solution".to_string();
+    }
+    if let Some(cand) = selected {
+        let score_str = format_objective(Some(cand.objective()));
+        if is_running {
+            format!(
+                "Importer « {} » ({score_str}) dans le document ; la résolution continue",
+                cand.label
+            )
+        } else {
+            format!(
+                "Importer « {} » ({score_str}) et fermer la fenêtre",
+                cand.label
+            )
+        }
+    } else if is_running {
+        "Importer la solution sélectionnée dans le document ; la résolution continue".to_string()
+    } else {
+        "Importer la solution sélectionnée et fermer la fenêtre".to_string()
+    }
+}
+
+/// Global best scalar objective anchored strictly on Slot `0` (`global_best()`), never on
+/// an inspected alternative, so global KPIs and dual gap stay exact.
+fn compute_best_objective(candidates: &CandidateStore, latest_stats: &SolverStats) -> Option<f64> {
+    candidates
+        .global_best()
+        .map(CandidateSolution::objective)
+        .or(latest_stats.best_objective)
 }
 
 fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> String {
@@ -468,6 +645,7 @@ pub struct Dialog {
     breakdown_grid: gtk::Grid,
     minimap: ColloscopeMinimap,
     chart: ConvergenceChart,
+    pareto_card: ParetoCandidatesCard,
 
     // Solver & telemetry state.
     cancel: Option<CancelToken>,
@@ -517,6 +695,7 @@ pub enum DialogInput {
     ImportOutcome(Result<(), String>),
     SetImportRedundant(bool),
     SetScaleMode(ScaleMode),
+    SelectCandidate(usize),
     SelectTab(String),
     ActiveTabChanged(String),
     Close,
@@ -548,15 +727,16 @@ impl Dialog {
         matches!(self.phase, DialogPhase::BuildingIr | DialogPhase::Running)
     }
 
+    fn is_optimal(&self) -> bool {
+        matches!(self.phase, DialogPhase::Finished(SolveStatus::Optimal))
+    }
+
     fn has_solution(&self) -> bool {
         self.candidates.selected().is_some()
     }
 
     fn best_objective(&self) -> Option<f64> {
-        self.candidates
-            .selected()
-            .map(CandidateSolution::objective)
-            .or(self.latest_stats.best_objective)
+        compute_best_objective(&self.candidates, &self.latest_stats)
     }
 
     fn effective_dual_bound(&self) -> Option<f64> {
@@ -609,6 +789,10 @@ impl Dialog {
 
     fn show_convergence_chart(&self) -> bool {
         should_show_convergence_chart(self.stop_mode, self.slot_plan)
+    }
+
+    fn show_pareto_list(&self) -> bool {
+        self.show_convergence_chart() && self.candidates.len() > 1
     }
 
     fn sync_breakdown_placement(&self) {
@@ -667,7 +851,26 @@ impl Dialog {
     }
 
     fn candidate_header(&self) -> String {
-        format_candidate_header(self.candidates.selected(), &self.phase)
+        format_candidate_header(
+            self.candidates.selected(),
+            self.candidates.global_best(),
+            &self.phase,
+        )
+    }
+
+    fn import_button_label(&self) -> &'static str {
+        format_import_button_label(
+            self.is_running(),
+            self.candidates.is_inspecting_alternative(),
+        )
+    }
+
+    fn import_button_tooltip(&self) -> String {
+        format_import_button_tooltip(
+            self.candidates.selected(),
+            self.is_running(),
+            self.import_redundant,
+        )
     }
 
     fn failure_message(&self) -> &str {
@@ -723,6 +926,20 @@ impl Dialog {
             self.breakdown_grid.remove(&child);
         }
 
+        let comparison_ref = if self.candidates.is_inspecting_alternative() {
+            self.candidates.global_best()
+        } else {
+            None
+        };
+        if comparison_ref.is_some() {
+            self.breakdown_inner_title
+                .set_label("Décomposition du score · écart vs Meilleure globale");
+        } else {
+            self.breakdown_inner_title
+                .set_label("Décomposition du score par famille");
+        }
+        let col_span = if comparison_ref.is_some() { 3 } else { 2 };
+
         let Some(cand) = self.candidates.selected() else {
             let msg = if self.is_running() {
                 "En attente de la première solution…"
@@ -733,7 +950,7 @@ impl Dialog {
             placeholder.add_css_class("caption");
             placeholder.add_css_class("dimmed");
             placeholder.set_halign(gtk::Align::Start);
-            self.breakdown_grid.attach(&placeholder, 0, 0, 2, 1);
+            self.breakdown_grid.attach(&placeholder, 0, 0, col_span, 1);
             return;
         };
 
@@ -742,7 +959,7 @@ impl Dialog {
             placeholder.add_css_class("caption");
             placeholder.add_css_class("dimmed");
             placeholder.set_halign(gtk::Align::Start);
-            self.breakdown_grid.attach(&placeholder, 0, 0, 2, 1);
+            self.breakdown_grid.attach(&placeholder, 0, 0, col_span, 1);
             return;
         }
 
@@ -773,6 +990,25 @@ impl Dialog {
             self.breakdown_grid.attach(&name_label, 0, row as i32, 1, 1);
             self.breakdown_grid
                 .attach(&score_label, 1, row as i32, 1, 1);
+
+            if let Some(best) = comparison_ref {
+                let item_delta = cand.breakdown.delta_for_tag(item.tag, &best.breakdown);
+                if let Some(delta_text) = format_score_delta(item_delta) {
+                    let delta_label = gtk::Label::new(Some(&delta_text));
+                    delta_label.add_css_class("caption");
+                    delta_label.add_css_class("numeric");
+                    match item_delta.direction {
+                        DeltaDirection::Better => delta_label.add_css_class("success"),
+                        DeltaDirection::Worse => delta_label.add_css_class("warning"),
+                        DeltaDirection::Equal => {}
+                    }
+                    delta_label.set_halign(gtk::Align::End);
+                    delta_label.set_xalign(1.0);
+                    delta_label.set_use_markup(false);
+                    self.breakdown_grid
+                        .attach(&delta_label, 2, row as i32, 1, 1);
+                }
+            }
         }
     }
 
@@ -1024,21 +1260,11 @@ impl Component for Dialog {
                     pack_end = &gtk::Button {
                         add_css_class: "suggested-action",
                         #[watch]
-                        set_label: if model.is_running() {
-                            "Importer la solution"
-                        } else {
-                            "Accepter la solution"
-                        },
+                        set_label: model.import_button_label(),
                         #[watch]
                         set_sensitive: model.has_solution() && !model.import_redundant,
                         #[watch]
-                        set_tooltip: if model.import_redundant && model.has_solution() {
-                            "Le document contient déjà cette solution"
-                        } else if model.is_running() {
-                            "Importer la solution sélectionnée dans le document ; la résolution continue"
-                        } else {
-                            "Importer la solution sélectionnée et fermer la fenêtre"
-                        },
+                        set_tooltip: &model.import_button_tooltip(),
                         connect_clicked => DialogInput::ImportRequest,
                     },
                 },
@@ -1411,6 +1637,16 @@ impl Component for Dialog {
                         #[watch]
                         set_label: &model.candidate_header(),
                     },
+
+                    gtk::Label {
+                        add_css_class: "caption",
+                        add_css_class: "accent",
+                        set_halign: gtk::Align::End,
+                        set_valign: gtk::Align::Center,
+                        set_label: "Alternative",
+                        #[watch]
+                        set_visible: model.candidates.is_inspecting_alternative(),
+                    },
                 },
 
                 gtk::Box {
@@ -1487,6 +1723,12 @@ impl Component for Dialog {
 
                     #[local_ref]
                     chart_widget -> ConvergenceChart {},
+                },
+
+                #[local_ref]
+                pareto_card_widget -> gtk::Box {
+                    #[watch]
+                    set_visible: model.show_pareto_list(),
                 },
             },
 
@@ -1577,6 +1819,10 @@ impl Component for Dialog {
 
         let minimap = ColloscopeMinimap::new();
         let chart = ConvergenceChart::new();
+        let pareto_sender = sender.input_sender().clone();
+        let pareto_card = ParetoCandidatesCard::new(move |idx| {
+            pareto_sender.emit(DialogInput::SelectCandidate(idx));
+        });
         let default_opts = IrSolveOptions::default();
         let default_coop = default_opts.to_cooperative_config(0);
         let default_mode = default_coop.engine_mode;
@@ -1607,6 +1853,7 @@ impl Component for Dialog {
             breakdown_grid,
             minimap,
             chart,
+            pareto_card,
             cancel: None,
             layout: None,
             ir_stats: None,
@@ -1634,6 +1881,7 @@ impl Component for Dialog {
         let left_breakdown_slot_widget = &model.left_breakdown_slot;
         let right_breakdown_slot_widget = &model.right_breakdown_slot;
         let chart_widget = &model.chart;
+        let pareto_card_widget = &model.pareto_card.root;
         let cards_strip_widget = &model.cards_strip_box;
         let widgets = view_output!();
 
@@ -1708,6 +1956,7 @@ impl Component for Dialog {
                 self.fallback_snapshot = None;
                 self.latest_stats = SolverStats::default();
                 self.candidates.clear();
+                self.pareto_card.clear();
                 self.incumbent_count = 0;
                 self.first_solution_ms = None;
                 self.minimap.clear();
@@ -1847,6 +2096,24 @@ impl Component for Dialog {
                     self.scale_mode = mode;
                     self.chart.set_scale_mode(mode);
                     self.dashboard_card.chart.set_scale_mode(mode);
+                }
+            }
+            DialogInput::SelectCandidate(idx) => {
+                // Mandatory guard: never emit `NewIncumbent` after `Closed`.
+                if self.hidden {
+                    return;
+                }
+                if idx == self.candidates.selected_index() {
+                    return;
+                }
+                if self.candidates.select(idx) {
+                    self.refresh_dashboard_minimap();
+                    self.refresh_breakdown_grid();
+                    if let Some(selected) = self.candidates.selected() {
+                        sender
+                            .output(DialogOutput::NewIncumbent(selected.colloscope.clone()))
+                            .unwrap();
+                    }
                 }
             }
             DialogInput::SelectTab(name) => {
@@ -2024,6 +2291,7 @@ impl Component for Dialog {
                             found_at_ms,
                             origin,
                         );
+                        self.pareto_card.sync(&self.candidates, self.is_optimal());
 
                         self.update_charts(|series| {
                             series.push_primal(found_at_ms, objective);
@@ -2040,9 +2308,34 @@ impl Component for Dialog {
                             self.refresh_exact_tab();
                         }
 
-                        sender
-                            .output(DialogOutput::NewIncumbent(colloscope))
-                            .unwrap();
+                        if !self.candidates.is_inspecting_alternative() {
+                            sender
+                                .output(DialogOutput::NewIncumbent(colloscope))
+                                .unwrap();
+                        }
+                    }
+                    WorkerMsg::ParetoArchive {
+                        candidates,
+                        front_size,
+                        active_axes,
+                    } => {
+                        let selection_changed = self.candidates.replace_from_pareto(
+                            candidates,
+                            front_size,
+                            active_axes,
+                        );
+                        self.pareto_card.sync(&self.candidates, self.is_optimal());
+                        self.refresh_dashboard_minimap();
+                        self.refresh_breakdown_grid();
+                        self.refresh_dashboard_card_subtitle();
+                        if selection_changed
+                            && !self.hidden
+                            && let Some(selected) = self.candidates.selected()
+                        {
+                            sender
+                                .output(DialogOutput::NewIncumbent(selected.colloscope.clone()))
+                                .unwrap();
+                        }
                     }
                     WorkerMsg::ExactStatus(telemetry) => {
                         let telemetry = *telemetry;
@@ -2082,6 +2375,7 @@ impl Component for Dialog {
                     WorkerMsg::Finished {
                         outcome,
                         final_snapshots,
+                        final_pareto,
                     } => {
                         let outcome = *outcome;
                         let status = outcome.status;
@@ -2091,6 +2385,16 @@ impl Component for Dialog {
                             self.first_solution_ms.get_or_insert(t1);
                         }
                         self.latest_stats = outcome.stats;
+
+                        let selection_changed = if let Some((candidates, front_size, active_axes)) =
+                            final_pareto
+                        {
+                            self.candidates
+                                .replace_from_pareto(candidates, front_size, active_axes)
+                        } else {
+                            false
+                        };
+                        self.pareto_card.sync(&self.candidates, self.is_optimal());
 
                         for snap in final_snapshots {
                             if self.root_fixed_mask.is_none() {
@@ -2126,6 +2430,15 @@ impl Component for Dialog {
 
                         self.refresh_breakdown_grid();
                         self.refresh_active_tab();
+
+                        if selection_changed
+                            && !self.hidden
+                            && let Some(selected) = self.candidates.selected()
+                        {
+                            sender
+                                .output(DialogOutput::NewIncumbent(selected.colloscope.clone()))
+                                .unwrap();
+                        }
                     }
                     WorkerMsg::Failed(err) => {
                         self.phase = DialogPhase::Failed(err);
@@ -2529,11 +2842,11 @@ mod tests {
         );
         let selected = store.selected().unwrap();
         assert_eq!(
-            format_candidate_header(Some(selected), &DialogPhase::Running),
+            format_candidate_header(Some(selected), store.global_best(), &DialogPhase::Running),
             "Meilleure solution · 123,0 · HiGHS"
         );
         assert_eq!(
-            format_candidate_header(None, &DialogPhase::Finished(SolveStatus::Infeasible)),
+            format_candidate_header(None, None, &DialogPhase::Finished(SolveStatus::Infeasible)),
             "Aucune solution possible (modèle infaisable)"
         );
 
@@ -2652,14 +2965,22 @@ mod tests {
                         origin,
                     );
                 }
+                WorkerMsg::ParetoArchive { .. } => {
+                    panic!("FirstSolution must emit zero WorkerMsg::ParetoArchive");
+                }
                 WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {
                     exact_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
                     final_snapshots,
+                    final_pareto,
                 } => {
                     assert!(layout_opt.is_some(), "Finished must follow Ready");
+                    assert!(
+                        final_pareto.is_none(),
+                        "FirstSolution Finished must leave final_pareto = None"
+                    );
                     for snap in &final_snapshots {
                         assert_eq!(snap.worker_id, Some(0));
                         assert!(
@@ -2864,6 +3185,15 @@ mod tests {
                         origin,
                     );
                 }
+                WorkerMsg::ParetoArchive {
+                    candidates,
+                    front_size,
+                    active_axes,
+                } => {
+                    assert!(layout_opt.is_some(), "ParetoArchive must follow Ready");
+                    assert!(!candidates.is_empty());
+                    store.replace_from_pareto(candidates, front_size, active_axes);
+                }
                 WorkerMsg::ExactStatus(_) => {
                     exact_status_events += 1;
                 }
@@ -2874,8 +3204,12 @@ mod tests {
                 WorkerMsg::Finished {
                     outcome,
                     final_snapshots,
+                    final_pareto,
                 } => {
                     assert!(layout_opt.is_some(), "Finished must follow Ready");
+                    if let Some((candidates, front_size, active_axes)) = final_pareto {
+                        store.replace_from_pareto(candidates, front_size, active_axes);
+                    }
                     for snap in &final_snapshots {
                         let wid = snap
                             .worker_id
@@ -2937,10 +3271,15 @@ mod tests {
         let last_inc = *incumbent_objs.last().unwrap();
         assert!((last_inc - best.objective).abs() < 1e-9);
 
+        let global_best = store
+            .global_best()
+            .expect("CandidateStore must hold global best");
         let selected = store
             .selected()
-            .expect("CandidateStore must hold global best");
-        assert_eq!(store.len(), 1);
+            .expect("CandidateStore must hold selected candidate");
+        assert!(!store.is_empty());
+        assert!((global_best.objective() - best.objective).abs() < 1e-9);
+        assert!((global_best.breakdown.items_sum() - best.objective).abs() < 1e-6);
         assert!((selected.objective() - best.objective).abs() < 1e-9);
         assert!((selected.breakdown.items_sum() - best.objective).abs() < 1e-6);
 
@@ -3146,7 +3485,7 @@ mod tests {
         assert!(series.is_empty());
         assert_eq!(format_first_solution_kpi(first_solution_ms), "-");
         assert_eq!(
-            format_candidate_header(store.selected(), &phase),
+            format_candidate_header(store.selected(), store.global_best(), &phase),
             "Recherche de la première solution…"
         );
 
@@ -3188,7 +3527,7 @@ mod tests {
         assert_eq!(series.first_solution_ms, Some(200));
         assert_eq!(format_first_solution_kpi(first_solution_ms), "0,2 s");
         assert_eq!(
-            format_candidate_header(store.selected(), &phase),
+            format_candidate_header(store.selected(), store.global_best(), &phase),
             "Meilleure solution · 35\u{202f}000,0 · Heuristique 2"
         );
         let post_inc1_frame = select_dashboard_minimap_frame(
@@ -3403,7 +3742,7 @@ mod tests {
         assert_eq!(running_exact.exact_solutions, "1 reçue / 1 retenue");
         assert_eq!(running_exact.dual_bound, "3\u{202f}650,0");
         assert_eq!(
-            format_candidate_header(store.selected(), &phase),
+            format_candidate_header(store.selected(), store.global_best(), &phase),
             "Meilleure solution · 3\u{202f}700,0 · HiGHS"
         );
 
@@ -3562,14 +3901,22 @@ mod tests {
                     assert!(matches!(origin, CandidateOrigin::HeuristicWorker(0 | 1)));
                     decoded_incumbents += 1;
                 }
+                WorkerMsg::ParetoArchive { .. } => {
+                    panic!("FirstSolution portfolio must emit zero WorkerMsg::ParetoArchive");
+                }
                 WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {
                     exact_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
                     final_snapshots,
+                    final_pareto,
                 } => {
                     assert!(saw_ready, "Finished must follow Ready");
+                    assert!(
+                        final_pareto.is_none(),
+                        "FirstSolution portfolio Finished must leave final_pareto = None"
+                    );
                     finished = Some((*outcome, final_snapshots));
                 }
                 WorkerMsg::Failed(err) => {
@@ -3653,7 +4000,9 @@ mod tests {
                         cancelled = true;
                     }
                 }
-                WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {}
+                WorkerMsg::ParetoArchive { .. }
+                | WorkerMsg::ExactStatus(_)
+                | WorkerMsg::ExactLogBatch(_) => {}
                 WorkerMsg::Finished { outcome, .. } => {
                     saw_finished = true;
                     assert_eq!(outcome.status, SolveStatus::Stopped);
@@ -3733,6 +4082,9 @@ mod tests {
                         found_at_ms,
                         origin,
                     );
+                }
+                WorkerMsg::ParetoArchive { .. } => {
+                    assert!(saw_ready, "ParetoArchive must follow Ready");
                 }
                 WorkerMsg::ExactStatus(telemetry) => {
                     exact_phases.push(telemetry.phase);
@@ -3876,5 +4228,153 @@ mod tests {
             simple.stop_mode,
             simple.resolve_slots(8)
         ));
+    }
+
+    #[test]
+    fn pareto_header_import_button_and_best_objective_anchor_on_global_best() {
+        let mut store = CandidateStore::new();
+        let active = vec![true, true, false, false];
+        let stats_stale = SolverStats {
+            best_objective: Some(40_000.0),
+            ..SolverStats::default()
+        };
+
+        // Before any candidate: falls back to latest_stats.best_objective.
+        assert_eq!(compute_best_objective(&store, &stats_stale), Some(40_000.0));
+        assert_eq!(
+            format_import_button_label(true, false),
+            "Importer la solution"
+        );
+        assert_eq!(
+            format_import_button_label(false, false),
+            "Accepter la solution"
+        );
+        assert_eq!(
+            format_import_button_label(true, true),
+            "Importer l'alternative"
+        );
+        assert_eq!(
+            format_import_button_label(false, true),
+            "Accepter l'alternative"
+        );
+        assert_eq!(
+            format_import_button_tooltip(None, true, false),
+            "Importer la solution sélectionnée dans le document ; la résolution continue"
+        );
+        assert_eq!(
+            format_import_button_tooltip(None, false, false),
+            "Importer la solution sélectionnée et fermer la fenêtre"
+        );
+
+        let make_prep = |pareto_id: u64,
+                         role: ParetoRole,
+                         label: &str,
+                         objective: f64,
+                         source: IncumbentSource| PreparedCandidate {
+            pareto_id,
+            role,
+            label: label.to_string(),
+            solution: IncumbentSolution {
+                base_values: vec![pareto_id as i64],
+                objective,
+                stats: SolverStats {
+                    best_objective: Some(objective),
+                    ..SolverStats::default()
+                },
+                source,
+            },
+            colloscope: Colloscope::default(),
+            breakdown: ScoreBreakdown {
+                total: objective,
+                items: Vec::new(),
+            },
+            axis_scores: vec![objective * 0.5, objective * 0.5, 0.0, 0.0],
+            found_at_ms: pareto_id * 100,
+            origin: CandidateOrigin::from_incumbent_source(source),
+        };
+
+        store.replace_from_pareto(
+            vec![
+                make_prep(
+                    1,
+                    ParetoRole::GlobalBest,
+                    "Meilleure globale",
+                    32_920.0,
+                    IncumbentSource::ExternalExact,
+                ),
+                make_prep(
+                    2,
+                    ParetoRole::AxisChampion { axes: vec![1] },
+                    "Meilleures rotations",
+                    34_120.0,
+                    IncumbentSource::HeuristicWorker(1),
+                ),
+                make_prep(
+                    3,
+                    ParetoRole::Compromise,
+                    "Équilibrée",
+                    32_920.0 + 5e-10,
+                    IncumbentSource::HeuristicWorker(0),
+                ),
+                make_prep(
+                    4,
+                    ParetoRole::Compromise,
+                    "Compromis",
+                    32_800.0,
+                    IncumbentSource::HeuristicWorker(0),
+                ),
+            ],
+            9,
+            active,
+        );
+
+        // Slot 0 selected -> no delta in header, global best objective = 32 920,0.
+        assert_eq!(
+            format_candidate_header(store.selected(), store.global_best(), &DialogPhase::Running),
+            "Meilleure globale · 32\u{202f}920,0 · HiGHS"
+        );
+        assert_eq!(compute_best_objective(&store, &stats_stale), Some(32_920.0));
+        assert_eq!(
+            format_import_button_tooltip(store.selected(), true, false),
+            "Importer « Meilleure globale » (32\u{202f}920,0) dans le document ; la résolution continue"
+        );
+
+        // Inspect alternative index 1 (+1 200,0): best_objective MUST stay anchored on Slot 0 (32 920,0)!
+        assert!(store.select(1));
+        assert!(store.is_inspecting_alternative());
+        assert_eq!(compute_best_objective(&store, &stats_stale), Some(32_920.0));
+        assert_eq!(
+            format_candidate_header(store.selected(), store.global_best(), &DialogPhase::Running),
+            "Meilleures rotations · 34\u{202f}120,0 (+1\u{202f}200,0) · Heuristique 2"
+        );
+        assert_eq!(
+            format_import_button_tooltip(store.selected(), true, false),
+            "Importer « Meilleures rotations » (34\u{202f}120,0) dans le document ; la résolution continue"
+        );
+        assert_eq!(
+            format_import_button_tooltip(store.selected(), false, false),
+            "Importer « Meilleures rotations » (34\u{202f}120,0) et fermer la fenêtre"
+        );
+        assert_eq!(
+            format_import_button_tooltip(store.selected(), true, true),
+            "Le document contient déjà cette solution"
+        );
+
+        // Inspect tied alternative index 2 (|diff| <= 1e-9): delta omitted.
+        assert!(store.select(2));
+        assert_eq!(
+            format_candidate_header(store.selected(), store.global_best(), &DialogPhase::Running),
+            "Équilibrée · 32\u{202f}920,0 · Heuristique 1"
+        );
+
+        // Inspect lower alternative index 3: Unicode minus, never "+-0,0".
+        assert!(store.select(3));
+        let lower_hdr =
+            format_candidate_header(store.selected(), store.global_best(), &DialogPhase::Running);
+        assert_eq!(
+            lower_hdr,
+            "Compromis · 32\u{202f}800,0 (\u{2212}120,0) · Heuristique 1"
+        );
+        assert!(!lower_hdr.contains("+-"));
     }
 }

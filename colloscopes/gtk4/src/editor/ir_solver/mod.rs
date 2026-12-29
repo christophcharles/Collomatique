@@ -6,6 +6,7 @@ pub mod convergence_chart;
 pub mod dialog;
 pub mod exact_console;
 pub mod minimap;
+pub mod pareto_list;
 pub mod score_breakdown;
 pub mod solver_config_dialog;
 pub mod worker_views;
