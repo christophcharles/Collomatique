@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 7b : retrait complet de CoinCBC, de `generic/collo-cbc` et de la moitié ILP de `rpc*`/`subprocesses`, bascule par défaut de `generic/ilp` sur `collo_highs`, et mise à jour des chaînes Nix, Flatpak, Windows et CI).*
+*Date : 29 décembre 2026 — État de référence : branche `solver_revamp` (fusion de `new_solver` post-Plan 7b : retrait complet de CoinCBC, de `generic/collo-cbc` et de la moitié ILP de `rpc*`/`subprocesses`, bascule par défaut de `generic/ilp` sur `collo_highs`, et mise à jour des chaînes Nix, Flatpak, Windows et CI).*
 
 ### État d'avancement global
 
@@ -19,7 +19,7 @@
 | **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | ✅ Terminé |
 | **Plan 7a** — Bascule complète & nettoyage du moteur hérité (GTK4, Python, `ui-text`, suppression `generic/strategies`, `SolveConfig::build_model`, `incremental.rs`, `lower_to_modeler_model`, `RunStrategy`, rupture définitive avec `collomatique-ilp-modeler`) | `docs/plans/plan7a_solver_cutover_cleanup.md` | ✅ Terminé |
 | **Plan 7b** — Retrait complet de CoinCBC & adaptation des chaînes de build/packaging (`ColloHighsSolver` par défaut dans `generic/ilp`, retrait `collo-cbc`/`coin_cbc`/`good_lp`/`cbc_worker`, moitié ILP `SolveIlp`/`SolverSubprocess` de `rpc*`/`subprocesses` — en conservant le transport `Worker`/`--rpc-engine` pour REPL/scripts Python hébergés —, Nix, Flatpak, Windows/CI) | `docs/plans/plan7b_remove_coincbc_and_packaging.md` | ✅ Terminé |
-| **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
+| **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | `docs/plans/plan8_pareto_archive.md` | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées au fil des Plans 2 à 7b), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
 
@@ -632,6 +632,8 @@ cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real
 ---
 
 ### Plan 8 — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) — 📋 Planifié
+
+*Plan détaillé : `docs/plans/plan8_pareto_archive.md`.*
 
 **Objectif** : tirer parti des milliers de solutions valides explorées pendant la recherche pour proposer à l'utilisateur non pas uniquement la meilleure solution sur un score scalaire unique, mais un petit éventail de compromis pertinents (ex. solution très proche du colloscope existant vs solution moins proche mais mieux équilibrée).
 
