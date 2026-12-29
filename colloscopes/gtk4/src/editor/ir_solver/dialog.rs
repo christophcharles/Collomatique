@@ -15,9 +15,9 @@ use gtk::prelude::{
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    CbcPhase, CbcTelemetry, CompiledEvaluator, CooperativeEvent, EngineExe, EngineMode,
-    EngineSlotPlan, SolveConfig, available_cpus, decode_ir_solution, resolve_engine_slots,
-    solve_configured_ir_cooperative_with_telemetry,
+    CompiledEvaluator, CooperativeEvent, EngineExe, EngineMode, EngineSlotPlan, ExactBackend,
+    ExactPhase, ExactTelemetry, SolveConfig, available_cpus, decode_ir_solution,
+    resolve_engine_slots, solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
@@ -83,7 +83,7 @@ pub(crate) enum WorkerMsg {
         origin: CandidateOrigin,
         found_at_ms: u64,
     },
-    CbcStatus(Box<CbcTelemetry>),
+    CbcStatus(Box<ExactTelemetry>),
     CbcLogBatch(Vec<String>),
     Finished {
         outcome: Box<SolveOutcome>,
@@ -149,7 +149,7 @@ pub(crate) fn run_worker(
 
     let coop_cfg = options.to_cooperative_config(fallback_seed);
     let mut last_worker_snapshots: BTreeMap<Option<usize>, VisualSnapshot> = BTreeMap::new();
-    let mut last_cbc_phase: Option<CbcPhase> = None;
+    let mut last_cbc_phase: Option<ExactPhase> = None;
     let mut decode_error: Option<String> = None;
     let mut sent_finished = false;
 
@@ -213,7 +213,7 @@ pub(crate) fn run_worker(
                     });
                 }
             }
-            CooperativeEvent::CbcStatus(telemetry) => {
+            CooperativeEvent::ExactStatus(telemetry) => {
                 let phase_changed = last_cbc_phase != Some(telemetry.phase);
                 last_cbc_phase = Some(telemetry.phase);
                 if phase_changed {
@@ -227,7 +227,7 @@ pub(crate) fn run_worker(
                     let _ = tx.try_send(WorkerMsg::CbcStatus(Box::new(telemetry)));
                 }
             }
-            CooperativeEvent::CbcLogLines(lines) => {
+            CooperativeEvent::ExactLogLines(lines) => {
                 if !lines.is_empty() {
                     let _ = tx.try_send(WorkerMsg::CbcLogBatch(lines));
                 }
@@ -393,7 +393,7 @@ fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> St
         EngineMode::HybridCooperative => {
             format!("Hybride ({} IR + CBC)", slot_plan.heuristic_workers)
         }
-        EngineMode::CbcOnly => "CoinCBC".to_string(),
+        EngineMode::ExactOnly => "CoinCBC".to_string(),
         EngineMode::HeuristicOnly => {
             if slot_plan.heuristic_workers > 1 {
                 format!("Heuristique ({} fils)", slot_plan.heuristic_workers)
@@ -469,7 +469,7 @@ pub struct Dialog {
     leader_worker_id: usize,
     worker_states: Vec<HeuristicWorkerState>,
     worker_uis: Vec<HeuristicWorkerUi>,
-    cbc_telemetry: Option<CbcTelemetry>,
+    cbc_telemetry: Option<ExactTelemetry>,
     cbc_console_buf: ConsoleRingBuffer,
     cbc_console_synced: u64,
     cbc_ui: Option<CbcWorkerUi>,
@@ -608,7 +608,7 @@ impl Dialog {
     }
 
     fn show_bound_kpi(&self) -> bool {
-        self.slot_plan.run_cbc || self.effective_dual_bound().is_some()
+        self.slot_plan.run_exact || self.effective_dual_bound().is_some()
     }
 
     fn bound_and_gap_kpi(&self) -> String {
@@ -817,14 +817,14 @@ impl Dialog {
     }
 
     fn finalize_pending_cbc_telemetry(&mut self, status: SolveStatus) {
-        if self.slot_plan.run_cbc
+        if self.slot_plan.run_exact
             && let Some(tel) = &mut self.cbc_telemetry
             && !matches!(
                 tel.phase,
-                CbcPhase::Done | CbcPhase::Skipped | CbcPhase::Failed
+                ExactPhase::Done | ExactPhase::Skipped | ExactPhase::Failed
             )
         {
-            tel.phase = CbcPhase::Skipped;
+            tel.phase = ExactPhase::Skipped;
             if tel.status_detail.is_none() {
                 tel.status_detail = Some(
                     match status {
@@ -880,13 +880,13 @@ impl Dialog {
         self.cbc_console_buf.clear();
         self.cbc_console_synced = 0;
 
-        if self.slot_plan.run_cbc {
+        if self.slot_plan.run_exact {
             let initial_phase = if self.slot_plan.heuristic_workers == 0 {
-                CbcPhase::LoweringIlp
+                ExactPhase::LoweringIlp
             } else {
-                CbcPhase::WaitingWarmStart
+                ExactPhase::WaitingWarmStart
             };
-            let initial_tel = CbcTelemetry {
+            let initial_tel = ExactTelemetry {
                 phase: initial_phase,
                 ..Default::default()
             };
@@ -1492,7 +1492,13 @@ impl Component for Dialog {
         let minimap = ColloscopeMinimap::new();
         let chart = ConvergenceChart::new();
         let default_mode = EngineMode::default();
-        let default_plan = resolve_engine_slots(default_mode, None, None, available_cpus());
+        let default_plan = resolve_engine_slots(
+            default_mode,
+            ExactBackend::default(),
+            None,
+            None,
+            available_cpus(),
+        );
 
         let model = Dialog {
             hidden: true,
@@ -1587,6 +1593,7 @@ impl Component for Dialog {
                 self.engine_mode = options.engine_mode;
                 self.slot_plan = resolve_engine_slots(
                     options.engine_mode,
+                    ExactBackend::default(),
                     options.threads.map(|n| n.max(1)),
                     None,
                     available_cpus(),
@@ -2178,17 +2185,19 @@ mod tests {
                 EngineMode::HybridCooperative,
                 EngineSlotPlan {
                     heuristic_workers: 3,
-                    run_cbc: true
+                    run_exact: true,
+                    exact_threads: 1,
                 }
             ),
             "Hybride (3 IR + CBC)"
         );
         assert_eq!(
             format_engine_mode_summary(
-                EngineMode::CbcOnly,
+                EngineMode::ExactOnly,
                 EngineSlotPlan {
                     heuristic_workers: 0,
-                    run_cbc: true
+                    run_exact: true,
+                    exact_threads: 1,
                 }
             ),
             "CoinCBC"
@@ -2198,7 +2207,8 @@ mod tests {
                 EngineMode::HeuristicOnly,
                 EngineSlotPlan {
                     heuristic_workers: 1,
-                    run_cbc: false
+                    run_exact: false,
+                    exact_threads: 0,
                 }
             ),
             "Heuristique"
@@ -2208,7 +2218,8 @@ mod tests {
                 EngineMode::HeuristicOnly,
                 EngineSlotPlan {
                     heuristic_workers: 4,
-                    run_cbc: false
+                    run_exact: false,
+                    exact_threads: 0,
                 }
             ),
             "Heuristique (4 fils)"
@@ -2871,10 +2882,10 @@ mod tests {
         };
 
         // --- Phase 1: Pre-solution WaitingWarmStart + Constructive snapshots ---
-        let mut cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::WaitingWarmStart,
+        let mut cbc_telemetry = Some(ExactTelemetry {
+            phase: ExactPhase::WaitingWarmStart,
             elapsed_ms: 40,
-            ..CbcTelemetry::default()
+            ..ExactTelemetry::default()
         });
         let pre_cbc_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), None);
         assert_eq!(pre_cbc_metrics.phase_label, "Attente warm-start");
@@ -2998,24 +3009,24 @@ mod tests {
         );
 
         // --- Phase 3: CoinCBC LoweringIlp -> Starting -> Running (-1e50 sentinel + valid dual + logs) ---
-        cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::LoweringIlp,
+        cbc_telemetry = Some(ExactTelemetry {
+            phase: ExactPhase::LoweringIlp,
             elapsed_ms: 320,
-            ..CbcTelemetry::default()
+            ..ExactTelemetry::default()
         });
         assert_eq!(
             format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0)).phase_label,
             "Traduction ILP"
         );
 
-        cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::Starting,
+        cbc_telemetry = Some(ExactTelemetry {
+            phase: ExactPhase::Starting,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
             warm_start_sent: true,
             warm_start_objective: Some(35_000.0),
             elapsed_ms: 500,
-            ..CbcTelemetry::default()
+            ..ExactTelemetry::default()
         });
         let starting_metrics = format_cbc_metrics(cbc_telemetry.as_ref(), Some(35_000.0));
         assert_eq!(starting_metrics.phase_label, "Démarrage");
@@ -3026,16 +3037,16 @@ mod tests {
         assert_eq!(starting_metrics.warm_start, "Oui (35\u{202f}000,0)");
 
         // Running with -1e50 sentinel bound: must be rejected everywhere.
-        cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::Running,
+        cbc_telemetry = Some(ExactTelemetry {
+            phase: ExactPhase::Running,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
             warm_start_sent: true,
             warm_start_objective: Some(35_000.0),
             dual_bound: Some(-1e50),
-            cbc_best_objective: Some(1e50),
+            exact_best_objective: Some(1e50),
             elapsed_ms: 800,
-            ..CbcTelemetry::default()
+            ..ExactTelemetry::default()
         });
         series.push_dual(800, -1e50);
         assert!(
@@ -3170,17 +3181,18 @@ mod tests {
         series.push_dual(6_000, 3_650.0);
         series.set_elapsed_ms(7_000);
 
-        cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::Running,
+        cbc_telemetry = Some(ExactTelemetry {
+            backend: ExactBackend::CoinCbc,
+            phase: ExactPhase::Running,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
             warm_start_sent: true,
             warm_start_objective: Some(35_000.0),
             live_injections_sent: 2,
-            cbc_incumbents_received: 1,
-            cbc_incumbents_accepted: 1,
+            exact_incumbents_received: 1,
+            exact_incumbents_accepted: 1,
             dual_bound: Some(3_650.0),
-            cbc_best_objective: Some(3_700.0),
+            exact_best_objective: Some(3_700.0),
             nodes: 640,
             elapsed_ms: 6_000,
             status_detail: None,
@@ -3247,17 +3259,18 @@ mod tests {
         assert!(tip_running.contains("écart"));
 
         // --- Phase 6: Terminal Done + Optimal with 0,0 % gap ---
-        cbc_telemetry = Some(CbcTelemetry {
-            phase: CbcPhase::Done,
+        cbc_telemetry = Some(ExactTelemetry {
+            backend: ExactBackend::CoinCbc,
+            phase: ExactPhase::Done,
             ilp_cols: Some(4_200),
             ilp_rows: Some(2_800),
             warm_start_sent: true,
             warm_start_objective: Some(35_000.0),
             live_injections_sent: 2,
-            cbc_incumbents_received: 1,
-            cbc_incumbents_accepted: 1,
+            exact_incumbents_received: 1,
+            exact_incumbents_accepted: 1,
             dual_bound: Some(3_700.0),
-            cbc_best_objective: Some(3_700.0),
+            exact_best_objective: Some(3_700.0),
             nodes: 810,
             elapsed_ms: 8_000,
             status_detail: Some("Solution optimale prouvée".to_string()),

@@ -23,11 +23,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use collomatique_constraints_colloscopes::{
-    BuildMode, CbcPhase, CbcTelemetry, ColloscopeEvaluator, CompiledEvaluator,
-    ConfiguredColloscopeEvaluator, ConfiguredIrModel, CooperativeConfig, CooperativeEvent,
-    EngineExe, EngineMode, GroupListRecompute, SolveConfig, build_ir_epoch_plan,
-    decode_ir_solution, solve_configured_ir_cooperative,
-    solve_configured_ir_cooperative_with_events, solve_configured_ir_cooperative_with_telemetry,
+    BuildMode, ColloscopeEvaluator, CompiledEvaluator, ConfiguredColloscopeEvaluator,
+    ConfiguredIrModel, CooperativeConfig, CooperativeEvent, EngineExe, EngineMode, ExactPhase,
+    ExactTelemetry, GroupListRecompute, SolveConfig, build_ir_epoch_plan, decode_ir_solution,
+    solve_configured_ir_cooperative, solve_configured_ir_cooperative_with_events,
+    solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSource, IrSolverEvent, SolveOutcome, SolveStatus,
@@ -1019,7 +1019,7 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(2),
-            cbc_warm_start_wait_ms: 1_500,
+            exact_warm_start_wait_ms: 1_500,
             ..Default::default()
         };
         cfg.heuristic.stop_on_first_solution = true;
@@ -1062,8 +1062,8 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(3),
-            cbc_warm_start_wait_ms: 500,
-            cbc_live_injection: true,
+            exact_warm_start_wait_ms: 500,
+            exact_live_injection: true,
             ..Default::default()
         };
         cfg.heuristic.stop_on_first_solution = false;
@@ -1107,7 +1107,7 @@ fn hogwarts_fixed_hybrid_and_cbc_only() {
     // 3. CbcOnly 3s short run.
     {
         let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::CbcOnly,
+            engine_mode: EngineMode::ExactOnly,
             ..Default::default()
         };
         cfg.heuristic.stop_on_first_solution = false;
@@ -1174,7 +1174,7 @@ fn fixtures_optimal_and_infeasible_proofs() {
 
         // CbcOnly exact solve.
         let mut cbc_cfg = CooperativeConfig {
-            engine_mode: EngineMode::CbcOnly,
+            engine_mode: EngineMode::ExactOnly,
             ..Default::default()
         };
         cbc_cfg.heuristic.time_limit_ms = Some(15_000);
@@ -1220,7 +1220,7 @@ fn fixtures_optimal_and_infeasible_proofs() {
         let mut hybrid_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(2),
-            cbc_warm_start_wait_ms: 100,
+            exact_warm_start_wait_ms: 100,
             ..Default::default()
         };
         hybrid_cfg.heuristic.time_limit_ms = Some(15_000);
@@ -1316,11 +1316,11 @@ fn fixtures_optimal_and_infeasible_proofs() {
             .build_ir(&inner, &mut |_| {})
             .expect("infeasible build_ir succeeds");
 
-        for mode in [EngineMode::CbcOnly, EngineMode::HybridCooperative] {
+        for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
             let mut cfg = CooperativeConfig {
                 engine_mode: mode,
                 total_threads: Some(2),
-                cbc_warm_start_wait_ms: 100,
+                exact_warm_start_wait_ms: 100,
                 ..Default::default()
             };
             cfg.heuristic.time_limit_ms = Some(10_000);
@@ -1367,7 +1367,7 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
         let mut first_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(2),
-            cbc_warm_start_wait_ms: 1_500,
+            exact_warm_start_wait_ms: 1_500,
             ..Default::default()
         };
         first_cfg.heuristic.stop_on_first_solution = true;
@@ -1407,8 +1407,8 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
         let mut any_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(3),
-            cbc_warm_start_wait_ms: 500,
-            cbc_live_injection: true,
+            exact_warm_start_wait_ms: 500,
+            exact_live_injection: true,
             ..Default::default()
         };
         any_cfg.heuristic.stop_on_first_solution = false;
@@ -1449,7 +1449,7 @@ fn synthetics_48s_and_tight_33s_hybrid_cooperation() {
     }
 }
 
-fn dedup_phases(statuses: &[CbcTelemetry]) -> Vec<CbcPhase> {
+fn dedup_phases(statuses: &[ExactTelemetry]) -> Vec<ExactPhase> {
     let mut seq = Vec::new();
     for st in statuses {
         if seq.last().copied() != Some(st.phase) {
@@ -1463,7 +1463,7 @@ fn assert_normalized_non_empty_cbc_logs(label: &str, events: &[CooperativeEvent]
     let log_lines: Vec<&str> = events
         .iter()
         .filter_map(|ev| match ev {
-            CooperativeEvent::CbcLogLines(lines) => Some(lines.iter().map(String::as_str)),
+            CooperativeEvent::ExactLogLines(lines) => Some(lines.iter().map(String::as_str)),
             _ => None,
         })
         .flatten()
@@ -1502,8 +1502,8 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
             .unwrap_or_else(|e| panic!("{fixture_name}: build_ir failed: {e}"));
 
         let mut cfg = CooperativeConfig {
-            engine_mode: EngineMode::CbcOnly,
-            cbc_disable_logging: false,
+            engine_mode: EngineMode::ExactOnly,
+            exact_disable_logging: false,
             ..Default::default()
         };
         cfg.heuristic.time_limit_ms = Some(15_000);
@@ -1570,10 +1570,10 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
             }
         }
 
-        let statuses: Vec<CbcTelemetry> = events
+        let statuses: Vec<ExactTelemetry> = events
             .iter()
             .filter_map(|ev| match ev {
-                CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
                 _ => None,
             })
             .collect();
@@ -1581,10 +1581,10 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
         assert_eq!(
             phases,
             vec![
-                CbcPhase::LoweringIlp,
-                CbcPhase::Starting,
-                CbcPhase::Running,
-                CbcPhase::Done,
+                ExactPhase::LoweringIlp,
+                ExactPhase::Starting,
+                ExactPhase::Running,
+                ExactPhase::Done,
             ],
             "{fixture_name}: unexpected CbcOnly phase sequence: {phases:?}"
         );
@@ -1603,14 +1603,14 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
             final_tel.ilp_rows
         );
         assert!(
-            final_tel.cbc_incumbents_received >= 1,
-            "{fixture_name}: expected cbc_incumbents_received >= 1, got {}",
-            final_tel.cbc_incumbents_received
+            final_tel.exact_incumbents_received >= 1,
+            "{fixture_name}: expected exact_incumbents_received >= 1, got {}",
+            final_tel.exact_incumbents_received
         );
         assert!(
-            final_tel.cbc_incumbents_accepted >= 1,
-            "{fixture_name}: expected cbc_incumbents_accepted >= 1, got {}",
-            final_tel.cbc_incumbents_accepted
+            final_tel.exact_incumbents_accepted >= 1,
+            "{fixture_name}: expected exact_incumbents_accepted >= 1, got {}",
+            final_tel.exact_incumbents_accepted
         );
         let dual_bound = final_tel
             .dual_bound
@@ -1668,9 +1668,9 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
         let mut cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(3),
-            cbc_warm_start_wait_ms: 1_500,
-            cbc_live_injection: true,
-            cbc_disable_logging: false,
+            exact_warm_start_wait_ms: 1_500,
+            exact_live_injection: true,
+            exact_disable_logging: false,
             ..Default::default()
         };
         cfg.heuristic.stop_on_first_solution = false;
@@ -1733,10 +1733,10 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
             "expected snapshots with worker_stats from both workers 0 and 1, got {snapshot_workers_with_stats:?}"
         );
 
-        let statuses: Vec<CbcTelemetry> = events
+        let statuses: Vec<ExactTelemetry> = events
             .iter()
             .filter_map(|ev| match ev {
-                CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+                CooperativeEvent::ExactStatus(t) => Some(t.clone()),
                 _ => None,
             })
             .collect();
@@ -1744,11 +1744,11 @@ fn telemetry_and_cbc_logs_on_hogwarts_and_optimal_fixture() {
         assert_eq!(
             phases,
             vec![
-                CbcPhase::WaitingWarmStart,
-                CbcPhase::LoweringIlp,
-                CbcPhase::Starting,
-                CbcPhase::Running,
-                CbcPhase::Done,
+                ExactPhase::WaitingWarmStart,
+                ExactPhase::LoweringIlp,
+                ExactPhase::Starting,
+                ExactPhase::Running,
+                ExactPhase::Done,
             ],
             "Hogwarts hybrid: unexpected CBC phase sequence: {phases:?}"
         );
@@ -1911,9 +1911,9 @@ fn run_bench_mode(
     let mut cfg = CooperativeConfig {
         engine_mode: mode,
         total_threads: Some(4),
-        cbc_warm_start_wait_ms: 1_500,
-        cbc_live_injection: true,
-        cbc_disable_logging: true,
+        exact_warm_start_wait_ms: 1_500,
+        exact_live_injection: true,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cfg.heuristic.stop_on_first_solution = false;
@@ -2038,7 +2038,7 @@ fn bench_scenario(
 
     let modes = [
         (EngineMode::HeuristicOnly, "HeuristicOnly"),
-        (EngineMode::CbcOnly, "CbcOnly"),
+        (EngineMode::ExactOnly, "CbcOnly"),
         (EngineMode::HybridCooperative, "HybridCoop"),
     ];
 

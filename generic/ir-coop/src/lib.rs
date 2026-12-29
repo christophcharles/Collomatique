@@ -1,7 +1,7 @@
 //! Native generic cooperative orchestrator combining `collomatique-ir-solver`
-//! (multi-seed heuristic + LNS portfolio threads) with CoinCBC (isolated in a
-//! [`collomatique_subprocesses::SolverSubprocess`]) around
-//! [`collomatique_ir_solver::CooperativeHub`].
+//! (multi-seed heuristic + LNS portfolio threads) with an exact ILP backend
+//! (CoinCBC isolated in [`collomatique_subprocesses::SolverSubprocess`], or HiGHS
+//! in-process in a subsequent step) around [`collomatique_ir_solver::CooperativeHub`].
 //!
 //! Strictly domain-agnostic with zero direct dependency on `collo-cbc`,
 //! `collomatique-ilp-modeler`, `collomatique-strategies`, or `colloscopes/*`.
@@ -9,6 +9,7 @@
 mod cbc_worker;
 pub mod config;
 pub mod error;
+mod exact_common;
 pub mod telemetry;
 
 use std::hash::Hash;
@@ -23,24 +24,25 @@ use collomatique_model_ir::IrModel;
 pub use collomatique_subprocesses::EngineExe;
 pub use config::{
     CooperativeConfig, DEFAULT_AUTO_CPU_DIVISOR, DEFAULT_AUTO_MAX_SLOTS,
-    DEFAULT_CBC_WARM_START_WAIT_MS, EngineMode, EngineSlotPlan, available_cpus,
-    resolve_auto_total_slots, resolve_engine_slots,
+    DEFAULT_EXACT_WARM_START_WAIT_MS, EngineMode, EngineSlotPlan, ExactBackend, available_cpus,
+    resolve_auto_total_slots, resolve_engine_slots, resolve_exact_disable_heuristics,
 };
 pub use error::CooperativeSolveError;
-pub use telemetry::{CbcPhase, CbcTelemetry, CooperativeEvent};
+pub use telemetry::{CooperativeEvent, ExactPhase, ExactTelemetry};
 
 /// Solve `model` cooperatively using the engine combination configured in `config`,
-/// streaming unified [`CooperativeEvent`] telemetry (`IrSolverEvent`, `CbcStatus`, and
-/// normalized batched `CbcLogLines` when `config.cbc_disable_logging == false`) to `on_event`.
+/// streaming unified [`CooperativeEvent`] telemetry (`IrSolverEvent`, `ExactStatus`, and
+/// normalized batched `ExactLogLines` when `config.exact_disable_logging == false`) to `on_event`.
 ///
 /// - [`EngineMode::HeuristicOnly`]: zero-`Mutex` fast path delegating directly to
 ///   [`HeuristicSolver::solve_portfolio_with_events`] with zero ILP lowering, zero
-///   subprocess spawning, and zero CoinCBC telemetry events.
-/// - [`EngineMode::HybridCooperative`] / [`EngineMode::CbcOnly`]: runs
-///   [`run_cooperative_portfolio`] alongside the bidirectional CoinCBC subprocess coordinator,
-///   deferring ILP lowering ([`collomatique_model_ir::lower_to_ilp_problem_with_desc`]) into
-///   the coordinator thread after the warm-start wait window so heuristic workers start at
-///   `t = 0` and fast `FirstSolution` runs pay zero ILP lowering overhead.
+///   exact-solver launch, and zero exact-solver telemetry events.
+/// - [`EngineMode::HybridCooperative`] / [`EngineMode::ExactOnly`]: runs
+///   [`run_cooperative_portfolio`] alongside the bidirectional exact-solver coordinator
+///   selected by `config.exact_backend`, deferring ILP lowering
+///   ([`collomatique_model_ir::lower_to_ilp_problem_with_desc`]) into the coordinator thread
+///   after the warm-start wait window so heuristic workers start at `t = 0` and fast
+///   `FirstSolution` runs pay zero ILP lowering overhead.
 /// - Ordering invariant: the coordinator joins the scoped thread before `hub.finalize()`,
 ///   guaranteeing [`CooperativeEvent::Solver`]`(`[`IrSolverEvent::Finished`]`(_))` is always
 ///   the final event emitted on successful completion.
@@ -63,7 +65,7 @@ where
     let slots = config.resolve_slots();
     let effective_heuristic = config.effective_heuristic_config(slots);
 
-    if !slots.run_cbc {
+    if !slots.run_exact {
         return HeuristicSolver::solve_portfolio_with_events(
             model,
             plan,
@@ -93,15 +95,29 @@ where
                     cb(ev);
                 }
             };
-            cbc_worker::run_cbc_coordinator(
-                model,
-                evaluator,
-                engine,
-                config,
-                hub,
-                cancel,
-                &emit_telemetry,
-            )
+            match config.exact_backend {
+                ExactBackend::CoinCbc => cbc_worker::run_cbc_coordinator(
+                    model,
+                    evaluator,
+                    engine,
+                    config,
+                    hub,
+                    cancel,
+                    &emit_telemetry,
+                ),
+                ExactBackend::Highs => {
+                    // Temporary Step 6b.2 placeholder; replaced by `highs_worker` in Step 6b.3.
+                    let mut telemetry = ExactTelemetry::new(ExactBackend::Highs);
+                    telemetry.phase = ExactPhase::Failed;
+                    telemetry.status_detail = Some("Backend HiGHS non encore activé".to_string());
+                    exact_common::emit_status(&mut telemetry, hub, &emit_telemetry);
+                    exact_common::handle_exact_failure(
+                        config.engine_mode,
+                        ExactBackend::Highs,
+                        "HiGHS backend is not yet enabled",
+                    )
+                }
+            }
         },
     );
 
@@ -286,7 +302,7 @@ mod tests {
         let plan = EpochPlan::single(&model);
         let engine = EngineExe::Explicit(PathBuf::from("/nonexistent/engine"));
 
-        for mode in [EngineMode::CbcOnly, EngineMode::HybridCooperative] {
+        for mode in [EngineMode::ExactOnly, EngineMode::HybridCooperative] {
             let cfg = CooperativeConfig {
                 engine_mode: mode,
                 ..Default::default()
@@ -309,7 +325,7 @@ mod tests {
         let mut first_sol_cfg = CooperativeConfig {
             engine_mode: EngineMode::HybridCooperative,
             total_threads: Some(2),
-            cbc_warm_start_wait_ms: 5_000,
+            exact_warm_start_wait_ms: 5_000,
             ..Default::default()
         };
         first_sol_cfg.heuristic.stop_on_first_solution = true;
@@ -321,18 +337,18 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_heuristic_only_emits_no_cbc_events_and_lowering_error_emits_failed_status() {
+    fn telemetry_heuristic_only_emits_no_exact_events_and_lowering_error_emits_failed_status() {
         let model = build_simple_model();
         let plan = EpochPlan::single(&model);
         let bogus_engine = EngineExe::Explicit(PathBuf::from(
             "/nonexistent/collomatique-engine-must-never-be-spawned",
         ));
 
-        // 1. HeuristicOnly emits only Solver events (zero CbcStatus, zero CbcLogLines).
+        // 1. HeuristicOnly emits only Solver events (zero ExactStatus, zero ExactLogLines).
         let mut cfg_heur = CooperativeConfig {
             engine_mode: EngineMode::HeuristicOnly,
             total_threads: Some(2),
-            cbc_disable_logging: false,
+            exact_disable_logging: false,
             ..Default::default()
         };
         cfg_heur.heuristic.stop_on_first_solution = true;
@@ -352,14 +368,14 @@ mod tests {
             heur_events
                 .iter()
                 .all(|ev| matches!(ev, CooperativeEvent::Solver(_))),
-            "HeuristicOnly must not emit any CbcStatus or CbcLogLines events"
+            "HeuristicOnly must not emit any ExactStatus or ExactLogLines events"
         );
         assert!(matches!(
             heur_events.last(),
             Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
         ));
 
-        // 2. ILP lowering error in CbcOnly emits LoweringIlp -> Failed CbcStatus before returning Err.
+        // 2. ILP lowering error in ExactOnly emits LoweringIlp -> Failed ExactStatus before returning Err.
         let mut b = IrBuilder::<String, String, String, ()>::new();
         let _huge = b
             .declare_base_var(
@@ -373,41 +389,147 @@ mod tests {
         let huge_model = b.build().expect("IR model valid");
         let huge_plan = EpochPlan::single(&huge_model);
 
-        let cfg_cbc = CooperativeConfig {
-            engine_mode: EngineMode::CbcOnly,
+        let cfg_exact = CooperativeConfig {
+            engine_mode: EngineMode::ExactOnly,
             ..Default::default()
         };
-        let mut cbc_events = Vec::new();
+        let mut exact_events = Vec::new();
         let err = solve_ir_cooperative_with_telemetry(
             &huge_model,
             &huge_plan,
             &bogus_engine,
-            &cfg_cbc,
+            &cfg_exact,
             &CancelToken::new(),
-            |ev| cbc_events.push(ev),
+            |ev| exact_events.push(ev),
         )
         .expect_err("expected IlpLoweringError");
         assert!(matches!(
             err,
             CooperativeSolveError::IlpLowering(IlpLoweringError::IntegerPrecisionOverflow { .. })
         ));
-        let phases: Vec<CbcPhase> = cbc_events
+        let phases: Vec<ExactPhase> = exact_events
             .iter()
             .filter_map(|ev| match ev {
-                CooperativeEvent::CbcStatus(t) => Some(t.phase),
+                CooperativeEvent::ExactStatus(t) => Some(t.phase),
                 _ => None,
             })
             .collect();
-        assert_eq!(phases, vec![CbcPhase::LoweringIlp, CbcPhase::Failed]);
-        let failed_detail = cbc_events.iter().rev().find_map(|ev| match ev {
-            CooperativeEvent::CbcStatus(t) if t.phase == CbcPhase::Failed => {
+        assert_eq!(phases, vec![ExactPhase::LoweringIlp, ExactPhase::Failed]);
+        let failed_detail = exact_events.iter().rev().find_map(|ev| match ev {
+            CooperativeEvent::ExactStatus(t) if t.phase == ExactPhase::Failed => {
                 t.status_detail.clone()
             }
             _ => None,
         });
         assert!(
             failed_detail.is_some(),
-            "Failed CbcStatus must include a diagnostic status_detail"
+            "Failed ExactStatus must include a diagnostic status_detail"
+        );
+    }
+
+    #[test]
+    fn highs_placeholder_behavior_across_engine_modes() {
+        let model = build_simple_model();
+        let plan = EpochPlan::single(&model);
+        let bogus_engine = EngineExe::Explicit(PathBuf::from(
+            "/nonexistent/collomatique-engine-must-never-be-spawned",
+        ));
+
+        // 1. HeuristicOnly with ExactBackend::Highs succeeds cleanly with zero ExactStatus events.
+        let mut cfg_heur = CooperativeConfig {
+            engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::Highs,
+            total_threads: Some(2),
+            ..Default::default()
+        };
+        cfg_heur.heuristic.stop_on_first_solution = true;
+        let mut heur_events = Vec::new();
+        let heur_out = solve_ir_cooperative_with_telemetry(
+            &model,
+            &plan,
+            &bogus_engine,
+            &cfg_heur,
+            &CancelToken::new(),
+            |ev| heur_events.push(ev),
+        )
+        .expect("HeuristicOnly must ignore exact_backend");
+        assert_eq!(heur_out.status, SolveStatus::FirstSolutionFound);
+        assert!(
+            heur_events
+                .iter()
+                .all(|ev| matches!(ev, CooperativeEvent::Solver(_)))
+        );
+
+        // 2. ExactOnly with ExactBackend::Highs emits Failed ExactStatus (Highs) and returns ExactSolverFailed.
+        let cfg_exact = CooperativeConfig {
+            engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::Highs,
+            ..Default::default()
+        };
+        let mut exact_events = Vec::new();
+        let err = solve_ir_cooperative_with_telemetry(
+            &model,
+            &plan,
+            &bogus_engine,
+            &cfg_exact,
+            &CancelToken::new(),
+            |ev| exact_events.push(ev),
+        )
+        .expect_err("ExactOnly Highs placeholder must fail");
+        assert!(matches!(err, CooperativeSolveError::ExactSolverFailed(_)));
+        let exact_statuses: Vec<&ExactTelemetry> = exact_events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::ExactStatus(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exact_statuses.len(), 1);
+        assert_eq!(exact_statuses[0].backend, ExactBackend::Highs);
+        assert_eq!(exact_statuses[0].phase, ExactPhase::Failed);
+        assert_eq!(
+            exact_statuses[0].status_detail.as_deref(),
+            Some("Backend HiGHS non encore activé")
+        );
+
+        // 3. HybridCooperative with ExactBackend::Highs emits Failed ExactStatus (Highs) and
+        //    degrades gracefully to heuristic workers.
+        let mut cfg_hybrid = CooperativeConfig {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
+            total_threads: Some(2),
+            ..Default::default()
+        };
+        cfg_hybrid.heuristic.stop_on_first_solution = true;
+        let mut hybrid_events = Vec::new();
+        let hybrid_out = solve_ir_cooperative_with_telemetry(
+            &model,
+            &plan,
+            &bogus_engine,
+            &cfg_hybrid,
+            &CancelToken::new(),
+            |ev| hybrid_events.push(ev),
+        )
+        .expect("HybridCooperative Highs placeholder must degrade gracefully to heuristic workers");
+        assert_eq!(hybrid_out.status, SolveStatus::FirstSolutionFound);
+        assert!(hybrid_out.best_solution.is_some());
+        assert!(matches!(
+            hybrid_events.last(),
+            Some(CooperativeEvent::Solver(IrSolverEvent::Finished(_)))
+        ));
+        let hybrid_statuses: Vec<&ExactTelemetry> = hybrid_events
+            .iter()
+            .filter_map(|ev| match ev {
+                CooperativeEvent::ExactStatus(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hybrid_statuses.len(), 1);
+        assert_eq!(hybrid_statuses[0].backend, ExactBackend::Highs);
+        assert_eq!(hybrid_statuses[0].phase, ExactPhase::Failed);
+        assert_eq!(
+            hybrid_statuses[0].status_detail.as_deref(),
+            Some("Backend HiGHS non encore activé")
         );
     }
 }

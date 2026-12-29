@@ -107,7 +107,7 @@ impl IrSolveOptions {
             engine_mode: self.engine_mode,
             total_threads: self.threads.map(|n| n.max(1)),
             heuristic,
-            cbc_disable_logging: false,
+            exact_disable_logging: false,
             ..CooperativeConfig::default()
         }
     }
@@ -117,14 +117,14 @@ fn engine_mode_to_index(mode: EngineMode) -> u32 {
     match mode {
         EngineMode::HybridCooperative => 0,
         EngineMode::HeuristicOnly => 1,
-        EngineMode::CbcOnly => 2,
+        EngineMode::ExactOnly => 2,
     }
 }
 
 fn index_to_engine_mode(index: u32) -> EngineMode {
     match index {
         1 => EngineMode::HeuristicOnly,
-        2 => EngineMode::CbcOnly,
+        2 => EngineMode::ExactOnly,
         _ => EngineMode::HybridCooperative,
     }
 }
@@ -200,7 +200,7 @@ impl Extension {
     }
 
     fn uses_heuristic(&self) -> bool {
-        self.options.engine_mode != EngineMode::CbcOnly
+        self.options.engine_mode != EngineMode::ExactOnly
     }
 
     fn is_continuous(&self) -> bool {
@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(low_cfg.threads, Some(1));
 
         let high = IrSolveOptions {
-            engine_mode: EngineMode::CbcOnly,
+            engine_mode: EngineMode::ExactOnly,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
@@ -687,7 +687,7 @@ mod tests {
         for (idx, expected) in [
             (0, EngineMode::HybridCooperative),
             (1, EngineMode::HeuristicOnly),
-            (2, EngineMode::CbcOnly),
+            (2, EngineMode::ExactOnly),
         ] {
             assert_eq!(index_to_engine_mode(idx), expected);
             assert_eq!(engine_mode_to_index(expected), idx);
@@ -697,12 +697,12 @@ mod tests {
 
     #[test]
     fn to_cooperative_config_covers_all_modes_and_validates() {
-        assert!(CooperativeConfig::default().cbc_disable_logging);
+        assert!(CooperativeConfig::default().exact_disable_logging);
 
         for mode in [
             EngineMode::HybridCooperative,
             EngineMode::HeuristicOnly,
-            EngineMode::CbcOnly,
+            EngineMode::ExactOnly,
         ] {
             for (threads_in, expected_total) in [
                 (None, None),
@@ -730,7 +730,7 @@ mod tests {
                 assert!(!cfg.heuristic.stop_on_first_solution);
                 assert_eq!(cfg.heuristic.time_limit_ms, Some(30_000));
                 assert_eq!(cfg.heuristic.epoch_backtrack_budget, 256);
-                assert!(!cfg.cbc_disable_logging);
+                assert!(!cfg.exact_disable_logging);
 
                 let first = IrSolveOptions {
                     engine_mode: mode,
@@ -752,7 +752,7 @@ mod tests {
                     first_cfg.heuristic.epoch_backtrack_budget,
                     MIN_EPOCH_BACKTRACK_BUDGET
                 );
-                assert!(!first_cfg.cbc_disable_logging);
+                assert!(!first_cfg.exact_disable_logging);
             }
         }
     }

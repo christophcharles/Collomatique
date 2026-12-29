@@ -16,9 +16,9 @@ pub enum CooperativeSolveError {
     /// Failure to spawn the exact-solver RPC subprocess.
     #[error("failed to spawn exact solver subprocess: {0}")]
     SubprocessSpawn(#[from] WorkerSpawnError),
-    /// Runtime failure reported by the exact-solver subprocess (fatal in `CbcOnly` mode).
-    #[error("exact solver subprocess failed: {0}")]
-    SubprocessFailed(String),
+    /// Runtime failure reported by the exact solver (fatal in `ExactOnly` mode).
+    #[error("exact solver failed: {0}")]
+    ExactSolverFailed(String),
     /// Invalid [`crate::CooperativeConfig`] parameter.
     #[error("invalid cooperative config: {0}")]
     InvalidConfig(&'static str),

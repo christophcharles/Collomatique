@@ -321,9 +321,9 @@ pub fn solve_configured_ir_portfolio(
 }
 
 /// Solve `ir` cooperatively using the engine combination configured in `config`
-/// (`HybridCooperative`, `HeuristicOnly`, or `CbcOnly`), streaming unified
-/// [`CooperativeEvent`] telemetry (`IrSolverEvent`, `CbcStatus`, and normalized batched
-/// `CbcLogLines`) to `on_event`.
+/// (`HybridCooperative`, `HeuristicOnly`, or `ExactOnly`), streaming unified
+/// [`CooperativeEvent`] telemetry (`IrSolverEvent`, `ExactStatus`, and normalized batched
+/// `ExactLogLines`) to `on_event`.
 ///
 /// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
 /// [`collomatique_ir_coop::solve_ir_cooperative_with_telemetry`].
@@ -344,7 +344,7 @@ where
 }
 
 /// Solve `ir` cooperatively using the engine combination configured in `config`
-/// (`HybridCooperative`, `HeuristicOnly`, or `CbcOnly`), streaming strictly-decreasing
+/// (`HybridCooperative`, `HeuristicOnly`, or `ExactOnly`), streaming strictly-decreasing
 /// [`IrSolverEvent::Incumbent`] events, throttled
 /// [`collomatique_ir_solver::VisualSnapshot`] updates, and the single terminal
 /// [`IrSolverEvent::Finished`] event to `on_event`.
@@ -590,7 +590,7 @@ mod tests {
             tel_events
                 .iter()
                 .all(|ev| matches!(ev, CooperativeEvent::Solver(_))),
-            "HeuristicOnly telemetry facade must not emit CbcStatus or CbcLogLines"
+            "HeuristicOnly telemetry facade must not emit ExactStatus or ExactLogLines"
         );
         assert!(matches!(
             tel_events.last(),

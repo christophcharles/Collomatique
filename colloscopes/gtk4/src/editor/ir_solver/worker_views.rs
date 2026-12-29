@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use collomatique_constraints_colloscopes::{CbcPhase, CbcTelemetry};
+use collomatique_constraints_colloscopes::{ExactPhase, ExactTelemetry};
 use collomatique_ir_solver::{SolverPhase, VisualSnapshot};
 use collomatique_model_ir::IrStats;
 use gtk::pango;
@@ -140,27 +140,27 @@ pub(crate) fn format_solver_phase_short(phase: SolverPhase) -> &'static str {
     }
 }
 
-/// French label for a [`CbcPhase`].
-pub(crate) fn format_cbc_phase(phase: CbcPhase) -> &'static str {
+/// French label for an [`ExactPhase`].
+pub(crate) fn format_cbc_phase(phase: ExactPhase) -> &'static str {
     match phase {
-        CbcPhase::WaitingWarmStart => "Attente warm-start",
-        CbcPhase::LoweringIlp => "Traduction ILP",
-        CbcPhase::Starting => "Démarrage",
-        CbcPhase::Running => "En cours",
-        CbcPhase::Done => "Terminé",
-        CbcPhase::Skipped => "Ignoré",
-        CbcPhase::Failed => "Erreur",
+        ExactPhase::WaitingWarmStart => "Attente warm-start",
+        ExactPhase::LoweringIlp => "Traduction ILP",
+        ExactPhase::Starting => "Démarrage",
+        ExactPhase::Running => "En cours",
+        ExactPhase::Done => "Terminé",
+        ExactPhase::Skipped => "Ignoré",
+        ExactPhase::Failed => "Erreur",
     }
 }
 
-/// Adwaita CSS semantic class for a [`CbcPhase`] badge.
-pub(crate) fn cbc_phase_css_class(phase: CbcPhase) -> &'static str {
+/// Adwaita CSS semantic class for an [`ExactPhase`] badge.
+pub(crate) fn cbc_phase_css_class(phase: ExactPhase) -> &'static str {
     match phase {
-        CbcPhase::WaitingWarmStart | CbcPhase::LoweringIlp | CbcPhase::Starting => "dimmed",
-        CbcPhase::Running => "accent",
-        CbcPhase::Done => "success",
-        CbcPhase::Skipped => "warning",
-        CbcPhase::Failed => "error",
+        ExactPhase::WaitingWarmStart | ExactPhase::LoweringIlp | ExactPhase::Starting => "dimmed",
+        ExactPhase::Running => "accent",
+        ExactPhase::Done => "success",
+        ExactPhase::Skipped => "warning",
+        ExactPhase::Failed => "error",
     }
 }
 
@@ -188,7 +188,7 @@ fn truncate_preview_line(line: &str, max_chars: usize) -> String {
 /// falling back to a clear French status line when no console output has arrived yet.
 pub(crate) fn format_cbc_card_preview(
     ring: &ConsoleRingBuffer,
-    telemetry: Option<&CbcTelemetry>,
+    telemetry: Option<&ExactTelemetry>,
     max_lines: usize,
 ) -> String {
     let tail = ring.tail(max_lines);
@@ -206,19 +206,19 @@ pub(crate) fn format_cbc_card_preview(
         .filter(|s| !s.is_empty());
 
     match telemetry.map(|t| t.phase) {
-        Some(CbcPhase::WaitingWarmStart) => {
+        Some(ExactPhase::WaitingWarmStart) => {
             "En attente d'une première solution heuristique…".to_string()
         }
-        Some(CbcPhase::LoweringIlp) => "Construction du programme linéaire (ILP)…".to_string(),
-        Some(CbcPhase::Starting) => "Lancement du sous-processus CoinCBC…".to_string(),
-        Some(CbcPhase::Running) => "Résolution CoinCBC en cours…".to_string(),
-        Some(CbcPhase::Done) => detail
+        Some(ExactPhase::LoweringIlp) => "Construction du programme linéaire (ILP)…".to_string(),
+        Some(ExactPhase::Starting) => "Lancement du sous-processus CoinCBC…".to_string(),
+        Some(ExactPhase::Running) => "Résolution CoinCBC en cours…".to_string(),
+        Some(ExactPhase::Done) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
             .unwrap_or_else(|| "Résolution CoinCBC terminée.".to_string()),
-        Some(CbcPhase::Skipped) => detail
+        Some(ExactPhase::Skipped) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
             .unwrap_or_else(|| "CoinCBC ignoré pour cette résolution.".to_string()),
-        Some(CbcPhase::Failed) => detail
+        Some(ExactPhase::Failed) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
             .unwrap_or_else(|| "Échec du sous-processus CoinCBC.".to_string()),
         None => "En attente de démarrage…".to_string(),
@@ -388,7 +388,7 @@ impl HeuristicWorkerState {
 /// Formatted CoinCBC lifecycle, ILP, and bidirectional cooperation metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CbcDisplayMetrics {
-    pub phase: CbcPhase,
+    pub phase: ExactPhase,
     pub phase_label: &'static str,
     pub phase_css_class: &'static str,
     pub status_detail: String,
@@ -403,14 +403,14 @@ pub(crate) struct CbcDisplayMetrics {
     pub nodes: String,
 }
 
-/// Format [`CbcTelemetry`] (and optional global best primal score for gap computation)
+/// Format [`ExactTelemetry`] (and optional global best primal score for gap computation)
 /// into display-ready French strings with strict sentinel filtering.
 pub(crate) fn format_cbc_metrics(
-    telemetry: Option<&CbcTelemetry>,
+    telemetry: Option<&ExactTelemetry>,
     global_best_primal: Option<f64>,
 ) -> CbcDisplayMetrics {
     let Some(t) = telemetry else {
-        let phase = CbcPhase::WaitingWarmStart;
+        let phase = ExactPhase::WaitingWarmStart;
         return CbcDisplayMetrics {
             phase,
             phase_label: format_cbc_phase(phase),
@@ -429,7 +429,7 @@ pub(crate) fn format_cbc_metrics(
     };
 
     let bound = valid_dual_bound(t.dual_bound);
-    let cbc_best = valid_dual_bound(t.cbc_best_objective);
+    let cbc_best = valid_dual_bound(t.exact_best_objective);
     let effective_primal = global_best_primal.filter(|v| v.is_finite()).or(cbc_best);
 
     let card_bound_short = match bound {
@@ -451,26 +451,29 @@ pub(crate) fn format_cbc_metrics(
             Some(obj) => format!("Oui ({})", format_objective(Some(obj))),
             None => "Oui".to_string(),
         }
-    } else if matches!(t.phase, CbcPhase::WaitingWarmStart | CbcPhase::LoweringIlp) {
+    } else if matches!(
+        t.phase,
+        ExactPhase::WaitingWarmStart | ExactPhase::LoweringIlp
+    ) {
         "En attente".to_string()
     } else {
         "Non".to_string()
     };
 
-    let recv_word = if t.cbc_incumbents_received > 1 {
+    let recv_word = if t.exact_incumbents_received > 1 {
         "reçues"
     } else {
         "reçue"
     };
-    let acc_word = if t.cbc_incumbents_accepted > 1 {
+    let acc_word = if t.exact_incumbents_accepted > 1 {
         "retenues"
     } else {
         "retenue"
     };
     let cbc_solutions = format!(
         "{} {recv_word} / {} {acc_word}",
-        format_count(t.cbc_incumbents_received),
-        format_count(t.cbc_incumbents_accepted)
+        format_count(t.exact_incumbents_received),
+        format_count(t.exact_incumbents_accepted)
     );
 
     let gap = format_gap(effective_primal, bound).unwrap_or_else(|| "-".to_string());
@@ -852,9 +855,9 @@ impl CbcCardWidgets {
         title_label.add_css_class("caption-heading");
         title_label.set_halign(gtk::Align::Start);
 
-        let phase_label = gtk::Label::new(Some(format_cbc_phase(CbcPhase::WaitingWarmStart)));
+        let phase_label = gtk::Label::new(Some(format_cbc_phase(ExactPhase::WaitingWarmStart)));
         phase_label.add_css_class("caption-heading");
-        phase_label.add_css_class(cbc_phase_css_class(CbcPhase::WaitingWarmStart));
+        phase_label.add_css_class(cbc_phase_css_class(ExactPhase::WaitingWarmStart));
         phase_label.set_halign(gtk::Align::Start);
 
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -964,9 +967,9 @@ impl CbcTabWidgets {
         title.add_css_class("title-4");
         title.set_halign(gtk::Align::Start);
 
-        let phase_label = gtk::Label::new(Some(format_cbc_phase(CbcPhase::WaitingWarmStart)));
+        let phase_label = gtk::Label::new(Some(format_cbc_phase(ExactPhase::WaitingWarmStart)));
         phase_label.add_css_class("heading");
-        phase_label.add_css_class(cbc_phase_css_class(CbcPhase::WaitingWarmStart));
+        phase_label.add_css_class(cbc_phase_css_class(ExactPhase::WaitingWarmStart));
 
         let status_detail_label = gtk::Label::new(None);
         status_detail_label.add_css_class("caption");
@@ -1235,18 +1238,18 @@ mod tests {
     #[test]
     fn cbc_phase_labels_css_classes_and_metrics_cover_all_seven_variants() {
         let all_phases = [
-            (CbcPhase::WaitingWarmStart, "Attente warm-start", "dimmed"),
-            (CbcPhase::LoweringIlp, "Traduction ILP", "dimmed"),
-            (CbcPhase::Starting, "Démarrage", "dimmed"),
-            (CbcPhase::Running, "En cours", "accent"),
-            (CbcPhase::Done, "Terminé", "success"),
-            (CbcPhase::Skipped, "Ignoré", "warning"),
-            (CbcPhase::Failed, "Erreur", "error"),
+            (ExactPhase::WaitingWarmStart, "Attente warm-start", "dimmed"),
+            (ExactPhase::LoweringIlp, "Traduction ILP", "dimmed"),
+            (ExactPhase::Starting, "Démarrage", "dimmed"),
+            (ExactPhase::Running, "En cours", "accent"),
+            (ExactPhase::Done, "Terminé", "success"),
+            (ExactPhase::Skipped, "Ignoré", "warning"),
+            (ExactPhase::Failed, "Erreur", "error"),
         ];
         for (phase, expected_label, expected_css) in all_phases {
             assert_eq!(format_cbc_phase(phase), expected_label);
             assert_eq!(cbc_phase_css_class(phase), expected_css);
-            let tel = CbcTelemetry {
+            let tel = ExactTelemetry {
                 phase,
                 ..Default::default()
             };
@@ -1257,20 +1260,21 @@ mod tests {
         }
 
         // Full populated telemetry with valid bounds vs sentinels.
-        let tel = CbcTelemetry {
-            phase: CbcPhase::Running,
+        let tel = ExactTelemetry {
+            phase: ExactPhase::Running,
             ilp_cols: Some(2_450),
             ilp_rows: Some(6_120),
             warm_start_sent: true,
             warm_start_objective: Some(4_120.0),
             live_injections_sent: 4,
-            cbc_incumbents_received: 5,
-            cbc_incumbents_accepted: 2,
+            exact_incumbents_received: 5,
+            exact_incumbents_accepted: 2,
             dual_bound: Some(3_620.0),
-            cbc_best_objective: Some(3_810.0),
+            exact_best_objective: Some(3_810.0),
             nodes: 1_280,
             elapsed_ms: 8_400,
             status_detail: Some("Branch-and-cut".to_string()),
+            ..Default::default()
         };
         let m = format_cbc_metrics(Some(&tel), Some(3_790.0));
         assert_eq!(m.ilp_dimensions, "2\u{202f}450 var. / 6\u{202f}120 contr.");
@@ -1285,12 +1289,12 @@ mod tests {
         assert_eq!(m.status_detail, "Branch-and-cut");
 
         // Sentinel values must never leak into formatted strings.
-        let sentinel_tel = CbcTelemetry {
-            phase: CbcPhase::Running,
+        let sentinel_tel = ExactTelemetry {
+            phase: ExactPhase::Running,
             warm_start_sent: false,
             warm_start_objective: Some(1e50),
             dual_bound: Some(-1e50),
-            cbc_best_objective: Some(1e50),
+            exact_best_objective: Some(1e50),
             ..Default::default()
         };
         let ms = format_cbc_metrics(Some(&sentinel_tel), Some(100.0));
@@ -1309,8 +1313,8 @@ mod tests {
             "En attente de démarrage…"
         );
 
-        let skipped = CbcTelemetry {
-            phase: CbcPhase::Skipped,
+        let skipped = ExactTelemetry {
+            phase: ExactPhase::Skipped,
             status_detail: Some("Première solution déjà trouvée".to_string()),
             ..Default::default()
         };
@@ -1319,8 +1323,8 @@ mod tests {
             "Première solution déjà trouvée"
         );
 
-        let failed = CbcTelemetry {
-            phase: CbcPhase::Failed,
+        let failed = ExactTelemetry {
+            phase: ExactPhase::Failed,
             status_detail: Some("Processus CoinCBC interrompu".to_string()),
             ..Default::default()
         };

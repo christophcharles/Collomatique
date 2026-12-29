@@ -10,9 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use collomatique_ir_coop::{
-    CbcPhase, CbcTelemetry, CooperativeConfig, CooperativeEvent, CooperativeSolveError, EngineExe,
-    EngineMode, solve_ir_cooperative, solve_ir_cooperative_with_events,
-    solve_ir_cooperative_with_telemetry,
+    CooperativeConfig, CooperativeEvent, CooperativeSolveError, EngineExe, EngineMode,
+    ExactBackend, ExactPhase, ExactTelemetry, solve_ir_cooperative,
+    solve_ir_cooperative_with_events, solve_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{CancelToken, Epoch, EpochPlan, IrSolverEvent, SolveStatus};
 use collomatique_model_ir::{
@@ -514,8 +514,8 @@ fn cbc_only_proves_optimal_and_infeasible() {
     let mut scratch = evaluator.new_scratch();
 
     let mut cfg = CooperativeConfig {
-        engine_mode: EngineMode::CbcOnly,
-        cbc_disable_logging: true,
+        engine_mode: EngineMode::ExactOnly,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cfg.heuristic.time_limit_ms = Some(15_000);
@@ -605,9 +605,9 @@ fn hybrid_cooperative_exchanges_incumbents_and_proves_optimal() {
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
         total_threads: Some(3), // 2 heuristic workers + 1 CBC subprocess
-        cbc_warm_start_wait_ms: 200,
-        cbc_live_injection: true,
-        cbc_disable_logging: true,
+        exact_warm_start_wait_ms: 200,
+        exact_live_injection: true,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cfg.heuristic.time_limit_ms = Some(20_000);
@@ -658,8 +658,8 @@ fn hybrid_cooperative_exchanges_incumbents_and_proves_optimal() {
     let mut infeas_cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
         total_threads: Some(2),
-        cbc_warm_start_wait_ms: 100,
-        cbc_disable_logging: true,
+        exact_warm_start_wait_ms: 100,
+        exact_disable_logging: true,
         ..Default::default()
     };
     infeas_cfg.heuristic.time_limit_ms = Some(15_000);
@@ -683,9 +683,9 @@ fn hybrid_cooperative_cancel_terminates_subprocess_cleanly() {
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
         total_threads: Some(2), // 1 heuristic + 1 CBC subprocess
-        cbc_warm_start_wait_ms: 50,
-        cbc_live_injection: true,
-        cbc_disable_logging: true,
+        exact_warm_start_wait_ms: 50,
+        exact_live_injection: true,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cfg.heuristic.time_limit_ms = Some(30_000);
@@ -728,8 +728,8 @@ fn hybrid_first_solution_skips_cbc_when_heuristic_is_fast() {
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
         total_threads: Some(2),
-        cbc_warm_start_wait_ms: 1_500,
-        cbc_disable_logging: true,
+        exact_warm_start_wait_ms: 1_500,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cfg.heuristic.stop_on_first_solution = true;
@@ -762,7 +762,7 @@ fn hybrid_first_solution_skips_cbc_when_heuristic_is_fast() {
     );
 }
 
-fn dedup_phases(statuses: &[CbcTelemetry]) -> Vec<CbcPhase> {
+fn dedup_phases(statuses: &[ExactTelemetry]) -> Vec<ExactPhase> {
     let mut seq = Vec::new();
     for st in statuses {
         if seq.last().copied() != Some(st.phase) {
@@ -773,16 +773,16 @@ fn dedup_phases(statuses: &[CbcTelemetry]) -> Vec<CbcPhase> {
 }
 
 fn cooperative_telemetry_and_cbc_console_logs() {
-    // 1. HybridCooperative with `cbc_disable_logging: false`: verify phase progression,
-    //    ILP dimensions, valid dual/primal bounds, normalized non-empty CbcLogLines, and
+    // 1. HybridCooperative with `exact_disable_logging: false`: verify phase progression,
+    //    ILP dimensions, valid dual/primal bounds, normalized non-empty ExactLogLines, and
     //    strictly-last Finished(Optimal).
     let (model, plan) = build_combinatorial_assignment_model();
     let mut cfg = CooperativeConfig {
         engine_mode: EngineMode::HybridCooperative,
         total_threads: Some(3),
-        cbc_warm_start_wait_ms: 200,
-        cbc_live_injection: true,
-        cbc_disable_logging: false,
+        exact_warm_start_wait_ms: 200,
+        exact_live_injection: true,
+        exact_disable_logging: false,
         ..Default::default()
     };
     cfg.heuristic.time_limit_ms = Some(20_000);
@@ -822,10 +822,10 @@ fn cooperative_telemetry_and_cbc_console_logs() {
         .collect();
     assert_event_stream_invariants(&solver_events, SolveStatus::Optimal, Some(best.objective));
 
-    let statuses: Vec<CbcTelemetry> = events
+    let statuses: Vec<ExactTelemetry> = events
         .iter()
         .filter_map(|ev| match ev {
-            CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+            CooperativeEvent::ExactStatus(t) => Some(t.clone()),
             _ => None,
         })
         .collect();
@@ -833,20 +833,21 @@ fn cooperative_telemetry_and_cbc_console_logs() {
     assert_eq!(
         phase_seq,
         vec![
-            CbcPhase::WaitingWarmStart,
-            CbcPhase::LoweringIlp,
-            CbcPhase::Starting,
-            CbcPhase::Running,
-            CbcPhase::Done,
+            ExactPhase::WaitingWarmStart,
+            ExactPhase::LoweringIlp,
+            ExactPhase::Starting,
+            ExactPhase::Running,
+            ExactPhase::Done,
         ],
         "unexpected HybridCooperative CBC phase sequence: {phase_seq:?}"
     );
 
-    let final_tel = statuses.last().expect("expected final CbcTelemetry");
+    let final_tel = statuses.last().expect("expected final ExactTelemetry");
+    assert_eq!(final_tel.backend, ExactBackend::CoinCbc);
     assert!(final_tel.ilp_cols.is_some_and(|c| c > 0));
     assert!(final_tel.ilp_rows.is_some_and(|r| r > 0));
     assert!(
-        final_tel.warm_start_sent || final_tel.cbc_incumbents_received >= 1,
+        final_tel.warm_start_sent || final_tel.exact_incumbents_received >= 1,
         "expected warm-start or CBC incumbent: {final_tel:?}"
     );
     let dual_bound = final_tel
@@ -858,11 +859,11 @@ fn cooperative_telemetry_and_cbc_console_logs() {
         "dual_bound {dual_bound} must match optimal objective {}",
         best.objective
     );
-    if let Some(cbc_obj) = final_tel.cbc_best_objective {
+    if let Some(cbc_obj) = final_tel.exact_best_objective {
         assert!(cbc_obj.is_finite() && cbc_obj.abs() < 1e30);
         assert!(
             cbc_obj >= best.objective - 1e-4,
-            "cbc_best_objective {cbc_obj} must not undercut true optimum {}",
+            "exact_best_objective {cbc_obj} must not undercut true optimum {}",
             best.objective
         );
     }
@@ -871,14 +872,14 @@ fn cooperative_telemetry_and_cbc_console_logs() {
     let log_lines: Vec<&str> = events
         .iter()
         .filter_map(|ev| match ev {
-            CooperativeEvent::CbcLogLines(lines) => Some(lines.iter().map(String::as_str)),
+            CooperativeEvent::ExactLogLines(lines) => Some(lines.iter().map(String::as_str)),
             _ => None,
         })
         .flatten()
         .collect();
     assert!(
         !log_lines.is_empty(),
-        "expected non-empty CbcLogLines when cbc_disable_logging == false"
+        "expected non-empty ExactLogLines when exact_disable_logging == false"
     );
     assert!(
         log_lines.iter().any(|l| !l.trim().is_empty()),
@@ -895,15 +896,15 @@ fn cooperative_telemetry_and_cbc_console_logs() {
         );
     }
 
-    // 2. CbcOnly with `cbc_disable_logging: true`: verify zero CbcLogLines, phase progression
+    // 2. ExactOnly with `exact_disable_logging: true`: verify zero ExactLogLines, phase progression
     //    `LoweringIlp -> Starting -> Running -> Done`, and Finished(Optimal) strictly last.
     let small_model = build_max_zero_constant_model();
     let expected_opt = brute_force_binary_optimum(&small_model);
     let small_plan = EpochPlan::single(&small_model);
 
     let mut cbc_cfg = CooperativeConfig {
-        engine_mode: EngineMode::CbcOnly,
-        cbc_disable_logging: true,
+        engine_mode: EngineMode::ExactOnly,
+        exact_disable_logging: true,
         ..Default::default()
     };
     cbc_cfg.heuristic.time_limit_ms = Some(15_000);
@@ -917,13 +918,13 @@ fn cooperative_telemetry_and_cbc_console_logs() {
         &CancelToken::new(),
         |ev| cbc_events.push(ev),
     )
-    .expect("CbcOnly telemetry solve must succeed");
+    .expect("ExactOnly telemetry solve must succeed");
 
     assert_eq!(cbc_outcome.status, SolveStatus::Optimal);
     let cbc_best = cbc_outcome
         .best_solution
         .as_ref()
-        .expect("CbcOnly Optimal must include best_solution");
+        .expect("ExactOnly Optimal must include best_solution");
     assert!((cbc_best.objective - expected_opt).abs() < 1e-6);
 
     assert!(
@@ -932,22 +933,22 @@ fn cooperative_telemetry_and_cbc_console_logs() {
             Some(CooperativeEvent::Solver(IrSolverEvent::Finished(out)))
                 if out.status == SolveStatus::Optimal
         ),
-        "CbcOnly Finished(Optimal) must be strictly last"
+        "ExactOnly Finished(Optimal) must be strictly last"
     );
 
     let cbc_log_batches = cbc_events
         .iter()
-        .filter(|ev| matches!(ev, CooperativeEvent::CbcLogLines(_)))
+        .filter(|ev| matches!(ev, CooperativeEvent::ExactLogLines(_)))
         .count();
     assert_eq!(
         cbc_log_batches, 0,
-        "cbc_disable_logging: true must emit 0 CbcLogLines events"
+        "exact_disable_logging: true must emit 0 ExactLogLines events"
     );
 
-    let cbc_statuses: Vec<CbcTelemetry> = cbc_events
+    let cbc_statuses: Vec<ExactTelemetry> = cbc_events
         .iter()
         .filter_map(|ev| match ev {
-            CooperativeEvent::CbcStatus(t) => Some(t.clone()),
+            CooperativeEvent::ExactStatus(t) => Some(t.clone()),
             _ => None,
         })
         .collect();
@@ -955,22 +956,25 @@ fn cooperative_telemetry_and_cbc_console_logs() {
     assert_eq!(
         cbc_phase_seq,
         vec![
-            CbcPhase::LoweringIlp,
-            CbcPhase::Starting,
-            CbcPhase::Running,
-            CbcPhase::Done,
+            ExactPhase::LoweringIlp,
+            ExactPhase::Starting,
+            ExactPhase::Running,
+            ExactPhase::Done,
         ],
-        "unexpected CbcOnly phase sequence: {cbc_phase_seq:?}"
+        "unexpected ExactOnly phase sequence: {cbc_phase_seq:?}"
     );
-    let cbc_final = cbc_statuses.last().expect("expected final CbcOnly status");
+    let cbc_final = cbc_statuses
+        .last()
+        .expect("expected final ExactOnly status");
+    assert_eq!(cbc_final.backend, ExactBackend::CoinCbc);
     assert!(cbc_final.ilp_cols.is_some_and(|c| c > 0));
     assert!(cbc_final.ilp_rows.is_some_and(|r| r > 0));
     assert!(!cbc_final.warm_start_sent);
-    assert!(cbc_final.cbc_incumbents_received >= 1);
-    assert!(cbc_final.cbc_incumbents_accepted >= 1);
+    assert!(cbc_final.exact_incumbents_received >= 1);
+    assert!(cbc_final.exact_incumbents_accepted >= 1);
     let cbc_final_obj = cbc_final
-        .cbc_best_objective
-        .expect("CbcOnly must report cbc_best_objective");
+        .exact_best_objective
+        .expect("ExactOnly must report exact_best_objective");
     assert!((cbc_final_obj - expected_opt).abs() < 1e-6);
     let cbc_final_bound = cbc_final
         .dual_bound
