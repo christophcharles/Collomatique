@@ -114,11 +114,13 @@ impl ScoreBreakdown {
     }
 
     /// Sum of all family scores in [`Self::items`].
+    #[allow(dead_code)] // Diagnostic invariant helper exercised in tests.
     pub fn items_sum(&self) -> f64 {
         self.items.iter().map(|item| item.score).sum()
     }
 
     /// Number of objective families with a non-negligible contribution (`|score| > 1e-9`).
+    #[allow(dead_code)] // Diagnostic helper exercised in tests & Plan 8 summaries.
     pub fn non_zero_count(&self) -> usize {
         self.items
             .iter()

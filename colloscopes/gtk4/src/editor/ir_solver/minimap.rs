@@ -543,7 +543,6 @@ pub enum MinimapDensity {
     #[default]
     Standard,
     /// Compact thumbnail minimap for the live engine-activity card strip (no tooltips).
-    #[allow(dead_code)] // Used by dashboard worker cards in Step 6.5.
     Compact,
 }
 
@@ -1078,7 +1077,6 @@ impl ColloscopeMinimap {
 
     /// Create a compact [`ColloscopeMinimap`] tailored for dashboard worker cards
     /// (tighter spacing, smaller minimum size, interactive tooltips disabled).
-    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
     pub fn new_compact() -> Self {
         let widget = Self::new();
         widget.set_density(MinimapDensity::Compact);
@@ -1086,7 +1084,6 @@ impl ColloscopeMinimap {
     }
 
     /// Switch the visual density preset, updating tooltip behavior, size request, and rendering.
-    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
     pub fn set_density(&self, density: MinimapDensity) {
         let imp = self.imp();
         if imp.density.get() != density {
@@ -1098,7 +1095,7 @@ impl ColloscopeMinimap {
     }
 
     /// Return the active [`MinimapDensity`] preset.
-    #[allow(dead_code)] // Wired into dashboard worker cards in Step 6.5.
+    #[allow(dead_code)] // Public density accessor kept for callers & future UI.
     pub fn density(&self) -> MinimapDensity {
         self.imp().density.get()
     }

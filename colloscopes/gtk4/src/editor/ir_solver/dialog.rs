@@ -1,17 +1,23 @@
 //! Non-modal GTK4 window hosting the real-time cooperative IR + CoinCBC solver
-//! and its GPU-rendered [`ColloscopeMinimap`].
+//! dashboard, vector [`ConvergenceChart`], GPU-rendered [`ColloscopeMinimap`],
+//! per-worker detail tabs, and permanently integrated CoinCBC console (Plan 6).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use adw::prelude::{AdwDialogExt, AlertDialogExt, AlertDialogExtManual};
 use gtk::glib;
-use gtk::prelude::{BoxExt, ButtonExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt};
+use gtk::pango;
+use gtk::prelude::{
+    BoxExt, ButtonExt, GridExt, GtkWindowExt, OrientableExt, ToggleButtonExt, WidgetExt,
+};
 use relm4::{Component, ComponentParts, ComponentSender, RelmWidgetExt, adw, gtk};
 
 use collomatique_constraints_colloscopes::{
-    EngineExe, EngineMode, EngineSlotPlan, SolveConfig, available_cpus, decode_ir_solution,
-    resolve_engine_slots, solve_configured_ir_cooperative_with_events,
+    CbcPhase, CbcTelemetry, CompiledEvaluator, CooperativeEvent, EngineExe, EngineMode,
+    EngineSlotPlan, SolveConfig, available_cpus, decode_ir_solution, resolve_engine_slots,
+    solve_configured_ir_cooperative_with_telemetry,
 };
 use collomatique_ir_solver::{
     CancelToken, IncumbentSolution, IrSolverEvent, SolveOutcome, SolveStatus, SolverPhase,
@@ -22,28 +28,36 @@ use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 use collomatique_state_colloscopes::colloscopes::Colloscope;
 
+use crate::editor::ir_solver::candidates::{CandidateOrigin, CandidateSolution, CandidateStore};
+use crate::editor::ir_solver::cbc_console::ConsoleRingBuffer;
+use crate::editor::ir_solver::convergence_chart::{ConvergenceChart, ScaleMode, format_time_label};
 use crate::editor::ir_solver::minimap::{
     ColloscopeMinimap, MinimapFrame, MinimapLayout, extract_root_fixed_mask,
 };
+use crate::editor::ir_solver::score_breakdown::{ScoreBreakdown, compute_score_breakdown};
+use crate::editor::ir_solver::worker_views::{
+    CbcWorkerUi, HeuristicWorkerState, HeuristicWorkerUi, format_cbc_card_preview,
+    format_cbc_metrics, format_count, format_gap, format_objective, valid_dual_bound,
+};
 use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
-/// Wall-clock refresh period for the elapsed timer while a solve is active.
+/// Wall-clock refresh period for the elapsed timer and live convergence X-axis.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Bounded worker-to-UI channel capacity: snapshots use `try_send` and drop
-/// silently on backpressure while `Ready`, `Incumbent`, `Finished`, and `Failed`
-/// use `blocking_send` and are never lost.
-const WORKER_CHANNEL_CAPACITY: usize = 16;
+/// Bounded worker-to-UI channel capacity: snapshots and console log batches use
+/// `try_send` and drop silently on backpressure while `Ready`, `Incumbent`,
+/// phase-transition `CbcStatus`, `Finished`, and `Failed` use `blocking_send`
+/// and are never lost.
+const WORKER_CHANNEL_CAPACITY: usize = 64;
 
-/// Display mode of the [`ColloscopeMinimap`] inside [`Dialog`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ViewMode {
-    /// Live search exploration (active epoch column highlight + conflict borders).
-    #[default]
-    LiveExploration,
-    /// Best verified incumbent solution (preserving root-fixed frozen periods).
-    BestSolution,
-}
+/// Tab name for the main dashboard page in `adw::ViewStack`.
+const DASHBOARD_TAB: &str = "dashboard";
+
+/// Tab name for the CoinCBC detail page in `adw::ViewStack`.
+const CBC_TAB: &str = "cbc";
+
+/// Number of live console lines shown on the dashboard CoinCBC summary card.
+const CBC_CARD_PREVIEW_LINES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DialogPhase {
@@ -65,16 +79,22 @@ pub(crate) enum WorkerMsg {
     Incumbent {
         solution: Box<IncumbentSolution>,
         colloscope: Box<Colloscope>,
+        breakdown: Box<ScoreBreakdown>,
+        origin: CandidateOrigin,
+        found_at_ms: u64,
     },
+    CbcStatus(Box<CbcTelemetry>),
+    CbcLogBatch(Vec<String>),
     Finished {
         outcome: Box<SolveOutcome>,
-        final_snapshot: Option<Box<VisualSnapshot>>,
+        final_snapshots: Vec<VisualSnapshot>,
     },
     Failed(String),
 }
 
-/// Execute IR construction, minimap layout precomputation, and cooperative IR + CoinCBC
-/// solving off the UI thread, streaming progress over `tx`.
+/// Execute IR construction, minimap layout precomputation, per-incumbent score
+/// breakdown evaluation, and cooperative IR + CoinCBC solving off the UI thread,
+/// streaming structured telemetry over `tx`.
 ///
 /// Purely headless (no GTK main loop required) so it can be exercised end-to-end
 /// in unit tests.
@@ -124,30 +144,45 @@ pub(crate) fn run_worker(
         return;
     }
 
+    let breakdown_evaluator = CompiledEvaluator::from_model(&ir);
+    let mut breakdown_scratch = breakdown_evaluator.new_scratch();
+
     let coop_cfg = options.to_cooperative_config(fallback_seed);
-    let mut last_snapshot: Option<VisualSnapshot> = None;
+    let mut last_worker_snapshots: BTreeMap<Option<usize>, VisualSnapshot> = BTreeMap::new();
+    let mut last_cbc_phase: Option<CbcPhase> = None;
     let mut decode_error: Option<String> = None;
     let mut sent_finished = false;
 
-    let solve_res = solve_configured_ir_cooperative_with_events(
+    let solve_res = solve_configured_ir_cooperative_with_telemetry(
         &params,
         &ir,
         &engine,
         &coop_cfg,
         &cancel,
         |ev| match ev {
-            IrSolverEvent::Snapshot(snap) => {
-                last_snapshot = Some(snap.clone());
-                // Drop silently on backpressure so the solver thread is never throttled by UI rendering.
+            CooperativeEvent::Solver(IrSolverEvent::Snapshot(snap)) => {
+                last_worker_snapshots.insert(snap.worker_id, snap.clone());
+                // Drop silently on backpressure so solver threads are never throttled by UI rendering.
                 let _ = tx.try_send(WorkerMsg::Snapshot(Box::new(snap)));
             }
-            IrSolverEvent::Incumbent(sol) => {
+            CooperativeEvent::Solver(IrSolverEvent::Incumbent(sol)) => {
                 match decode_ir_solution(&params, &ir, &fixed_group_lists, &sol.base_values) {
                     Some(decoded) => {
+                        let breakdown = compute_score_breakdown(
+                            &breakdown_evaluator,
+                            &sol.base_values,
+                            sol.objective,
+                            &mut breakdown_scratch,
+                        );
+                        let origin = CandidateOrigin::from(sol.source);
+                        let found_at_ms = sol.stats.elapsed_ms;
                         if tx
                             .blocking_send(WorkerMsg::Incumbent {
                                 solution: Box::new(sol),
                                 colloscope: Box::new(decoded),
+                                breakdown: Box::new(breakdown),
+                                origin,
+                                found_at_ms,
                             })
                             .is_err()
                         {
@@ -165,13 +200,36 @@ pub(crate) fn run_worker(
                     }
                 }
             }
-            IrSolverEvent::Finished(outcome) => {
+            CooperativeEvent::Solver(IrSolverEvent::Finished(outcome)) => {
                 if decode_error.is_none() {
                     sent_finished = true;
+                    let final_snapshots: Vec<VisualSnapshot> =
+                        std::mem::take(&mut last_worker_snapshots)
+                            .into_values()
+                            .collect();
                     let _ = tx.blocking_send(WorkerMsg::Finished {
                         outcome: Box::new(outcome),
-                        final_snapshot: last_snapshot.take().map(Box::new),
+                        final_snapshots,
                     });
+                }
+            }
+            CooperativeEvent::CbcStatus(telemetry) => {
+                let phase_changed = last_cbc_phase != Some(telemetry.phase);
+                last_cbc_phase = Some(telemetry.phase);
+                if phase_changed {
+                    if tx
+                        .blocking_send(WorkerMsg::CbcStatus(Box::new(telemetry)))
+                        .is_err()
+                    {
+                        cancel.cancel();
+                    }
+                } else {
+                    let _ = tx.try_send(WorkerMsg::CbcStatus(Box::new(telemetry)));
+                }
+            }
+            CooperativeEvent::CbcLogLines(lines) => {
+                if !lines.is_empty() {
+                    let _ = tx.try_send(WorkerMsg::CbcLogBatch(lines));
                 }
             }
         },
@@ -186,43 +244,31 @@ pub(crate) fn run_worker(
     } else if let Ok(outcome) = solve_res
         && !sent_finished
     {
+        let final_snapshots: Vec<VisualSnapshot> = last_worker_snapshots.into_values().collect();
         let _ = tx.blocking_send(WorkerMsg::Finished {
             outcome: Box::new(outcome),
-            final_snapshot: last_snapshot.take().map(Box::new),
+            final_snapshots,
         });
     }
 }
 
-/// Pure frame-selection policy driving [`ColloscopeMinimap`] for both live and
-/// best-solution views, preserving `FixedEmpty`/`FixedAssigned` via `root_fixed_mask`
-/// and falling back gracefully when a fast solve produces an incumbent before any
-/// intermediate snapshot reaches the UI.
-pub(crate) fn select_minimap_frame(
+/// Pure frame-selection policy driving the main dashboard [`ColloscopeMinimap`].
+///
+/// Displays the selected [`CandidateSolution`] when available (preserving frozen
+/// periods via `root_fixed_mask`), falling back to the leader/synthesized live
+/// snapshot while searching for the first feasible solution, or an empty grid.
+pub(crate) fn select_dashboard_minimap_frame(
     layout: &MinimapLayout,
-    view_mode: ViewMode,
-    latest_snapshot: Option<&VisualSnapshot>,
-    best_solution: Option<&IncumbentSolution>,
+    selected_candidate: Option<&CandidateSolution>,
+    fallback_snapshot: Option<&VisualSnapshot>,
     root_fixed_mask: Option<&[bool]>,
 ) -> MinimapFrame {
-    match view_mode {
-        ViewMode::BestSolution => {
-            if let Some(sol) = best_solution {
-                MinimapFrame::from_base_values(layout, &sol.base_values, root_fixed_mask)
-            } else if let Some(snap) = latest_snapshot {
-                MinimapFrame::from_snapshot(layout, snap)
-            } else {
-                MinimapFrame::empty(layout)
-            }
-        }
-        ViewMode::LiveExploration => {
-            if let Some(snap) = latest_snapshot {
-                MinimapFrame::from_snapshot(layout, snap)
-            } else if let Some(sol) = best_solution {
-                MinimapFrame::from_base_values(layout, &sol.base_values, root_fixed_mask)
-            } else {
-                MinimapFrame::empty(layout)
-            }
-        }
+    if let Some(cand) = selected_candidate {
+        MinimapFrame::from_base_values(layout, cand.base_values(), root_fixed_mask)
+    } else if let Some(snap) = fallback_snapshot {
+        MinimapFrame::from_snapshot(layout, snap)
+    } else {
+        MinimapFrame::empty(layout)
     }
 }
 
@@ -235,68 +281,6 @@ pub(crate) fn format_elapsed(duration: Duration) -> String {
         (secs % 3600) / 60,
         secs % 60
     )
-}
-
-/// Format an unsigned counter with narrow non-breaking space grouping (e.g. `18\u{202f}420`).
-pub(crate) fn format_count(n: u64) -> String {
-    let digits = n.to_string();
-    let len = digits.len();
-    let mut out = String::with_capacity(len + len / 3);
-    for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (len - i).is_multiple_of(3) {
-            out.push('\u{202f}');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Format a search node throughput (`nodes` over `elapsed_ms`).
-pub(crate) fn format_rate(nodes: u64, elapsed_ms: u64) -> String {
-    if elapsed_ms == 0 || nodes == 0 {
-        return "-".to_string();
-    }
-    let per_sec = (nodes as f64) * 1000.0 / (elapsed_ms as f64);
-    if per_sec >= 1_000_000.0 {
-        format!("{:.1} M/s", per_sec / 1_000_000.0)
-    } else if per_sec >= 1_000.0 {
-        format!("{:.1} k/s", per_sec / 1_000.0)
-    } else {
-        format!("{:.0} /s", per_sec)
-    }
-}
-
-/// Format an optional objective score with grouped integer digits and 1 decimal place.
-pub(crate) fn format_objective(value: Option<f64>) -> String {
-    let Some(v) = value else {
-        return "-".to_string();
-    };
-    if !v.is_finite() {
-        return "-".to_string();
-    }
-    let sign = if v < 0.0 { "-" } else { "" };
-    let tenths = (v.abs() * 10.0).round() as u64;
-    let whole = tenths / 10;
-    let frac = tenths % 10;
-    format!("{sign}{}.{frac}", format_count(whole))
-}
-
-/// Format the presolve constraint reduction ratio (`presolved / original (pct %)`).
-pub(crate) fn format_presolve_ratio(presolved: usize, original: usize) -> String {
-    if original == 0 {
-        return "-".to_string();
-    }
-    let pct = ((presolved as f64 / original as f64) * 100.0).round() as u64;
-    format!(
-        "{} / {} ({pct} %)",
-        format_count(presolved as u64),
-        format_count(original as u64)
-    )
-}
-
-/// Filter out non-finite and CoinCBC sentinel dual bounds (`|b| >= 1e30`).
-pub(crate) fn valid_dual_bound(bound: Option<f64>) -> Option<f64> {
-    bound.filter(|b| b.is_finite() && b.abs() < 1e30)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,55 +308,82 @@ fn status_icon(phase: &DialogPhase, has_solution: bool) -> StatusIcon {
     }
 }
 
-fn format_score_summary(
+fn format_status_kpi(phase: &DialogPhase, has_solution: bool) -> &'static str {
+    match phase {
+        DialogPhase::Idle => "Prêt",
+        DialogPhase::BuildingIr => "Construction…",
+        DialogPhase::Running => "En cours",
+        DialogPhase::Finished(SolveStatus::Optimal) => "Optimal prouvé",
+        DialogPhase::Finished(SolveStatus::FirstSolutionFound) => "1re solution",
+        DialogPhase::Finished(SolveStatus::Stopped) => {
+            if has_solution {
+                "Arrêté"
+            } else {
+                "Arrêté (sans sol.)"
+            }
+        }
+        DialogPhase::Finished(SolveStatus::Exhausted) => "Exhaustif",
+        DialogPhase::Finished(SolveStatus::Infeasible) => "Infaisable",
+        DialogPhase::Failed(_) => "Erreur",
+    }
+}
+
+fn format_bound_and_gap_kpi(
     phase: &DialogPhase,
     best_objective: Option<f64>,
     best_bound: Option<f64>,
 ) -> String {
-    let bound = valid_dual_bound(best_bound);
-    if let Some(best) = best_objective {
-        let best_str = format_objective(Some(best));
-        if matches!(phase, DialogPhase::Finished(SolveStatus::Optimal)) {
-            return format!("Meilleur score : {best_str} · Optimal prouvé");
-        }
-        if let Some(b) = bound {
-            let bound_str = format_objective(Some(b));
-            let gap = (best - b).max(0.0);
-            let gap_str = if best.abs() < 1e-9 {
-                if gap < 1e-9 {
-                    "0,0 %".to_string()
-                } else {
-                    format_objective(Some(gap))
-                }
-            } else {
-                let pct = (gap / best.abs()) * 100.0;
-                format!("{} %", format!("{pct:.1}").replace('.', ","))
-            };
-            return format!("Meilleur score : {best_str} · Borne : {bound_str} (écart {gap_str})");
-        }
-        format!("Meilleur score : {best_str}")
+    if matches!(phase, DialogPhase::Finished(SolveStatus::Optimal)) && best_objective.is_some() {
+        return format!("{} (0,0 %)", format_objective(best_objective));
+    }
+    let Some(bound) = valid_dual_bound(best_bound) else {
+        return "-".to_string();
+    };
+    let bound_str = format_objective(Some(bound));
+    match format_gap(best_objective, Some(bound)) {
+        Some(gap_str) => format!("{bound_str} ({gap_str})"),
+        None => bound_str,
+    }
+}
+
+fn format_first_solution_kpi(first_solution_ms: Option<u64>) -> String {
+    match first_solution_ms {
+        Some(ms) => format_time_label(ms),
+        None => "-".to_string(),
+    }
+}
+
+fn format_solutions_kpi(solutions_found: u64, incumbent_count: u64) -> String {
+    if incumbent_count > 0 {
+        let total = solutions_found.max(incumbent_count);
+        format!(
+            "{} ({} amél.)",
+            format_count(total),
+            format_count(incumbent_count)
+        )
+    } else {
+        format_count(solutions_found)
+    }
+}
+
+fn format_candidate_header(selected: Option<&CandidateSolution>, phase: &DialogPhase) -> String {
+    if let Some(cand) = selected {
+        format!(
+            "{} · {} · {}",
+            cand.label,
+            format_objective(Some(cand.objective())),
+            cand.origin.short_label()
+        )
     } else {
         match phase {
             DialogPhase::BuildingIr => "Construction du modèle IR…".to_string(),
-            DialogPhase::Running => match bound {
-                Some(b) => format!(
-                    "Aucune solution pour l'instant · Borne : {}",
-                    format_objective(Some(b))
-                ),
-                None => "Aucune solution pour l'instant".to_string(),
-            },
             DialogPhase::Finished(SolveStatus::Infeasible) => {
                 "Aucune solution possible (modèle infaisable)".to_string()
             }
-            DialogPhase::Finished(_) => match bound {
-                Some(b) => format!(
-                    "Aucune solution trouvée · Borne : {}",
-                    format_objective(Some(b))
-                ),
-                None => "Aucune solution trouvée".to_string(),
-            },
+            DialogPhase::Finished(_) => "Aucune solution trouvée".to_string(),
             DialogPhase::Failed(_) => "Échec de la résolution".to_string(),
             DialogPhase::Idle => "Prêt".to_string(),
+            DialogPhase::Running => "Recherche de la première solution…".to_string(),
         }
     }
 }
@@ -385,7 +396,7 @@ fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> St
         EngineMode::CbcOnly => "CoinCBC".to_string(),
         EngineMode::HeuristicOnly => {
             if slot_plan.heuristic_workers > 1 {
-                format!("Heuristique ({} threads)", slot_plan.heuristic_workers)
+                format!("Heuristique ({} fils)", slot_plan.heuristic_workers)
             } else {
                 "Heuristique".to_string()
             }
@@ -423,88 +434,7 @@ fn format_header_subtitle(
     format!("{status} · {elapsed}")
 }
 
-fn format_debug_line_primary(
-    latest_snapshot: Option<&VisualSnapshot>,
-    latest_stats: &SolverStats,
-    best_objective: Option<f64>,
-    elapsed: Duration,
-) -> String {
-    let epoch_str = match latest_snapshot {
-        Some(snap) if snap.num_epochs > 0 => {
-            let phase_prefix = match snap.phase {
-                SolverPhase::Constructive => "",
-                SolverPhase::Lns => "LNS · ",
-            };
-            format!(
-                "{phase_prefix}{} ({}/{})",
-                snap.current_epoch_label,
-                (snap.current_epoch + 1).min(snap.num_epochs),
-                snap.num_epochs
-            )
-        }
-        _ => "-".to_string(),
-    };
-    let elapsed = format_elapsed(elapsed);
-    let cur_obj = format_objective(latest_stats.current_objective);
-    let best_obj = format_objective(best_objective.or(latest_stats.best_objective));
-    let mut line = format!(
-        "Époque : {epoch_str}  ·  Temps : {elapsed}  ·  Objectif : {cur_obj}  ·  Meilleur : {best_obj}"
-    );
-    if let Some(bound) = valid_dual_bound(latest_stats.best_bound) {
-        line.push_str(&format!("  ·  Borne : {}", format_objective(Some(bound))));
-    }
-    line
-}
-
-fn format_debug_line_secondary(
-    stats: &SolverStats,
-    ir_stats: Option<IrStats>,
-    elapsed: Duration,
-    engine_mode: EngineMode,
-    slot_plan: EngineSlotPlan,
-) -> String {
-    let elapsed_ms = if stats.elapsed_ms > 0 {
-        stats.elapsed_ms
-    } else {
-        elapsed.as_millis() as u64
-    };
-    let nodes = format_count(stats.nodes);
-    let rate = format_rate(stats.nodes, elapsed_ms);
-    let backtracks = format_count(stats.backtracks);
-    let rollbacks = format_count(stats.inter_epoch_rollbacks);
-    let restarts = format_count(stats.restarts);
-    let solutions = format_count(stats.solutions_found);
-    let constraints = if stats.original_constraints > 0 {
-        format_presolve_ratio(stats.presolved_constraints, stats.original_constraints)
-    } else if let Some(ir) = ir_stats {
-        format!("{} (IR)", format_count(ir.num_constraints as u64))
-    } else {
-        "-".to_string()
-    };
-    let mut line = format!(
-        "Nœuds : {nodes} ({rate})  ·  Backtracks : {backtracks}  ·  Rollbacks : {rollbacks}  ·  Restarts : {restarts}  ·  Solutions : {solutions}  ·  Contraintes : {constraints}"
-    );
-    if stats.lns_iterations > 0 {
-        line.push_str(&format!(
-            "  ·  LNS : {} / {}",
-            format_count(stats.lns_improvements),
-            format_count(stats.lns_iterations)
-        ));
-    }
-    if stats.exact_nodes > 0 {
-        line.push_str(&format!(
-            "  ·  CBC : {} nœuds",
-            format_count(stats.exact_nodes)
-        ));
-    }
-    line.push_str(&format!(
-        "  ·  {}",
-        format_engine_mode_summary(engine_mode, slot_plan)
-    ));
-    line
-}
-
-/// Non-modal real-time cooperative IR + CoinCBC solver window.
+/// Non-modal real-time cooperative IR + CoinCBC solver dashboard window.
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
@@ -516,21 +446,37 @@ pub struct Dialog {
     pending_close: bool,
     close_confirm_open: bool,
     import_redundant: bool,
-    view_mode: ViewMode,
-    show_debug: bool,
+    scale_mode: ScaleMode,
+    active_tab: String,
 
-    cancel: Option<CancelToken>,
+    // Imperative GTK4 containers mounted via `#[local_ref]` in `view!`.
+    view_stack: adw::ViewStack,
+    cards_strip_box: gtk::Box,
+    breakdown_grid: gtk::Grid,
     minimap: ColloscopeMinimap,
+    chart: ConvergenceChart,
+
+    // Solver & telemetry state.
+    cancel: Option<CancelToken>,
     layout: Option<Arc<MinimapLayout>>,
     ir_stats: Option<IrStats>,
     root_fixed_mask: Option<Vec<bool>>,
-    latest_snapshot: Option<VisualSnapshot>,
+    fallback_snapshot: Option<VisualSnapshot>,
     latest_stats: SolverStats,
-    best_solution: Option<IncumbentSolution>,
-    best_colloscope: Option<Colloscope>,
+    candidates: CandidateStore,
+    incumbent_count: u64,
+    first_solution_ms: Option<u64>,
+    leader_worker_id: usize,
+    worker_states: Vec<HeuristicWorkerState>,
+    worker_uis: Vec<HeuristicWorkerUi>,
+    cbc_telemetry: Option<CbcTelemetry>,
+    cbc_console_buf: ConsoleRingBuffer,
+    cbc_console_synced: u64,
+    cbc_ui: Option<CbcWorkerUi>,
 
     run_gen: u64,
     run_start: Option<Instant>,
+    solve_start: Option<Instant>,
     run_end: Option<Instant>,
 }
 
@@ -557,8 +503,9 @@ pub enum DialogInput {
     ImportRequest,
     ImportOutcome(Result<(), String>),
     SetImportRedundant(bool),
-    SetViewMode(ViewMode),
-    ToggleDebug(bool),
+    SetScaleMode(ScaleMode),
+    SelectTab(String),
+    ActiveTabChanged(String),
     IgnoreOrRefresh,
     Close,
 }
@@ -589,6 +536,29 @@ impl Dialog {
         matches!(self.phase, DialogPhase::BuildingIr | DialogPhase::Running)
     }
 
+    fn has_solution(&self) -> bool {
+        self.candidates.selected().is_some()
+    }
+
+    fn best_objective(&self) -> Option<f64> {
+        self.candidates
+            .selected()
+            .map(CandidateSolution::objective)
+            .or(self.latest_stats.best_objective)
+    }
+
+    fn effective_dual_bound(&self) -> Option<f64> {
+        let stats_bound = valid_dual_bound(self.latest_stats.best_bound);
+        let cbc_bound = self
+            .cbc_telemetry
+            .as_ref()
+            .and_then(|t| valid_dual_bound(t.dual_bound));
+        match (stats_bound, cbc_bound) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn elapsed_duration(&self) -> Duration {
         match (self.run_start, self.run_end) {
             (Some(s), Some(e)) => e.saturating_duration_since(s),
@@ -597,25 +567,73 @@ impl Dialog {
         }
     }
 
+    fn solve_elapsed_ms(&self) -> u64 {
+        match (self.solve_start, self.run_end) {
+            (Some(s), Some(e)) => e.saturating_duration_since(s).as_millis() as u64,
+            (Some(s), None) => s.elapsed().as_millis() as u64,
+            _ => 0,
+        }
+    }
+
+    fn leader_solver_phase(&self) -> Option<SolverPhase> {
+        self.worker_states
+            .get(self.leader_worker_id)
+            .and_then(|w| w.latest_snapshot.as_ref())
+            .or(self.fallback_snapshot.as_ref())
+            .map(|s| s.phase)
+    }
+
     fn header_subtitle(&self) -> String {
         format_header_subtitle(
             &self.phase,
             self.stop_mode,
-            self.latest_snapshot.as_ref().map(|s| s.phase),
+            self.leader_solver_phase(),
             self.elapsed_duration(),
         )
     }
 
     fn status_icon(&self) -> StatusIcon {
-        status_icon(&self.phase, self.best_colloscope.is_some())
+        status_icon(&self.phase, self.has_solution())
     }
 
-    fn score_summary(&self) -> String {
-        format_score_summary(
+    fn status_kpi(&self) -> &'static str {
+        format_status_kpi(&self.phase, self.has_solution())
+    }
+
+    fn elapsed_kpi(&self) -> String {
+        format_elapsed(self.elapsed_duration())
+    }
+
+    fn best_score_kpi(&self) -> String {
+        format_objective(self.best_objective())
+    }
+
+    fn show_bound_kpi(&self) -> bool {
+        self.slot_plan.run_cbc || self.effective_dual_bound().is_some()
+    }
+
+    fn bound_and_gap_kpi(&self) -> String {
+        format_bound_and_gap_kpi(
             &self.phase,
-            self.best_solution.as_ref().map(|s| s.objective),
-            self.latest_stats.best_bound,
+            self.best_objective(),
+            self.effective_dual_bound(),
         )
+    }
+
+    fn first_solution_kpi(&self) -> String {
+        format_first_solution_kpi(self.first_solution_ms)
+    }
+
+    fn solutions_kpi(&self) -> String {
+        format_solutions_kpi(self.latest_stats.solutions_found, self.incumbent_count)
+    }
+
+    fn engines_kpi(&self) -> String {
+        format_engine_mode_summary(self.engine_mode, self.slot_plan)
+    }
+
+    fn candidate_header(&self) -> String {
+        format_candidate_header(self.candidates.selected(), &self.phase)
     }
 
     fn failure_message(&self) -> &str {
@@ -625,37 +643,274 @@ impl Dialog {
         }
     }
 
-    fn debug_line_primary(&self) -> String {
-        format_debug_line_primary(
-            self.latest_snapshot.as_ref(),
-            &self.latest_stats,
-            self.best_solution.as_ref().map(|s| s.objective),
-            self.elapsed_duration(),
-        )
+    fn leader_or_fallback_snapshot(&self) -> Option<&VisualSnapshot> {
+        self.worker_states
+            .get(self.leader_worker_id)
+            .and_then(|w| w.latest_snapshot.as_ref())
+            .or(self.fallback_snapshot.as_ref())
     }
 
-    fn debug_line_secondary(&self) -> String {
-        format_debug_line_secondary(
-            &self.latest_stats,
-            self.ir_stats,
-            self.elapsed_duration(),
-            self.engine_mode,
-            self.slot_plan,
-        )
-    }
-
-    fn refresh_minimap(&self) {
+    fn refresh_dashboard_minimap(&self) {
         let Some(layout) = self.layout.as_deref() else {
             return;
         };
-        let frame = select_minimap_frame(
+        let frame = select_dashboard_minimap_frame(
             layout,
-            self.view_mode,
-            self.latest_snapshot.as_ref(),
-            self.best_solution.as_ref(),
+            self.candidates.selected(),
+            self.leader_or_fallback_snapshot(),
             self.root_fixed_mask.as_deref(),
         );
         self.minimap.set_frame(frame);
+    }
+
+    fn refresh_breakdown_grid(&self) {
+        while let Some(child) = self.breakdown_grid.first_child() {
+            self.breakdown_grid.remove(&child);
+        }
+
+        let Some(cand) = self.candidates.selected() else {
+            let msg = if self.is_running() {
+                "En attente de la première solution…"
+            } else {
+                "Aucune décomposition disponible"
+            };
+            let placeholder = gtk::Label::new(Some(msg));
+            placeholder.add_css_class("caption");
+            placeholder.add_css_class("dimmed");
+            placeholder.set_halign(gtk::Align::Start);
+            self.breakdown_grid.attach(&placeholder, 0, 0, 2, 1);
+            return;
+        };
+
+        if cand.breakdown.is_empty() {
+            let placeholder = gtk::Label::new(Some("Aucune famille d'objectif active"));
+            placeholder.add_css_class("caption");
+            placeholder.add_css_class("dimmed");
+            placeholder.set_halign(gtk::Align::Start);
+            self.breakdown_grid.attach(&placeholder, 0, 0, 2, 1);
+            return;
+        }
+
+        for (row, item) in cand.breakdown.items.iter().enumerate() {
+            let is_zero = item.score.abs() <= 1e-9;
+
+            let name_label = gtk::Label::new(Some(item.label));
+            name_label.add_css_class("caption");
+            if is_zero {
+                name_label.add_css_class("dimmed");
+            }
+            name_label.set_halign(gtk::Align::Start);
+            name_label.set_xalign(0.0);
+            name_label.set_hexpand(true);
+            name_label.set_ellipsize(pango::EllipsizeMode::End);
+
+            let score_text = format_objective(Some(item.score));
+            let score_label = gtk::Label::new(Some(&score_text));
+            score_label.add_css_class("caption");
+            score_label.add_css_class("numeric");
+            if is_zero {
+                score_label.add_css_class("dimmed");
+            }
+            score_label.set_halign(gtk::Align::End);
+            score_label.set_xalign(1.0);
+
+            self.breakdown_grid.attach(&name_label, 0, row as i32, 1, 1);
+            self.breakdown_grid
+                .attach(&score_label, 1, row as i32, 1, 1);
+        }
+    }
+
+    fn set_leader_worker(&mut self, new_leader: usize) {
+        if new_leader >= self.worker_states.len() || self.leader_worker_id == new_leader {
+            return;
+        }
+        let old_leader = self.leader_worker_id;
+        self.leader_worker_id = new_leader;
+        if let Some(old_state) = self.worker_states.get_mut(old_leader) {
+            old_state.is_leader = false;
+        }
+        if let Some(new_state) = self.worker_states.get_mut(new_leader) {
+            new_state.is_leader = true;
+        }
+        let layout = self.layout.as_deref();
+        if self.active_tab == DASHBOARD_TAB {
+            if let (Some(st), Some(ui)) = (
+                self.worker_states.get(old_leader),
+                self.worker_uis.get(old_leader),
+            ) {
+                ui.update_card(st, layout);
+            }
+            if let (Some(st), Some(ui)) = (
+                self.worker_states.get(new_leader),
+                self.worker_uis.get(new_leader),
+            ) {
+                ui.update_card(st, layout);
+            }
+        } else {
+            for wid in [old_leader, new_leader] {
+                if let (Some(st), Some(ui)) =
+                    (self.worker_states.get(wid), self.worker_uis.get(wid))
+                    && self.active_tab == ui.page_name
+                {
+                    ui.update_tab(st, layout, self.ir_stats);
+                }
+            }
+        }
+    }
+
+    fn sync_cbc_console_to_tab(&mut self) {
+        let Some(cbc_ui) = &self.cbc_ui else {
+            return;
+        };
+        let total = self.cbc_console_buf.total_received();
+        let missed = total.saturating_sub(self.cbc_console_synced);
+        if missed == 0 {
+            return;
+        }
+        if missed <= self.cbc_console_buf.len() as u64 {
+            let delta = self.cbc_console_buf.tail(missed as usize);
+            cbc_ui.tab.console.append_lines(&delta);
+        } else {
+            cbc_ui.tab.console.replace_from_ring(&self.cbc_console_buf);
+        }
+        self.cbc_console_synced = total;
+    }
+
+    fn refresh_cbc_card(&self) {
+        let Some(cbc_ui) = &self.cbc_ui else {
+            return;
+        };
+        let metrics = format_cbc_metrics(self.cbc_telemetry.as_ref(), self.best_objective());
+        let preview = format_cbc_card_preview(
+            &self.cbc_console_buf,
+            self.cbc_telemetry.as_ref(),
+            CBC_CARD_PREVIEW_LINES,
+        );
+        cbc_ui.card.update(&metrics, &preview);
+    }
+
+    fn refresh_cbc_tab(&mut self) {
+        let metrics = format_cbc_metrics(self.cbc_telemetry.as_ref(), self.best_objective());
+        if let Some(cbc_ui) = &self.cbc_ui {
+            cbc_ui.tab.update_metrics(&metrics);
+        }
+        self.sync_cbc_console_to_tab();
+    }
+
+    fn refresh_active_tab(&mut self) {
+        let layout = self.layout.as_deref();
+        if self.active_tab == DASHBOARD_TAB {
+            self.refresh_dashboard_minimap();
+            for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
+                ui.update_card(state, layout);
+            }
+            self.refresh_cbc_card();
+        } else if self.active_tab == CBC_TAB {
+            self.refresh_cbc_tab();
+        } else {
+            for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
+                if self.active_tab == ui.page_name {
+                    ui.update_tab(state, layout, self.ir_stats);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn finalize_pending_cbc_telemetry(&mut self, status: SolveStatus) {
+        if self.slot_plan.run_cbc
+            && let Some(tel) = &mut self.cbc_telemetry
+            && !matches!(
+                tel.phase,
+                CbcPhase::Done | CbcPhase::Skipped | CbcPhase::Failed
+            )
+        {
+            tel.phase = CbcPhase::Skipped;
+            if tel.status_detail.is_none() {
+                tel.status_detail = Some(
+                    match status {
+                        SolveStatus::Infeasible => "Infaisabilité prouvée à la racine",
+                        SolveStatus::FirstSolutionFound => "Première solution déjà trouvée",
+                        SolveStatus::Stopped => "Résolution arrêtée avant le lancement de CoinCBC",
+                        _ => "Résolution terminée avant le lancement de CoinCBC",
+                    }
+                    .to_string(),
+                );
+            }
+        }
+    }
+
+    fn rebuild_engine_views(&mut self, sender: &ComponentSender<Self>) {
+        // Switch back to the permanent dashboard page BEFORE removing dynamic pages
+        // so GTK never emits spurious `visible-child-name` switches to sibling pages.
+        self.active_tab = DASHBOARD_TAB.to_string();
+        self.view_stack.set_visible_child_name(DASHBOARD_TAB);
+
+        for ui in self.worker_uis.drain(..) {
+            self.view_stack.remove(&ui.tab.page_root);
+            self.cards_strip_box.remove(&ui.card.card_button);
+        }
+        if let Some(cbc_ui) = self.cbc_ui.take() {
+            self.view_stack.remove(&cbc_ui.tab.page_root);
+            self.cards_strip_box.remove(&cbc_ui.card.card_button);
+        }
+
+        self.worker_states.clear();
+        self.leader_worker_id = 0;
+
+        for wid in 0..self.slot_plan.heuristic_workers {
+            let is_leader = wid == self.leader_worker_id;
+            let state = HeuristicWorkerState::new(wid, is_leader);
+            let input_sender = sender.input_sender().clone();
+            let ui = HeuristicWorkerUi::new(wid, is_leader, move |tab_name| {
+                input_sender.emit(DialogInput::SelectTab(tab_name));
+            });
+
+            self.view_stack.add_titled_with_icon(
+                &ui.tab.page_root,
+                Some(&state.page_name()),
+                &state.title(),
+                "system-run-symbolic",
+            );
+            self.cards_strip_box.append(&ui.card.card_button);
+
+            self.worker_states.push(state);
+            self.worker_uis.push(ui);
+        }
+
+        self.cbc_console_buf.clear();
+        self.cbc_console_synced = 0;
+
+        if self.slot_plan.run_cbc {
+            let initial_phase = if self.slot_plan.heuristic_workers == 0 {
+                CbcPhase::LoweringIlp
+            } else {
+                CbcPhase::WaitingWarmStart
+            };
+            let initial_tel = CbcTelemetry {
+                phase: initial_phase,
+                ..Default::default()
+            };
+            let input_sender = sender.input_sender().clone();
+            let cbc_ui = CbcWorkerUi::new(move |tab_name| {
+                input_sender.emit(DialogInput::SelectTab(tab_name));
+            });
+
+            self.view_stack.add_titled_with_icon(
+                &cbc_ui.tab.page_root,
+                Some(CBC_TAB),
+                "CoinCBC",
+                "accessories-calculator-symbolic",
+            );
+            self.cards_strip_box.append(&cbc_ui.card.card_button);
+
+            self.cbc_telemetry = Some(initial_tel);
+            self.cbc_ui = Some(cbc_ui);
+            self.refresh_cbc_card();
+        } else {
+            self.cbc_telemetry = None;
+            self.cbc_ui = None;
+        }
     }
 
     fn cancel_active_worker(&mut self) {
@@ -677,7 +932,7 @@ impl Component for Dialog {
         #[root]
         root_window = adw::Window {
             set_modal: false,
-            set_default_size: (780, 540),
+            set_default_size: (1020, 700),
             set_resizable: true,
             #[watch]
             set_visible: !model.hidden,
@@ -721,14 +976,14 @@ impl Component for Dialog {
                             "Accepter la solution"
                         },
                         #[watch]
-                        set_sensitive: model.best_colloscope.is_some() && !model.import_redundant,
+                        set_sensitive: model.has_solution() && !model.import_redundant,
                         #[watch]
-                        set_tooltip: if model.import_redundant && model.best_colloscope.is_some() {
+                        set_tooltip: if model.import_redundant && model.has_solution() {
                             "Le document contient déjà cette solution"
                         } else if model.is_running() {
-                            "Importer la meilleure solution trouvée dans le document ; la résolution continue"
+                            "Importer la solution sélectionnée dans le document ; la résolution continue"
                         } else {
-                            "Importer la solution et fermer la fenêtre"
+                            "Importer la solution sélectionnée et fermer la fenêtre"
                         },
                         connect_clicked => DialogInput::ImportRequest,
                     },
@@ -750,54 +1005,408 @@ impl Component for Dialog {
                     set_hexpand: true,
                     set_vexpand: true,
 
-                    // Control & status strip above the minimap.
+                    // Navigation switcher bar (hidden during BuildingIr and Failed).
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Horizontal,
-                        set_spacing: 10,
-                        set_margin_top: 10,
-                        set_margin_bottom: 8,
-                        set_margin_start: 12,
-                        set_margin_end: 12,
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+                        #[watch]
+                        set_visible: !matches!(
+                            model.phase,
+                            DialogPhase::BuildingIr | DialogPhase::Failed(_)
+                        ),
+
+                        gtk::ScrolledWindow {
+                            set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
+                            set_propagate_natural_height: true,
+                            set_hexpand: true,
+
+                            gtk::Box {
+                                set_orientation: gtk::Orientation::Horizontal,
+                                set_halign: gtk::Align::Center,
+                                set_margin_top: 4,
+                                set_margin_bottom: 4,
+                                set_margin_start: 12,
+                                set_margin_end: 12,
+
+                                adw::ViewSwitcher {
+                                    set_stack: Some(view_stack_widget),
+                                    set_policy: adw::ViewSwitcherPolicy::Wide,
+                                },
+                            },
+                        },
+
+                        gtk::Separator {
+                            set_orientation: gtk::Orientation::Horizontal,
+                        },
+                    },
+
+                    // Phase: BuildingIr
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_halign: gtk::Align::Center,
                         set_valign: gtk::Align::Center,
+                        set_spacing: 10,
+                        #[watch]
+                        set_visible: matches!(model.phase, DialogPhase::BuildingIr),
 
                         adw::Spinner {
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.status_icon() == StatusIcon::Spinner,
+                            set_size_request: (44, 44),
                         },
-                        gtk::Image::from_icon_name("object-select-symbolic") {
-                            set_pixel_size: 16,
-                            add_css_class: "success",
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.status_icon() == StatusIcon::Success,
+                        gtk::Label {
+                            add_css_class: "title-4",
+                            set_label: "Construction du modèle IR…",
                         },
+                        gtk::Label {
+                            add_css_class: "dimmed",
+                            add_css_class: "caption",
+                            set_label: "Préparation des contraintes et de la miniature",
+                        },
+                    },
+
+                    // Phase: Failed
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        set_halign: gtk::Align::Center,
+                        set_valign: gtk::Align::Center,
+                        set_spacing: 10,
+                        #[watch]
+                        set_visible: matches!(model.phase, DialogPhase::Failed(_)),
+
                         gtk::Image::from_icon_name("dialog-error-symbolic") {
-                            set_pixel_size: 16,
+                            set_pixel_size: 48,
                             add_css_class: "error",
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.status_icon() == StatusIcon::Error,
                         },
-                        gtk::Image::from_icon_name("dialog-warning-symbolic") {
-                            set_pixel_size: 16,
-                            add_css_class: "warning",
-                            set_valign: gtk::Align::Center,
-                            #[watch]
-                            set_visible: model.status_icon() == StatusIcon::Warning,
+                        gtk::Label {
+                            add_css_class: "title-3",
+                            add_css_class: "error",
+                            set_label: "Erreur du solveur",
                         },
+                        gtk::Label {
+                            set_use_markup: false,
+                            set_wrap: true,
+                            set_max_width_chars: 70,
+                            set_selectable: true,
+                            set_justify: gtk::Justification::Center,
+                            #[watch]
+                            set_label: model.failure_message(),
+                        },
+                    },
+
+                    // Phase: Running / Finished / Idle (multi-engine ViewStack)
+                    #[local_ref]
+                    view_stack_widget -> adw::ViewStack {
+                        set_hexpand: true,
+                        set_vexpand: true,
+                        #[watch]
+                        set_visible: !matches!(
+                            model.phase,
+                            DialogPhase::BuildingIr | DialogPhase::Failed(_)
+                        ),
+                    },
+                },
+            },
+        },
+
+        // Detached main dashboard page registered once into `view_stack` in `init()`.
+        dashboard_page = gtk::Box {
+            set_orientation: gtk::Orientation::Vertical,
+            set_spacing: 10,
+            set_hexpand: true,
+            set_vexpand: true,
+            set_margin_top: 10,
+            set_margin_bottom: 10,
+            set_margin_start: 12,
+            set_margin_end: 12,
+
+            // 1. Curated permanent KPI strip (zero internal search counters).
+            gtk::Box {
+                add_css_class: "card",
+                set_orientation: gtk::Orientation::Horizontal,
+                set_hexpand: true,
+
+                adw::WrapBox {
+                    set_child_spacing: 18,
+                    set_line_spacing: 8,
+                    set_hexpand: true,
+                    set_margin_top: 8,
+                    set_margin_bottom: 8,
+                    set_margin_start: 14,
+                    set_margin_end: 14,
+
+                    // Status + icon
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Statut",
+                        },
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 6,
+                            set_valign: gtk::Align::Center,
+
+                            adw::Spinner {
+                                set_valign: gtk::Align::Center,
+                                #[watch]
+                                set_visible: model.status_icon() == StatusIcon::Spinner,
+                            },
+                            gtk::Image::from_icon_name("object-select-symbolic") {
+                                set_pixel_size: 16,
+                                add_css_class: "success",
+                                set_valign: gtk::Align::Center,
+                                #[watch]
+                                set_visible: model.status_icon() == StatusIcon::Success,
+                            },
+                            gtk::Image::from_icon_name("dialog-error-symbolic") {
+                                set_pixel_size: 16,
+                                add_css_class: "error",
+                                set_valign: gtk::Align::Center,
+                                #[watch]
+                                set_visible: model.status_icon() == StatusIcon::Error,
+                            },
+                            gtk::Image::from_icon_name("dialog-warning-symbolic") {
+                                set_pixel_size: 16,
+                                add_css_class: "warning",
+                                set_valign: gtk::Align::Center,
+                                #[watch]
+                                set_visible: model.status_icon() == StatusIcon::Warning,
+                            },
+                            gtk::Label {
+                                add_css_class: "heading",
+                                set_halign: gtk::Align::Start,
+                                set_use_markup: false,
+                                #[watch]
+                                set_label: model.status_kpi(),
+                            },
+                        },
+                    },
+
+                    // Temps écoulé
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Temps",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            add_css_class: "numeric",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.elapsed_kpi(),
+                        },
+                    },
+
+                    // Meilleur score
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Meilleur score",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            add_css_class: "numeric",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.best_score_kpi(),
+                        },
+                    },
+
+                    // Borne duale & Écart (when CoinCBC is active or dual bound is known)
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+                        #[watch]
+                        set_visible: model.show_bound_kpi(),
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Borne & Écart",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            add_css_class: "numeric",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.bound_and_gap_kpi(),
+                        },
+                    },
+
+                    // 1re solution
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "1re solution",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            add_css_class: "numeric",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.first_solution_kpi(),
+                        },
+                    },
+
+                    // Solutions / Améliorations
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Solutions",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            add_css_class: "numeric",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.solutions_kpi(),
+                        },
+                    },
+
+                    // Moteurs
+                    append = &gtk::Box {
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 2,
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_label: "Moteurs",
+                        },
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_halign: gtk::Align::Start,
+                            set_use_markup: false,
+                            #[watch]
+                            set_label: &model.engines_kpi(),
+                        },
+                    },
+                },
+            },
+
+            // 2. Central two-column area: Left (Minimap + Score breakdown), Right (ConvergenceChart).
+            gtk::Box {
+                set_orientation: gtk::Orientation::Horizontal,
+                set_spacing: 10,
+                set_hexpand: true,
+                set_vexpand: true,
+                set_homogeneous: true,
+
+                // Left column: Selected candidate minimap + per-family breakdown.
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 8,
+                    set_hexpand: true,
+                    set_vexpand: true,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
 
                         gtk::Label {
                             add_css_class: "heading",
                             add_css_class: "numeric",
-                            set_valign: gtk::Align::Center,
+                            set_halign: gtk::Align::Start,
+                            set_xalign: 0.0,
+                            set_hexpand: true,
+                            set_ellipsize: pango::EllipsizeMode::End,
                             set_use_markup: false,
                             #[watch]
-                            set_label: &model.score_summary(),
+                            set_label: &model.candidate_header(),
+                        },
+                    },
+
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_overflow: gtk::Overflow::Hidden,
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        #[local_ref]
+                        minimap_widget -> ColloscopeMinimap {},
+                    },
+
+                    gtk::Box {
+                        add_css_class: "card",
+                        set_orientation: gtk::Orientation::Vertical,
+                        set_spacing: 6,
+                        set_hexpand: true,
+
+                        gtk::Label {
+                            add_css_class: "caption-heading",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::Start,
+                            set_margin_top: 8,
+                            set_margin_start: 10,
+                            set_margin_end: 10,
+                            set_label: "Décomposition du score par famille",
                         },
 
-                        gtk::Box {
+                        gtk::ScrolledWindow {
+                            set_policy: (gtk::PolicyType::Never, gtk::PolicyType::Automatic),
+                            set_propagate_natural_height: true,
+                            set_max_content_height: 140,
+                            set_margin_bottom: 8,
+                            set_margin_start: 10,
+                            set_margin_end: 10,
+
+                            #[local_ref]
+                            breakdown_grid_widget -> gtk::Grid {},
+                        },
+                    },
+                },
+
+                // Right column: Convergence chart + Global / Local scale toggle.
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Vertical,
+                    set_spacing: 8,
+                    set_hexpand: true,
+                    set_vexpand: true,
+
+                    gtk::Box {
+                        set_orientation: gtk::Orientation::Horizontal,
+                        set_spacing: 8,
+                        set_valign: gtk::Align::Center,
+
+                        gtk::Label {
+                            add_css_class: "heading",
+                            set_halign: gtk::Align::Start,
                             set_hexpand: true,
+                            set_label: "Convergence",
                         },
 
                         gtk::Box {
@@ -805,187 +1414,82 @@ impl Component for Dialog {
                             add_css_class: "linked",
                             set_valign: gtk::Align::Center,
 
-                            #[name(live_toggle)]
+                            #[name(global_scale_toggle)]
                             gtk::ToggleButton {
-                                set_label: "Exploration en direct",
+                                set_label: "Échelle globale",
+                                set_tooltip_text: Some(
+                                    "Afficher l'ensemble des scores depuis t = 0",
+                                ),
                                 #[track(
-                                    live_toggle.is_active()
-                                        != (model.view_mode == ViewMode::LiveExploration)
+                                    global_scale_toggle.is_active()
+                                        != (model.scale_mode == ScaleMode::Global)
                                 )]
-                                #[block_signal(live_toggled)]
-                                set_active: model.view_mode == ViewMode::LiveExploration,
+                                #[block_signal(global_scale_toggled)]
+                                set_active: model.scale_mode == ScaleMode::Global,
                                 connect_toggled[sender] => move |btn| {
                                     sender.input(if btn.is_active() {
-                                        DialogInput::SetViewMode(ViewMode::LiveExploration)
+                                        DialogInput::SetScaleMode(ScaleMode::Global)
                                     } else {
                                         DialogInput::IgnoreOrRefresh
                                     });
-                                } @live_toggled,
+                                } @global_scale_toggled,
                             },
 
-                            #[name(best_toggle)]
+                            #[name(local_scale_toggle)]
                             gtk::ToggleButton {
-                                set_label: "Meilleure solution",
-                                #[watch]
-                                set_sensitive: model.best_solution.is_some(),
+                                set_label: "Échelle locale",
+                                set_tooltip_text: Some(
+                                    "Zoomer verticalement sur les améliorations récentes",
+                                ),
                                 #[track(
-                                    best_toggle.is_active()
-                                        != (model.view_mode == ViewMode::BestSolution)
+                                    local_scale_toggle.is_active()
+                                        != (model.scale_mode == ScaleMode::Local)
                                 )]
-                                #[block_signal(best_toggled)]
-                                set_active: model.view_mode == ViewMode::BestSolution,
+                                #[block_signal(local_scale_toggled)]
+                                set_active: model.scale_mode == ScaleMode::Local,
                                 connect_toggled[sender] => move |btn| {
                                     sender.input(if btn.is_active() {
-                                        DialogInput::SetViewMode(ViewMode::BestSolution)
+                                        DialogInput::SetScaleMode(ScaleMode::Local)
                                     } else {
                                         DialogInput::IgnoreOrRefresh
                                     });
-                                } @best_toggled,
+                                } @local_scale_toggled,
                             },
-                        },
-
-                        #[name(debug_toggle)]
-                        gtk::ToggleButton {
-                            set_icon_name: "utilities-terminal-symbolic",
-                            set_valign: gtk::Align::Center,
-                            set_tooltip_text: Some("Afficher/Masquer les statistiques détaillées"),
-                            #[track(debug_toggle.is_active() != model.show_debug)]
-                            #[block_signal(debug_toggled)]
-                            set_active: model.show_debug,
-                            connect_toggled[sender] => move |btn| {
-                                sender.input(DialogInput::ToggleDebug(btn.is_active()));
-                            } @debug_toggled,
                         },
                     },
 
-                    // Main central area: BuildingIr / Failed / Minimap card.
                     gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
+                        add_css_class: "card",
+                        set_overflow: gtk::Overflow::Hidden,
                         set_hexpand: true,
                         set_vexpand: true,
-                        set_margin_start: 12,
-                        set_margin_end: 12,
-                        set_margin_bottom: 10,
 
-                        // Phase: BuildingIr
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_hexpand: true,
-                            set_vexpand: true,
-                            set_halign: gtk::Align::Center,
-                            set_valign: gtk::Align::Center,
-                            set_spacing: 10,
-                            #[watch]
-                            set_visible: matches!(model.phase, DialogPhase::BuildingIr),
-
-                            adw::Spinner {
-                                set_size_request: (44, 44),
-                            },
-                            gtk::Label {
-                                add_css_class: "title-4",
-                                set_label: "Construction du modèle IR…",
-                            },
-                            gtk::Label {
-                                add_css_class: "dimmed",
-                                add_css_class: "caption",
-                                set_label: "Préparation des contraintes et de la miniature",
-                            },
-                        },
-
-                        // Phase: Failed
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_hexpand: true,
-                            set_vexpand: true,
-                            set_halign: gtk::Align::Center,
-                            set_valign: gtk::Align::Center,
-                            set_spacing: 10,
-                            #[watch]
-                            set_visible: matches!(model.phase, DialogPhase::Failed(_)),
-
-                            gtk::Image::from_icon_name("dialog-error-symbolic") {
-                                set_pixel_size: 48,
-                                add_css_class: "error",
-                            },
-                            gtk::Label {
-                                add_css_class: "title-3",
-                                add_css_class: "error",
-                                set_label: "Erreur du solveur",
-                            },
-                            gtk::Label {
-                                set_use_markup: false,
-                                set_wrap: true,
-                                set_max_width_chars: 70,
-                                set_selectable: true,
-                                set_justify: gtk::Justification::Center,
-                                #[watch]
-                                set_label: model.failure_message(),
-                            },
-                        },
-
-                        // Phase: Running / Finished (GPU minimap card)
-                        gtk::Box {
-                            add_css_class: "card",
-                            set_overflow: gtk::Overflow::Hidden,
-                            set_hexpand: true,
-                            set_vexpand: true,
-                            #[watch]
-                            set_visible: !matches!(
-                                model.phase,
-                                DialogPhase::BuildingIr | DialogPhase::Failed(_)
-                            ),
-
-                            #[local_ref]
-                            minimap_widget -> ColloscopeMinimap {
-                                set_size_request: (420, 220),
-                            },
-                        },
+                        #[local_ref]
+                        chart_widget -> ConvergenceChart {},
                     },
+                },
+            },
 
-                    // Compact debug footer strip.
-                    gtk::Box {
-                        set_orientation: gtk::Orientation::Vertical,
-                        set_hexpand: true,
-                        #[watch]
-                        set_visible: model.show_debug,
+            // 3. Bottom live engine activity strip (clickable mini-cards).
+            gtk::Box {
+                set_orientation: gtk::Orientation::Vertical,
+                set_spacing: 4,
+                set_hexpand: true,
 
-                        gtk::Separator {
-                            set_orientation: gtk::Orientation::Horizontal,
-                        },
+                gtk::Label {
+                    add_css_class: "caption-heading",
+                    add_css_class: "dimmed",
+                    set_halign: gtk::Align::Start,
+                    set_label: "Activité des moteurs (cliquer pour inspecter)",
+                },
 
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 2,
-                            set_margin_top: 6,
-                            set_margin_bottom: 6,
-                            set_margin_start: 12,
-                            set_margin_end: 12,
+                gtk::ScrolledWindow {
+                    set_policy: (gtk::PolicyType::Automatic, gtk::PolicyType::Never),
+                    set_propagate_natural_height: true,
+                    set_hexpand: true,
 
-                            gtk::Label {
-                                add_css_class: "caption",
-                                add_css_class: "numeric",
-                                add_css_class: "dimmed",
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                                set_use_markup: false,
-                                #[watch]
-                                set_label: &model.debug_line_primary(),
-                            },
-
-                            gtk::Label {
-                                add_css_class: "caption",
-                                add_css_class: "numeric",
-                                add_css_class: "dimmed",
-                                set_halign: gtk::Align::Start,
-                                set_xalign: 0.0,
-                                set_ellipsize: gtk::pango::EllipsizeMode::End,
-                                set_use_markup: false,
-                                #[watch]
-                                set_label: &model.debug_line_secondary(),
-                            },
-                        },
-                    },
+                    #[local_ref]
+                    cards_strip_widget -> gtk::Box {},
                 },
             },
         }
@@ -996,7 +1500,18 @@ impl Component for Dialog {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let view_stack = adw::ViewStack::new();
+        let cards_strip_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cards_strip_box.set_hexpand(true);
+        cards_strip_box.set_margin_bottom(2);
+
+        let breakdown_grid = gtk::Grid::new();
+        breakdown_grid.set_column_spacing(12);
+        breakdown_grid.set_row_spacing(4);
+        breakdown_grid.set_hexpand(true);
+
         let minimap = ColloscopeMinimap::new();
+        let chart = ConvergenceChart::new();
         let default_mode = EngineMode::default();
         let default_plan = resolve_engine_slots(default_mode, None, None, available_cpus());
 
@@ -1011,24 +1526,60 @@ impl Component for Dialog {
             pending_close: false,
             close_confirm_open: false,
             import_redundant: false,
-            view_mode: ViewMode::LiveExploration,
-            show_debug: true,
-            cancel: None,
+            scale_mode: ScaleMode::Global,
+            active_tab: DASHBOARD_TAB.to_string(),
+            view_stack,
+            cards_strip_box,
+            breakdown_grid,
             minimap,
+            chart,
+            cancel: None,
             layout: None,
             ir_stats: None,
             root_fixed_mask: None,
-            latest_snapshot: None,
+            fallback_snapshot: None,
             latest_stats: SolverStats::default(),
-            best_solution: None,
-            best_colloscope: None,
+            candidates: CandidateStore::new(),
+            incumbent_count: 0,
+            first_solution_ms: None,
+            leader_worker_id: 0,
+            worker_states: Vec::new(),
+            worker_uis: Vec::new(),
+            cbc_telemetry: None,
+            cbc_console_buf: ConsoleRingBuffer::default(),
+            cbc_console_synced: 0,
+            cbc_ui: None,
             run_gen: 0,
             run_start: None,
+            solve_start: None,
             run_end: None,
         };
 
+        let view_stack_widget = &model.view_stack;
         let minimap_widget = &model.minimap;
+        let breakdown_grid_widget = &model.breakdown_grid;
+        let chart_widget = &model.chart;
+        let cards_strip_widget = &model.cards_strip_box;
         let widgets = view_output!();
+
+        model.view_stack.add_titled_with_icon(
+            &widgets.dashboard_page,
+            Some(DASHBOARD_TAB),
+            "Tableau de bord",
+            "view-grid-symbolic",
+        );
+        model.view_stack.set_visible_child_name(DASHBOARD_TAB);
+
+        let input_sender = sender.input_sender().clone();
+        model
+            .view_stack
+            .connect_visible_child_name_notify(move |stack| {
+                if let Some(name) = stack.visible_child_name() {
+                    input_sender.emit(DialogInput::ActiveTabChanged(name.to_string()));
+                }
+            });
+
+        model.refresh_breakdown_grid();
 
         ComponentParts { model, widgets }
     }
@@ -1058,19 +1609,25 @@ impl Component for Dialog {
                 self.pending_close = false;
                 self.close_confirm_open = false;
                 self.import_redundant = false;
-                self.view_mode = ViewMode::LiveExploration;
+                self.scale_mode = ScaleMode::Global;
+                self.chart.set_scale_mode(ScaleMode::Global);
+                self.chart.clear();
                 self.layout = None;
                 self.ir_stats = None;
                 self.root_fixed_mask = None;
-                self.latest_snapshot = None;
+                self.fallback_snapshot = None;
                 self.latest_stats = SolverStats::default();
-                self.best_solution = None;
-                self.best_colloscope = None;
+                self.candidates.clear();
+                self.incumbent_count = 0;
+                self.first_solution_ms = None;
                 self.minimap.clear();
+                self.refresh_breakdown_grid();
+                self.rebuild_engine_views(&sender);
 
                 self.run_gen = self.run_gen.wrapping_add(1);
                 let run_gen = self.run_gen;
                 self.run_start = Some(Instant::now());
+                self.solve_start = None;
                 self.run_end = None;
                 sender.oneshot_command(async move {
                     tokio::time::sleep(REFRESH_INTERVAL).await;
@@ -1159,7 +1716,8 @@ impl Component for Dialog {
                 self.close_confirm_open = false;
             }
             DialogInput::ImportRequest => {
-                let Some(colloscope) = self.best_colloscope.clone() else {
+                let Some(colloscope) = self.candidates.selected().map(|c| c.colloscope.clone())
+                else {
                     return;
                 };
                 if !self.is_running() {
@@ -1193,14 +1751,26 @@ impl Component for Dialog {
             DialogInput::SetImportRedundant(redundant) => {
                 self.import_redundant = redundant;
             }
-            DialogInput::SetViewMode(mode) => {
-                if self.view_mode != mode {
-                    self.view_mode = mode;
-                    self.refresh_minimap();
+            DialogInput::SetScaleMode(mode) => {
+                if self.scale_mode != mode {
+                    self.scale_mode = mode;
+                    self.chart.set_scale_mode(mode);
                 }
             }
-            DialogInput::ToggleDebug(show) => {
-                self.show_debug = show;
+            DialogInput::SelectTab(name) => {
+                if self.active_tab != name {
+                    self.view_stack.set_visible_child_name(&name);
+                }
+            }
+            DialogInput::ActiveTabChanged(name) => {
+                if self.view_stack.visible_child_name().as_deref() != Some(name.as_str()) {
+                    return;
+                }
+                if self.active_tab == name {
+                    return;
+                }
+                self.active_tab = name;
+                self.refresh_active_tab();
             }
             DialogInput::IgnoreOrRefresh => {}
             DialogInput::Close => {
@@ -1232,6 +1802,9 @@ impl Component for Dialog {
                 if run_gen != self.run_gen || !self.is_running() {
                     return;
                 }
+                if self.solve_start.is_some() {
+                    self.chart.set_elapsed_ms(self.solve_elapsed_ms());
+                }
                 sender.oneshot_command(async move {
                     tokio::time::sleep(REFRESH_INTERVAL).await;
                     DialogCommandOutput::Tick(run_gen)
@@ -1242,14 +1815,20 @@ impl Component for Dialog {
                     return;
                 }
                 self.run_end = Some(Instant::now());
-                self.phase = if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
-                    DialogPhase::Finished(SolveStatus::Stopped)
+                if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                    self.phase = DialogPhase::Finished(SolveStatus::Stopped);
+                    self.finalize_pending_cbc_telemetry(SolveStatus::Stopped);
                 } else {
-                    DialogPhase::Failed(
+                    self.phase = DialogPhase::Failed(
                         "Le thread du solveur s'est interrompu de façon inattendue.".to_string(),
-                    )
-                };
-                self.refresh_minimap();
+                    );
+                }
+                self.chart.update_series(|s| {
+                    s.set_elapsed_ms(self.solve_elapsed_ms());
+                    s.set_finished(true);
+                });
+                self.refresh_breakdown_grid();
+                self.refresh_active_tab();
             }
             DialogCommandOutput::Worker(run_gen, worker_msg) => {
                 // Ignore stale-run or post-close worker events so we never
@@ -1260,10 +1839,14 @@ impl Component for Dialog {
                 match worker_msg {
                     WorkerMsg::Ready { layout, ir_stats } => {
                         self.phase = DialogPhase::Running;
+                        self.solve_start = Some(Instant::now());
                         self.ir_stats = Some(ir_stats);
                         self.minimap.set_layout(Arc::clone(&layout));
+                        for ui in &self.worker_uis {
+                            ui.set_layout(Arc::clone(&layout));
+                        }
                         self.layout = Some(layout);
-                        self.refresh_minimap();
+                        self.refresh_active_tab();
                     }
                     WorkerMsg::Snapshot(snap) => {
                         let snap = *snap;
@@ -1273,50 +1856,189 @@ impl Component for Dialog {
                         } else {
                             false
                         };
+
+                        if let Some(t1) = snap.stats.first_solution_ms {
+                            self.first_solution_ms.get_or_insert(t1);
+                        }
+                        if let Some(bound) = valid_dual_bound(snap.stats.best_bound) {
+                            let elapsed_ms = snap.stats.elapsed_ms;
+                            self.chart.update_series(|s| s.push_dual(elapsed_ms, bound));
+                        }
                         self.latest_stats = snap.stats.clone();
-                        self.latest_snapshot = Some(snap);
-                        if self.view_mode == ViewMode::LiveExploration || mask_initialized {
-                            self.refresh_minimap();
+
+                        let wid_opt = snap.worker_id;
+                        if let Some(wid) = wid_opt
+                            && wid < self.worker_states.len()
+                        {
+                            let is_leader = wid == self.leader_worker_id;
+                            if is_leader || self.fallback_snapshot.is_none() {
+                                self.fallback_snapshot = Some(snap.clone());
+                            }
+                            self.worker_states[wid].latest_snapshot = Some(snap);
+
+                            if self.active_tab == DASHBOARD_TAB {
+                                self.worker_uis[wid]
+                                    .update_card(&self.worker_states[wid], self.layout.as_deref());
+                                if (self.candidates.is_empty() && is_leader) || mask_initialized {
+                                    self.refresh_dashboard_minimap();
+                                }
+                            } else if self.active_tab == self.worker_uis[wid].page_name {
+                                self.worker_uis[wid].update_tab(
+                                    &self.worker_states[wid],
+                                    self.layout.as_deref(),
+                                    self.ir_stats,
+                                );
+                            }
+                        } else {
+                            self.fallback_snapshot = Some(snap);
+                            if self.active_tab == DASHBOARD_TAB
+                                && (self.candidates.is_empty() || mask_initialized)
+                            {
+                                self.refresh_dashboard_minimap();
+                            }
                         }
                     }
                     WorkerMsg::Incumbent {
                         solution,
                         colloscope,
+                        breakdown,
+                        origin,
+                        found_at_ms,
                     } => {
                         let solution = *solution;
                         let colloscope = *colloscope;
+                        let breakdown = *breakdown;
+
+                        if let Some(t1) = solution.stats.first_solution_ms {
+                            self.first_solution_ms.get_or_insert(t1);
+                        }
+                        self.first_solution_ms.get_or_insert(found_at_ms);
+
                         self.latest_stats = solution.stats.clone();
-                        self.best_solution = Some(solution);
-                        self.best_colloscope = Some(colloscope.clone());
+                        self.incumbent_count = self.incumbent_count.saturating_add(1);
+
+                        if let CandidateOrigin::HeuristicWorker(wid) = origin {
+                            self.set_leader_worker(wid);
+                        }
+
+                        let objective = solution.objective;
+                        let dual_bound = valid_dual_bound(solution.stats.best_bound);
+
+                        self.candidates.upsert_global_best(
+                            solution,
+                            colloscope.clone(),
+                            breakdown,
+                            found_at_ms,
+                            origin,
+                        );
+
+                        self.chart.update_series(|series| {
+                            series.push_primal(found_at_ms, objective);
+                            if let Some(b) = dual_bound {
+                                series.push_dual(found_at_ms, b);
+                            }
+                        });
+
+                        self.refresh_breakdown_grid();
+                        if self.active_tab == DASHBOARD_TAB {
+                            self.refresh_dashboard_minimap();
+                            self.refresh_cbc_card();
+                        } else if self.active_tab == CBC_TAB {
+                            self.refresh_cbc_tab();
+                        }
+
                         sender
                             .output(DialogOutput::NewIncumbent(colloscope))
                             .unwrap();
-                        if self.view_mode == ViewMode::BestSolution
-                            || self.latest_snapshot.is_none()
-                        {
-                            self.refresh_minimap();
+                    }
+                    WorkerMsg::CbcStatus(telemetry) => {
+                        let telemetry = *telemetry;
+                        if let Some(bound) = valid_dual_bound(telemetry.dual_bound) {
+                            let prev = valid_dual_bound(self.latest_stats.best_bound);
+                            self.latest_stats.best_bound =
+                                Some(prev.map_or(bound, |p| p.max(bound)));
+                            let t_ms = telemetry.elapsed_ms;
+                            self.chart.update_series(|s| s.push_dual(t_ms, bound));
+                        }
+                        self.cbc_telemetry = Some(telemetry);
+
+                        if self.active_tab == DASHBOARD_TAB {
+                            self.refresh_cbc_card();
+                        } else if self.active_tab == CBC_TAB {
+                            self.refresh_cbc_tab();
+                        }
+                    }
+                    WorkerMsg::CbcLogBatch(lines) => {
+                        if lines.is_empty() {
+                            return;
+                        }
+                        self.cbc_console_buf.push_batch(lines.clone());
+                        if let Some(cbc_ui) = &self.cbc_ui {
+                            if self.active_tab == CBC_TAB {
+                                cbc_ui.tab.console.append_owned_lines(&lines);
+                                self.cbc_console_synced = self.cbc_console_buf.total_received();
+                            } else if self.active_tab == DASHBOARD_TAB {
+                                let preview = format_cbc_card_preview(
+                                    &self.cbc_console_buf,
+                                    self.cbc_telemetry.as_ref(),
+                                    CBC_CARD_PREVIEW_LINES,
+                                );
+                                cbc_ui.card.update_preview(&preview);
+                            }
                         }
                     }
                     WorkerMsg::Finished {
                         outcome,
-                        final_snapshot,
+                        final_snapshots,
                     } => {
                         let outcome = *outcome;
-                        self.phase = DialogPhase::Finished(outcome.status);
+                        let status = outcome.status;
+                        self.phase = DialogPhase::Finished(status);
                         self.run_end = Some(Instant::now());
+                        if let Some(t1) = outcome.stats.first_solution_ms {
+                            self.first_solution_ms.get_or_insert(t1);
+                        }
                         self.latest_stats = outcome.stats;
-                        if let Some(snap) = final_snapshot {
-                            let snap = *snap;
+
+                        for snap in final_snapshots {
                             if self.root_fixed_mask.is_none() {
                                 self.root_fixed_mask = Some(extract_root_fixed_mask(&snap));
                             }
-                            self.latest_snapshot = Some(snap);
+                            if let Some(wid) = snap.worker_id
+                                && wid < self.worker_states.len()
+                            {
+                                if wid == self.leader_worker_id || self.fallback_snapshot.is_none()
+                                {
+                                    self.fallback_snapshot = Some(snap.clone());
+                                }
+                                self.worker_states[wid].latest_snapshot = Some(snap);
+                            } else {
+                                self.fallback_snapshot = Some(snap);
+                            }
                         }
-                        self.refresh_minimap();
+
+                        self.finalize_pending_cbc_telemetry(status);
+
+                        let end_ms = self.latest_stats.elapsed_ms.max(self.solve_elapsed_ms());
+                        let final_bound = self.effective_dual_bound();
+                        self.chart.update_series(|series| {
+                            series.set_elapsed_ms(end_ms);
+                            if let Some(b) = final_bound {
+                                series.push_dual(end_ms, b);
+                            }
+                            if status == SolveStatus::Optimal {
+                                series.mark_optimal(end_ms);
+                            }
+                            series.set_finished(true);
+                        });
+
+                        self.refresh_breakdown_grid();
+                        self.refresh_active_tab();
                     }
                     WorkerMsg::Failed(err) => {
                         self.phase = DialogPhase::Failed(err);
                         self.run_end = Some(Instant::now());
+                        self.chart.update_series(|s| s.set_finished(true));
                     }
                 }
             }
@@ -1337,9 +2059,10 @@ impl Component for Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::path::PathBuf;
 
-    use collomatique_ir_solver::BaseVarVisualState;
+    use collomatique_ir_solver::{BaseVarVisualState, IncumbentSource};
     use collomatique_storage::deserialize_data;
 
     use crate::editor::ir_solver::minimap::{MinimapCellKind, MinimapCellState};
@@ -1354,225 +2077,46 @@ mod tests {
     }
 
     #[test]
-    fn formatting_helpers_handle_normal_and_edge_cases() {
+    fn elapsed_and_dashboard_kpi_formatters_cover_all_states_and_guards() {
         assert_eq!(format_elapsed(Duration::from_secs(0)), "00:00:00");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "00:01:05");
         assert_eq!(format_elapsed(Duration::from_secs(3661)), "01:01:01");
 
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(999), "999");
-        assert_eq!(format_count(1_000), "1\u{202f}000");
-        assert_eq!(format_count(18_420), "18\u{202f}420");
-        assert_eq!(format_count(1_234_567), "1\u{202f}234\u{202f}567");
-
-        assert_eq!(format_rate(0, 1_000), "-");
-        assert_eq!(format_rate(100, 0), "-");
-        assert_eq!(format_rate(500, 1_000), "500 /s");
-        assert_eq!(format_rate(46_200, 1_000), "46.2 k/s");
-        assert_eq!(format_rate(2_500_000, 1_000), "2.5 M/s");
-
-        assert_eq!(format_objective(None), "-");
-        assert_eq!(format_objective(Some(f64::NAN)), "-");
-        assert_eq!(format_objective(Some(f64::INFINITY)), "-");
-        assert_eq!(format_objective(Some(0.0)), "0.0");
-        assert_eq!(format_objective(Some(14_200.0)), "14\u{202f}200.0");
-        assert_eq!(format_objective(Some(-12.34)), "-12.3");
-
-        assert_eq!(format_presolve_ratio(0, 0), "-");
+        // Status KPI & icons across all phases.
+        assert_eq!(format_status_kpi(&DialogPhase::Idle, false), "Prêt");
         assert_eq!(
-            format_presolve_ratio(6_840, 27_274),
-            "6\u{202f}840 / 27\u{202f}274 (25 %)"
+            format_status_kpi(&DialogPhase::BuildingIr, false),
+            "Construction…"
         );
-    }
-
-    #[test]
-    fn lns_telemetry_formatting_shows_phase_and_counters() {
-        let elapsed = Duration::from_secs(5);
-
-        // Header subtitle reflects LNS only while running in SolverPhase::Lns.
+        assert_eq!(format_status_kpi(&DialogPhase::Running, true), "En cours");
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Running,
-                IrSolveStopMode::Continuous,
-                Some(SolverPhase::Constructive),
-                elapsed,
+            format_status_kpi(&DialogPhase::Finished(SolveStatus::Optimal), true),
+            "Optimal prouvé"
+        );
+        assert_eq!(
+            format_status_kpi(
+                &DialogPhase::Finished(SolveStatus::FirstSolutionFound),
+                true
             ),
-            "Optimisation en cours · 00:00:05"
+            "1re solution"
         );
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Running,
-                IrSolveStopMode::FirstSolution,
-                Some(SolverPhase::Constructive),
-                elapsed,
-            ),
-            "Recherche d'une solution… · 00:00:05"
+            format_status_kpi(&DialogPhase::Finished(SolveStatus::Stopped), true),
+            "Arrêté"
         );
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Running,
-                IrSolveStopMode::Continuous,
-                Some(SolverPhase::Lns),
-                elapsed,
-            ),
-            "Amélioration locale (LNS) · 00:00:05"
+            format_status_kpi(&DialogPhase::Finished(SolveStatus::Stopped), false),
+            "Arrêté (sans sol.)"
         );
         assert_eq!(
-            format_header_subtitle(
-                &DialogPhase::Finished(SolveStatus::Stopped),
-                IrSolveStopMode::Continuous,
-                Some(SolverPhase::Lns),
-                elapsed,
-            ),
-            "Arrêté · 00:00:05"
-        );
-
-        let stats_no_lns = SolverStats {
-            nodes: 500,
-            elapsed_ms: 1_000,
-            current_objective: Some(120.0),
-            best_objective: Some(100.0),
-            ..Default::default()
-        };
-        let snap_constructive = VisualSnapshot {
-            base_states: Vec::new(),
-            current_epoch: 3,
-            num_epochs: 30,
-            current_visual_week: Some(3),
-            current_epoch_label: "Semaine 4".to_string(),
-            conflict_vars: Vec::new(),
-            phase: SolverPhase::Constructive,
-            stats: stats_no_lns.clone(),
-            worker_id: Some(0),
-            worker_stats: None,
-        };
-        let primary_constructive = format_debug_line_primary(
-            Some(&snap_constructive),
-            &stats_no_lns,
-            Some(100.0),
-            elapsed,
-        );
-        assert!(primary_constructive.starts_with("Époque : Semaine 4 (4/30)  ·  "));
-        assert!(!primary_constructive.contains("LNS · "));
-
-        let mut snap_lns = snap_constructive;
-        snap_lns.phase = SolverPhase::Lns;
-        let primary_lns =
-            format_debug_line_primary(Some(&snap_lns), &stats_no_lns, Some(100.0), elapsed);
-        assert!(primary_lns.starts_with("Époque : LNS · Semaine 4 (4/30)  ·  "));
-
-        let single_heur_plan = EngineSlotPlan {
-            heuristic_workers: 1,
-            run_cbc: false,
-        };
-        let secondary_no_lns = format_debug_line_secondary(
-            &stats_no_lns,
-            None,
-            elapsed,
-            EngineMode::HeuristicOnly,
-            single_heur_plan,
-        );
-        assert!(!secondary_no_lns.contains("LNS :"));
-        assert!(!secondary_no_lns.contains("CBC :"));
-        assert!(secondary_no_lns.ends_with("  ·  Heuristique"));
-
-        let stats_with_lns = SolverStats {
-            lns_iterations: 1_250,
-            lns_improvements: 14,
-            ..stats_no_lns
-        };
-        let secondary_with_lns = format_debug_line_secondary(
-            &stats_with_lns,
-            None,
-            elapsed,
-            EngineMode::HeuristicOnly,
-            single_heur_plan,
-        );
-        assert!(
-            secondary_with_lns.ends_with("  ·  LNS : 14 / 1\u{202f}250  ·  Heuristique"),
-            "unexpected secondary line: {secondary_with_lns}"
-        );
-    }
-
-    #[test]
-    fn score_summary_formats_optimal_bounds_gaps_and_guards() {
-        // Proven optimal with incumbent.
-        assert_eq!(
-            format_score_summary(
-                &DialogPhase::Finished(SolveStatus::Optimal),
-                Some(42.0),
-                Some(42.0),
-            ),
-            "Meilleur score : 42.0 · Optimal prouvé"
+            format_status_kpi(&DialogPhase::Finished(SolveStatus::Infeasible), false),
+            "Infaisable"
         );
         assert_eq!(
-            format_score_summary(
-                &DialogPhase::Finished(SolveStatus::Optimal),
-                Some(42.0),
-                None,
-            ),
-            "Meilleur score : 42.0 · Optimal prouvé"
+            format_status_kpi(&DialogPhase::Failed("boom".into()), false),
+            "Erreur"
         );
 
-        // Running with incumbent and valid dual bound -> relative gap %.
-        assert_eq!(
-            format_score_summary(&DialogPhase::Running, Some(100.0), Some(85.0)),
-            "Meilleur score : 100.0 · Borne : 85.0 (écart 15,0 %)"
-        );
-
-        // Slight float noise where bound > best clamps gap to 0,0 %.
-        assert_eq!(
-            format_score_summary(&DialogPhase::Running, Some(100.0), Some(100.0001)),
-            "Meilleur score : 100.0 · Borne : 100.0 (écart 0,0 %)"
-        );
-
-        // Zero-score guard (|best| < 1e-9): 0,0 % when gap == 0, absolute gap otherwise (no NaN/inf).
-        assert_eq!(
-            format_score_summary(&DialogPhase::Running, Some(0.0), Some(0.0)),
-            "Meilleur score : 0.0 · Borne : 0.0 (écart 0,0 %)"
-        );
-        assert_eq!(
-            format_score_summary(&DialogPhase::Running, Some(0.0), Some(-4.5)),
-            "Meilleur score : 0.0 · Borne : -4.5 (écart 4.5)"
-        );
-
-        // No incumbent yet, finite dual bound available.
-        assert_eq!(
-            format_score_summary(&DialogPhase::Running, None, Some(12.5)),
-            "Aucune solution pour l'instant · Borne : 12.5"
-        );
-        assert_eq!(
-            format_score_summary(
-                &DialogPhase::Finished(SolveStatus::Stopped),
-                None,
-                Some(12.5)
-            ),
-            "Aucune solution trouvée · Borne : 12.5"
-        );
-
-        // Sentinel / non-finite bounds are ignored completely.
-        for bad_bound in [
-            Some(1e50),
-            Some(-1e50),
-            Some(1e30),
-            Some(f64::INFINITY),
-            Some(f64::NEG_INFINITY),
-            Some(f64::NAN),
-        ] {
-            assert_eq!(valid_dual_bound(bad_bound), None);
-            assert_eq!(
-                format_score_summary(&DialogPhase::Running, Some(75.0), bad_bound),
-                "Meilleur score : 75.0"
-            );
-            assert_eq!(
-                format_score_summary(&DialogPhase::Running, None, bad_bound),
-                "Aucune solution pour l'instant"
-            );
-        }
-    }
-
-    #[test]
-    fn status_icon_and_header_subtitle_handle_optimal_and_all_phases() {
         assert_eq!(status_icon(&DialogPhase::Idle, false), StatusIcon::None);
         assert_eq!(
             status_icon(&DialogPhase::BuildingIr, false),
@@ -1584,17 +2128,6 @@ mod tests {
         );
         assert_eq!(
             status_icon(&DialogPhase::Finished(SolveStatus::Optimal), true),
-            StatusIcon::Success
-        );
-        assert_eq!(
-            status_icon(
-                &DialogPhase::Finished(SolveStatus::FirstSolutionFound),
-                true
-            ),
-            StatusIcon::Success
-        );
-        assert_eq!(
-            status_icon(&DialogPhase::Finished(SolveStatus::Stopped), true),
             StatusIcon::Success
         );
         assert_eq!(
@@ -1610,115 +2143,113 @@ mod tests {
             StatusIcon::Error
         );
 
+        // Bound & Gap KPI (normal, optimal, sentinel, zero-score guard).
+        assert_eq!(
+            format_bound_and_gap_kpi(&DialogPhase::Running, Some(100.0), Some(85.0)),
+            "85,0 (15,0 %)"
+        );
+        assert_eq!(
+            format_bound_and_gap_kpi(
+                &DialogPhase::Finished(SolveStatus::Optimal),
+                Some(42.0),
+                None
+            ),
+            "42,0 (0,0 %)"
+        );
+        assert_eq!(
+            format_bound_and_gap_kpi(&DialogPhase::Running, None, Some(12.5)),
+            "12,5"
+        );
+        assert_eq!(
+            format_bound_and_gap_kpi(&DialogPhase::Running, Some(0.0), Some(0.0)),
+            "0,0 (0,0 %)"
+        );
+        assert_eq!(
+            format_bound_and_gap_kpi(&DialogPhase::Running, Some(0.0), Some(-4.5)),
+            "-4,5 (4,5)"
+        );
+        for sentinel in [Some(1e50), Some(-1e50), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(
+                format_bound_and_gap_kpi(&DialogPhase::Running, Some(75.0), sentinel),
+                "-"
+            );
+        }
+
+        // First solution & Solutions KPIs.
+        assert_eq!(format_first_solution_kpi(None), "-");
+        assert_eq!(format_first_solution_kpi(Some(200)), "0,2 s");
+        assert_eq!(format_first_solution_kpi(Some(1_500)), "1,5 s");
+
+        assert_eq!(format_solutions_kpi(0, 0), "0");
+        assert_eq!(format_solutions_kpi(142, 18), "142 (18 amél.)");
+        assert_eq!(format_solutions_kpi(3, 5), "5 (5 amél.)");
+
+        // Engine mode summary.
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::HybridCooperative,
+                EngineSlotPlan {
+                    heuristic_workers: 3,
+                    run_cbc: true
+                }
+            ),
+            "Hybride (3 IR + CBC)"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::CbcOnly,
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_cbc: true
+                }
+            ),
+            "CoinCBC"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::HeuristicOnly,
+                EngineSlotPlan {
+                    heuristic_workers: 1,
+                    run_cbc: false
+                }
+            ),
+            "Heuristique"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::HeuristicOnly,
+                EngineSlotPlan {
+                    heuristic_workers: 4,
+                    run_cbc: false
+                }
+            ),
+            "Heuristique (4 fils)"
+        );
+
+        // Header subtitle.
+        let elapsed = Duration::from_secs(5);
+        assert_eq!(
+            format_header_subtitle(
+                &DialogPhase::Running,
+                IrSolveStopMode::Continuous,
+                Some(SolverPhase::Lns),
+                elapsed
+            ),
+            "Amélioration locale (LNS) · 00:00:05"
+        );
         assert_eq!(
             format_header_subtitle(
                 &DialogPhase::Finished(SolveStatus::Optimal),
                 IrSolveStopMode::Continuous,
                 Some(SolverPhase::Lns),
-                Duration::from_secs(5),
+                elapsed
             ),
             "Solution optimale prouvée · 00:00:05"
         );
     }
 
     #[test]
-    fn debug_lines_format_bounds_cbc_nodes_and_all_engine_modes() {
-        let elapsed = Duration::from_secs(5);
-        let stats_with_bound = SolverStats {
-            nodes: 500,
-            elapsed_ms: 1_000,
-            current_objective: Some(120.0),
-            best_objective: Some(100.0),
-            best_bound: Some(85.0),
-            exact_nodes: 1_420,
-            ..Default::default()
-        };
-
-        let primary = format_debug_line_primary(None, &stats_with_bound, Some(100.0), elapsed);
-        assert!(
-            primary.ends_with("  ·  Borne : 85.0"),
-            "primary line should include dual bound: {primary}"
-        );
-
-        let stats_sentinel_bound = SolverStats {
-            best_bound: Some(1e50),
-            ..stats_with_bound.clone()
-        };
-        let primary_sentinel =
-            format_debug_line_primary(None, &stats_sentinel_bound, Some(100.0), elapsed);
-        assert!(
-            !primary_sentinel.contains("Borne :"),
-            "sentinel bound must not appear in primary debug line: {primary_sentinel}"
-        );
-
-        // Hybrid mode with exact_nodes > 0.
-        let hybrid_line = format_debug_line_secondary(
-            &stats_with_bound,
-            None,
-            elapsed,
-            EngineMode::HybridCooperative,
-            EngineSlotPlan {
-                heuristic_workers: 3,
-                run_cbc: true,
-            },
-        );
-        assert!(
-            hybrid_line.ends_with("  ·  CBC : 1\u{202f}420 nœuds  ·  Hybride (3 IR + CBC)"),
-            "unexpected hybrid secondary line: {hybrid_line}"
-        );
-
-        // CbcOnly mode with exact_nodes > 0.
-        let cbc_line = format_debug_line_secondary(
-            &stats_with_bound,
-            None,
-            elapsed,
-            EngineMode::CbcOnly,
-            EngineSlotPlan {
-                heuristic_workers: 0,
-                run_cbc: true,
-            },
-        );
-        assert!(
-            cbc_line.ends_with("  ·  CBC : 1\u{202f}420 nœuds  ·  CoinCBC"),
-            "unexpected CbcOnly secondary line: {cbc_line}"
-        );
-
-        // HeuristicOnly mode (1 thread vs 4 threads, exact_nodes == 0).
-        let stats_heur = SolverStats {
-            nodes: 500,
-            elapsed_ms: 1_000,
-            lns_iterations: 40,
-            lns_improvements: 3,
-            ..Default::default()
-        };
-        let heur_1t = format_debug_line_secondary(
-            &stats_heur,
-            None,
-            elapsed,
-            EngineMode::HeuristicOnly,
-            EngineSlotPlan {
-                heuristic_workers: 1,
-                run_cbc: false,
-            },
-        );
-        assert!(!heur_1t.contains("CBC :"));
-        assert!(heur_1t.ends_with("  ·  LNS : 3 / 40  ·  Heuristique"));
-
-        let heur_4t = format_debug_line_secondary(
-            &stats_heur,
-            None,
-            elapsed,
-            EngineMode::HeuristicOnly,
-            EngineSlotPlan {
-                heuristic_workers: 4,
-                run_cbc: false,
-            },
-        );
-        assert!(heur_4t.ends_with("  ·  LNS : 3 / 40  ·  Heuristique (4 threads)"));
-    }
-
-    #[test]
-    fn select_minimap_frame_handles_live_best_root_fixed_and_fast_finish() {
+    fn select_dashboard_minimap_frame_prefers_selected_candidate_and_preserves_root_fixed() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let ir = config
@@ -1726,7 +2257,6 @@ mod tests {
             .expect("hogwarts IR should build");
         let layout = MinimapLayout::build(&inner.params, &ir);
 
-        // Pick two distinct Active cells in the layout.
         let active_cells: Vec<(usize, usize, Vec<collomatique_model_ir::BaseVarId>)> = (0..layout
             .num_rows)
             .flat_map(|r| (0..layout.num_cols).map(move |c| (r, c)))
@@ -1742,8 +2272,6 @@ mod tests {
         let (r1, c1, ref vars1) = active_cells[1];
         let (r2, c2, ref vars2) = active_cells[2];
 
-        // Build an initial snapshot where cell 0 is root-fixed positive, cell 1 is root-fixed empty,
-        // and cell 2 is decided positive during search with a conflict.
         let mut base_states = vec![BaseVarVisualState::Unassigned; ir.num_base_vars()];
         for &v in vars0 {
             base_states[v.index()] = BaseVarVisualState::FixedRootZero;
@@ -1771,7 +2299,6 @@ mod tests {
         };
         let mask = extract_root_fixed_mask(&snapshot);
 
-        // Build an incumbent assignment matching those values.
         let mut base_values = vec![0i64; ir.num_base_vars()];
         base_values[vars0[0].index()] = 1;
         base_values[vars2[0].index()] = 1;
@@ -1779,70 +2306,61 @@ mod tests {
             base_values,
             objective: 123.0,
             stats: SolverStats::default(),
-            source: collomatique_ir_solver::IncumbentSource::HeuristicWorker(0),
+            source: IncumbentSource::ExternalExact,
         };
 
-        // 1. Live mode preserves highlight + conflicts.
-        let live = select_minimap_frame(
-            &layout,
-            ViewMode::LiveExploration,
-            Some(&snapshot),
-            Some(&incumbent),
-            Some(&mask),
+        let mut store = CandidateStore::new();
+        store.upsert_global_best(
+            incumbent,
+            Colloscope::default(),
+            ScoreBreakdown::default(),
+            450,
+            CandidateOrigin::CoinCbc,
         );
-        assert_eq!(live.highlighted_week, Some(c2));
-        assert!(live.is_conflict(&layout, r2, c2));
-        assert!(matches!(
-            live.cell_state(&layout, r0, c0),
-            Some(MinimapCellState::FixedAssigned { count: 1, .. })
-        ));
+        let selected = store.selected().unwrap();
+        assert_eq!(
+            format_candidate_header(Some(selected), &DialogPhase::Running),
+            "Meilleure solution · 123,0 · CoinCBC"
+        );
+        assert_eq!(
+            format_candidate_header(None, &DialogPhase::Finished(SolveStatus::Infeasible)),
+            "Aucune solution possible (modèle infaisable)"
+        );
 
-        // 2. Best mode clears highlight/conflicts and preserves FixedAssigned / FixedEmpty via mask.
-        let best = select_minimap_frame(
-            &layout,
-            ViewMode::BestSolution,
-            Some(&snapshot),
-            Some(&incumbent),
-            Some(&mask),
-        );
-        assert_eq!(best.highlighted_week, None);
-        assert!(!best.is_conflict(&layout, r2, c2));
+        // 1. With selected candidate: renders candidate base values & preserves FixedAssigned/FixedEmpty.
+        let cand_frame =
+            select_dashboard_minimap_frame(&layout, Some(selected), Some(&snapshot), Some(&mask));
+        assert_eq!(cand_frame.highlighted_week, None);
+        assert!(!cand_frame.is_conflict(&layout, r2, c2));
         assert!(matches!(
-            best.cell_state(&layout, r0, c0),
+            cand_frame.cell_state(&layout, r0, c0),
             Some(MinimapCellState::FixedAssigned { count: 1, .. })
         ));
         assert_eq!(
-            best.cell_state(&layout, r1, c1),
+            cand_frame.cell_state(&layout, r1, c1),
             Some(MinimapCellState::FixedEmpty)
         );
         assert!(matches!(
-            best.cell_state(&layout, r2, c2),
+            cand_frame.cell_state(&layout, r2, c2),
             Some(MinimapCellState::Assigned { count: 1, .. })
         ));
 
-        // 3. Fast-finish fallback: Live mode with no snapshot yet still shows incumbent.
-        let fast_live = select_minimap_frame(
-            &layout,
-            ViewMode::LiveExploration,
-            None,
-            Some(&incumbent),
-            Some(&mask),
-        );
-        assert!(matches!(
-            fast_live.cell_state(&layout, r2, c2),
-            Some(MinimapCellState::Assigned { count: 1, .. })
-        ));
+        // 2. Before any candidate: falls back to live snapshot with highlight & conflict.
+        let live_frame =
+            select_dashboard_minimap_frame(&layout, None, Some(&snapshot), Some(&mask));
+        assert_eq!(live_frame.highlighted_week, Some(c2));
+        assert!(live_frame.is_conflict(&layout, r2, c2));
 
-        // 4. Empty fallback when neither snapshot nor incumbent exists.
-        let empty = select_minimap_frame(&layout, ViewMode::LiveExploration, None, None, None);
+        // 3. Before any candidate or snapshot: empty unassigned grid.
+        let empty_frame = select_dashboard_minimap_frame(&layout, None, None, None);
         assert_eq!(
-            empty.cell_state(&layout, r2, c2),
+            empty_frame.cell_state(&layout, r2, c2),
             Some(MinimapCellState::Unassigned)
         );
     }
 
     #[test]
-    fn run_worker_end_to_end_on_hogwarts_first_solution() {
+    fn run_worker_end_to_end_on_hogwarts_first_solution_single_thread() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
@@ -1854,7 +2372,7 @@ mod tests {
             threads: Some(1),
         };
         let cancel = CancelToken::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(64);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
 
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
@@ -1872,8 +2390,9 @@ mod tests {
         });
 
         let mut saw_ready = false;
-        let mut decoded_incumbents: Vec<Colloscope> = Vec::new();
-        let mut finished: Option<(SolveOutcome, Option<VisualSnapshot>)> = None;
+        let mut decoded_incumbents: Vec<(Colloscope, ScoreBreakdown, CandidateOrigin)> = Vec::new();
+        let mut cbc_events = 0usize;
+        let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
             match msg {
@@ -1883,23 +2402,38 @@ mod tests {
                     assert!(ir_stats.num_base_vars > 0);
                     saw_ready = true;
                 }
-                WorkerMsg::Snapshot(_) => {
+                WorkerMsg::Snapshot(snap) => {
                     assert!(saw_ready, "Snapshots must follow Ready");
+                    assert_eq!(snap.worker_id, Some(0));
                 }
                 WorkerMsg::Incumbent {
                     solution,
                     colloscope,
+                    breakdown,
+                    origin,
+                    ..
                 } => {
                     assert!(saw_ready, "Incumbent must follow Ready");
                     assert!(solution.objective.is_finite());
-                    decoded_incumbents.push(*colloscope);
+                    assert!(!breakdown.is_empty(), "ScoreBreakdown must be populated");
+                    assert!(
+                        (breakdown.items_sum() - solution.objective).abs() < 1e-6,
+                        "breakdown sum {} != objective {}",
+                        breakdown.items_sum(),
+                        solution.objective
+                    );
+                    assert_eq!(origin, CandidateOrigin::HeuristicWorker(0));
+                    decoded_incumbents.push((*colloscope, *breakdown, origin));
+                }
+                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {
+                    cbc_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
-                    final_snapshot,
+                    final_snapshots,
                 } => {
                     assert!(saw_ready, "Finished must follow Ready");
-                    finished = Some((*outcome, final_snapshot.map(|s| *s)));
+                    finished = Some((*outcome, final_snapshots));
                 }
                 WorkerMsg::Failed(err) => {
                     panic!("unexpected worker failure on hogwarts: {err}");
@@ -1910,21 +2444,22 @@ mod tests {
         handle.join().expect("worker thread should not panic");
 
         assert!(saw_ready, "expected Ready message");
+        assert_eq!(cbc_events, 0, "HeuristicOnly must emit 0 CBC events");
         assert!(
             !decoded_incumbents.is_empty(),
             "expected at least one decoded incumbent colloscope"
         );
-        let (outcome, final_snapshot) = finished.expect("expected Finished message");
+        let (outcome, final_snapshots) = finished.expect("expected Finished message");
         assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
         assert!(outcome.best_solution.is_some());
         assert!(
-            final_snapshot.is_some(),
-            "Finished must carry the final snapshot for visual consistency"
+            !final_snapshots.is_empty(),
+            "Finished must carry final snapshots for visual consistency"
         );
     }
 
     #[test]
-    fn run_worker_portfolio_on_hogwarts_first_solution() {
+    fn run_worker_portfolio_on_hogwarts_emits_multi_worker_final_snapshots_and_zero_cbc() {
         let inner = load_hogwarts();
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
@@ -1936,7 +2471,7 @@ mod tests {
             threads: Some(2),
         };
         let cancel = CancelToken::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(64);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
 
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
@@ -1954,8 +2489,9 @@ mod tests {
         });
 
         let mut saw_ready = false;
-        let mut decoded_incumbents: Vec<Colloscope> = Vec::new();
-        let mut finished: Option<(SolveOutcome, Option<VisualSnapshot>)> = None;
+        let mut decoded_incumbents = 0usize;
+        let mut cbc_events = 0usize;
+        let mut finished: Option<(SolveOutcome, Vec<VisualSnapshot>)> = None;
 
         while let Some(msg) = rx.blocking_recv() {
             match msg {
@@ -1970,18 +2506,25 @@ mod tests {
                 }
                 WorkerMsg::Incumbent {
                     solution,
-                    colloscope,
+                    breakdown,
+                    origin,
+                    ..
                 } => {
                     assert!(saw_ready, "Incumbent must follow Ready");
                     assert!(solution.objective.is_finite());
-                    decoded_incumbents.push(*colloscope);
+                    assert!((breakdown.items_sum() - solution.objective).abs() < 1e-6);
+                    assert!(matches!(origin, CandidateOrigin::HeuristicWorker(0 | 1)));
+                    decoded_incumbents += 1;
+                }
+                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {
+                    cbc_events += 1;
                 }
                 WorkerMsg::Finished {
                     outcome,
-                    final_snapshot,
+                    final_snapshots,
                 } => {
                     assert!(saw_ready, "Finished must follow Ready");
-                    finished = Some((*outcome, final_snapshot.map(|s| *s)));
+                    finished = Some((*outcome, final_snapshots));
                 }
                 WorkerMsg::Failed(err) => {
                     panic!("unexpected portfolio worker failure on hogwarts: {err}");
@@ -1992,16 +2535,17 @@ mod tests {
         handle.join().expect("worker thread should not panic");
 
         assert!(saw_ready, "expected Ready message");
-        assert!(
-            !decoded_incumbents.is_empty(),
-            "expected at least one decoded incumbent colloscope"
-        );
-        let (outcome, final_snapshot) = finished.expect("expected Finished message");
+        assert_eq!(cbc_events, 0, "HeuristicOnly must emit 0 CBC events");
+        assert!(decoded_incumbents >= 1);
+        let (outcome, final_snapshots) = finished.expect("expected Finished message");
         assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
         assert!(outcome.best_solution.is_some());
+
+        let worker_ids: HashSet<Option<usize>> =
+            final_snapshots.iter().map(|s| s.worker_id).collect();
         assert!(
-            final_snapshot.is_some(),
-            "Finished must carry the final snapshot for visual consistency"
+            worker_ids.contains(&Some(0)) && worker_ids.contains(&Some(1)),
+            "expected final snapshots for both workers 0 and 1, got {worker_ids:?}"
         );
     }
 
@@ -2048,7 +2592,7 @@ mod tests {
         };
         let cancel = CancelToken::new();
         let worker_cancel = cancel.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(32);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
 
         let params = inner.params.clone();
         let colloscope = inner.colloscope.clone();
@@ -2075,6 +2619,7 @@ mod tests {
                         cancelled = true;
                     }
                 }
+                WorkerMsg::CbcStatus(_) | WorkerMsg::CbcLogBatch(_) => {}
                 WorkerMsg::Finished { outcome, .. } => {
                     saw_finished = true;
                     assert_eq!(outcome.status, SolveStatus::Stopped);

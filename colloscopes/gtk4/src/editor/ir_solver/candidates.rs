@@ -45,11 +45,13 @@ impl CandidateOrigin {
 /// A decoded, inspectable, and importable candidate solution.
 #[derive(Debug, Clone)]
 pub struct CandidateSolution {
+    #[allow(dead_code)] // Plan 8 multi-candidate archive identity.
     pub id: u64,
     pub label: String,
     pub solution: IncumbentSolution,
     pub colloscope: Colloscope,
     pub breakdown: ScoreBreakdown,
+    #[allow(dead_code)] // Plan 8 candidate comparison metadata.
     pub found_at_ms: u64,
     pub origin: CandidateOrigin,
 }
@@ -130,6 +132,7 @@ impl CandidateStore {
 
     /// Append a new candidate solution (used by multi-candidate archives in Plan 8)
     /// and return its index.
+    #[allow(dead_code)] // Plan 8 multi-candidate Pareto archive API.
     pub fn push(
         &mut self,
         label: impl Into<String>,
@@ -161,11 +164,13 @@ impl CandidateStore {
 
     /// Index of the currently selected candidate (`0` when empty).
     #[inline]
+    #[allow(dead_code)] // Plan 8 multi-candidate selector API.
     pub fn selected_index(&self) -> usize {
         self.selected_index
     }
 
     /// Select candidate at `index`; returns `false` without changing selection if out of bounds.
+    #[allow(dead_code)] // Plan 8 multi-candidate selector API.
     pub fn select(&mut self, index: usize) -> bool {
         if index < self.candidates.len() {
             self.selected_index = index;
@@ -177,6 +182,7 @@ impl CandidateStore {
 
     /// Slice of all stored candidates.
     #[inline]
+    #[allow(dead_code)] // Plan 8 multi-candidate selector API.
     pub fn as_slice(&self) -> &[CandidateSolution] {
         &self.candidates
     }
@@ -189,6 +195,7 @@ impl CandidateStore {
 
     /// Number of stored candidates.
     #[inline]
+    #[allow(dead_code)] // Plan 8 multi-candidate selector API.
     pub fn len(&self) -> usize {
         self.candidates.len()
     }
