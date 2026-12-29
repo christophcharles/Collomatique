@@ -15,7 +15,7 @@
 //!   `resolve_portfolio_threads(config.threads) <= 1`).
 //! - [`solve_configured_ir_cooperative`] / [`solve_configured_ir_cooperative_with_events`] /
 //!   [`solve_configured_ir_cooperative_with_telemetry`] (native targets only): convenience
-//!   facades invoking the bidirectional cooperative IR + CoinCBC orchestrator
+//!   facades invoking the bidirectional cooperative IR + exact ILP orchestrator (CoinCBC / HiGHS)
 //!   (`collomatique-ir-coop`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -325,6 +325,11 @@ pub fn solve_configured_ir_portfolio(
 /// [`CooperativeEvent`] telemetry (`IrSolverEvent`, `ExactStatus`, and normalized batched
 /// `ExactLogLines`) to `on_event`.
 ///
+/// `engine` is only used to spawn the isolated solver subprocess when
+/// `config.exact_backend == ExactBackend::CoinCbc` and
+/// `config.engine_mode != EngineMode::HeuristicOnly`; HiGHS runs in-process without
+/// inspecting or spawning `engine`.
+///
 /// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
 /// [`collomatique_ir_coop::solve_ir_cooperative_with_telemetry`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -349,6 +354,9 @@ where
 /// [`collomatique_ir_solver::VisualSnapshot`] updates, and the single terminal
 /// [`IrSolverEvent::Finished`] event to `on_event`.
 ///
+/// `engine` is only used when `config.exact_backend == ExactBackend::CoinCbc` and
+/// `config.engine_mode != EngineMode::HeuristicOnly` (HiGHS runs in-process).
+///
 /// Builds the domain [`EpochPlan`] via [`build_ir_epoch_plan`] and delegates to
 /// [`collomatique_ir_coop::solve_ir_cooperative_with_events`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -369,6 +377,8 @@ where
 
 /// Convenience wrapper around [`solve_configured_ir_cooperative_with_events`] ignoring
 /// intermediate events.
+///
+/// `engine` is only used for `ExactBackend::CoinCbc` (HiGHS runs in-process).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn solve_configured_ir_cooperative(
     params: &Parameters,

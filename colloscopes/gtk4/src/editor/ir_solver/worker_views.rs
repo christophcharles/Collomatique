@@ -1,9 +1,9 @@
 //! Pure formatting/state helpers and dynamic GTK4 card & detail-tab widgets for
-//! heuristic workers (`Heuristique 1..N`) and CoinCBC (Plan 6).
+//! heuristic workers (`Heuristique 1..N`) and the exact ILP solver (CoinCBC / HiGHS, Plans 6–6b).
 
 use std::sync::Arc;
 
-use collomatique_constraints_colloscopes::{ExactPhase, ExactTelemetry};
+use collomatique_constraints_colloscopes::{ExactBackend, ExactPhase, ExactTelemetry};
 use collomatique_ir_solver::{SolverPhase, VisualSnapshot};
 use collomatique_model_ir::IrStats;
 use gtk::pango;
@@ -13,11 +13,52 @@ use relm4::gtk;
 use super::cbc_console::{CbcConsoleView, ConsoleRingBuffer};
 use super::minimap::{ColloscopeMinimap, MinimapFrame, MinimapLayout};
 
-/// Maximum characters displayed per line in the compact 4-line CoinCBC card preview.
+/// Tab name for the exact-solver detail page in `adw::ViewStack`.
+pub(crate) const EXACT_TAB: &str = "exact";
+
+/// Maximum characters displayed per line in the compact 4-line exact-solver card preview.
 const CBC_PREVIEW_MAX_CHARS: usize = 58;
 
-/// All CSS accent/status classes dynamically toggled on CoinCBC phase badges.
+/// All CSS accent/status classes dynamically toggled on exact-solver phase badges.
 const CBC_PHASE_CSS_CLASSES: [&str; 5] = ["dimmed", "accent", "success", "warning", "error"];
+
+/// Backend-specific French UI labels for the exact-solver dashboard card and detail tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExactUiLabels {
+    pub tab_title: &'static str,
+    pub card_title: &'static str,
+    pub card_tooltip: &'static str,
+    pub detail_header_title: &'static str,
+    pub solutions_caption: &'static str,
+    pub best_primal_caption: &'static str,
+    pub console_caption: &'static str,
+}
+
+impl ExactUiLabels {
+    /// Return the localized French labels for `backend` (`CoinCBC` or `HiGHS`).
+    pub(crate) const fn for_backend(backend: ExactBackend) -> Self {
+        match backend {
+            ExactBackend::CoinCbc => Self {
+                tab_title: "CoinCBC",
+                card_title: "CoinCBC",
+                card_tooltip: "Ouvrir l'onglet CoinCBC et sa console complète",
+                detail_header_title: "Solveur exact CoinCBC (sous-processus)",
+                solutions_caption: "Solutions CoinCBC",
+                best_primal_caption: "Meilleur primal CoinCBC",
+                console_caption: "Sortie console CoinCBC",
+            },
+            ExactBackend::Highs => Self {
+                tab_title: "HiGHS",
+                card_title: "HiGHS",
+                card_tooltip: "Ouvrir l'onglet HiGHS et sa console complète",
+                detail_header_title: "Solveur exact HiGHS (intégré)",
+                solutions_caption: "Solutions HiGHS",
+                best_primal_caption: "Meilleur primal HiGHS",
+                console_caption: "Sortie console HiGHS",
+            },
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure French formatting helpers (100 % headless-testable)
@@ -91,7 +132,7 @@ pub(crate) fn format_presolve_ratio(presolved: usize, original: usize) -> String
     )
 }
 
-/// Filter out non-finite and CoinCBC sentinel scalar bounds (`|b| >= 1e30`).
+/// Filter out non-finite and exact-solver sentinel scalar bounds (`|b| >= 1e30`).
 pub(crate) fn valid_dual_bound(bound: Option<f64>) -> Option<f64> {
     bound.filter(|b| b.is_finite() && b.abs() < 1e30)
 }
@@ -184,8 +225,9 @@ fn truncate_preview_line(line: &str, max_chars: usize) -> String {
     out
 }
 
-/// Format up to `max_lines` latest lines from `ring` for the dashboard CoinCBC card,
-/// falling back to a clear French status line when no console output has arrived yet.
+/// Format up to `max_lines` latest lines from `ring` for the dashboard exact-solver card,
+/// falling back to a clear backend-specific French status line when no console output has
+/// arrived yet.
 pub(crate) fn format_cbc_card_preview(
     ring: &ConsoleRingBuffer,
     telemetry: Option<&ExactTelemetry>,
@@ -205,22 +247,34 @@ pub(crate) fn format_cbc_card_preview(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    match telemetry.map(|t| t.phase) {
-        Some(ExactPhase::WaitingWarmStart) => {
+    match telemetry.map(|t| (t.backend, t.phase)) {
+        Some((_, ExactPhase::WaitingWarmStart)) => {
             "En attente d'une première solution heuristique…".to_string()
         }
-        Some(ExactPhase::LoweringIlp) => "Construction du programme linéaire (ILP)…".to_string(),
-        Some(ExactPhase::Starting) => "Lancement du sous-processus CoinCBC…".to_string(),
-        Some(ExactPhase::Running) => "Résolution CoinCBC en cours…".to_string(),
-        Some(ExactPhase::Done) => detail
+        Some((_, ExactPhase::LoweringIlp)) => {
+            "Construction du programme linéaire (ILP)…".to_string()
+        }
+        Some((ExactBackend::CoinCbc, ExactPhase::Starting)) => {
+            "Lancement du sous-processus CoinCBC…".to_string()
+        }
+        Some((ExactBackend::Highs, ExactPhase::Starting)) => {
+            "Initialisation du solveur HiGHS…".to_string()
+        }
+        Some((backend, ExactPhase::Running)) => {
+            format!("Résolution {} en cours…", backend.display_name())
+        }
+        Some((backend, ExactPhase::Done)) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
-            .unwrap_or_else(|| "Résolution CoinCBC terminée.".to_string()),
-        Some(ExactPhase::Skipped) => detail
+            .unwrap_or_else(|| format!("Résolution {} terminée.", backend.display_name())),
+        Some((backend, ExactPhase::Skipped)) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
-            .unwrap_or_else(|| "CoinCBC ignoré pour cette résolution.".to_string()),
-        Some(ExactPhase::Failed) => detail
+            .unwrap_or_else(|| format!("{} ignoré pour cette résolution.", backend.display_name())),
+        Some((ExactBackend::CoinCbc, ExactPhase::Failed)) => detail
             .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
             .unwrap_or_else(|| "Échec du sous-processus CoinCBC.".to_string()),
+        Some((ExactBackend::Highs, ExactPhase::Failed)) => detail
+            .map(|d| truncate_preview_line(d, CBC_PREVIEW_MAX_CHARS))
+            .unwrap_or_else(|| "Échec du solveur HiGHS.".to_string()),
         None => "En attente de démarrage…".to_string(),
     }
 }
@@ -385,7 +439,7 @@ impl HeuristicWorkerState {
     }
 }
 
-/// Formatted CoinCBC lifecycle, ILP, and bidirectional cooperation metrics.
+/// Formatted exact-solver lifecycle, ILP, and bidirectional cooperation metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CbcDisplayMetrics {
     pub phase: ExactPhase,
@@ -825,7 +879,7 @@ impl HeuristicWorkerUi {
     }
 }
 
-/// Clickable dashboard summary card for CoinCBC (live phase, dual bound, 4-line console preview).
+/// Clickable dashboard summary card for the exact ILP solver (live phase, dual bound, 4-line console preview).
 pub(crate) struct CbcCardWidgets {
     pub card_button: gtk::Button,
     phase_label: gtk::Label,
@@ -834,14 +888,16 @@ pub(crate) struct CbcCardWidgets {
 }
 
 impl CbcCardWidgets {
-    pub(crate) fn new(on_select: impl Fn(String) + 'static) -> Self {
+    pub(crate) fn new(backend: ExactBackend, on_select: impl Fn(String) + 'static) -> Self {
+        let labels = ExactUiLabels::for_backend(backend);
+
         let card_button = gtk::Button::new();
         card_button.add_css_class("card");
         card_button.set_size_request(290, -1);
         card_button.set_hexpand(true);
-        card_button.set_tooltip_text(Some("Ouvrir l'onglet CoinCBC et sa console complète"));
+        card_button.set_tooltip_text(Some(labels.card_tooltip));
         card_button.connect_clicked(move |_| {
-            on_select("cbc".to_string());
+            on_select(EXACT_TAB.to_string());
         });
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -851,7 +907,7 @@ impl CbcCardWidgets {
         root.set_margin_end(10);
 
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let title_label = gtk::Label::new(Some("CoinCBC"));
+        let title_label = gtk::Label::new(Some(labels.card_title));
         title_label.add_css_class("caption-heading");
         title_label.set_halign(gtk::Align::Start);
 
@@ -926,7 +982,7 @@ impl CbcCardWidgets {
     }
 }
 
-/// Dedicated CoinCBC detail tab with ILP/cooperation KPIs and permanently visible console.
+/// Dedicated exact-solver detail tab with ILP/cooperation KPIs and permanently visible console.
 pub(crate) struct CbcTabWidgets {
     pub page_root: gtk::Box,
     phase_label: gtk::Label,
@@ -943,7 +999,9 @@ pub(crate) struct CbcTabWidgets {
 }
 
 impl CbcTabWidgets {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(backend: ExactBackend) -> Self {
+        let labels = ExactUiLabels::for_backend(backend);
+
         let page_root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         page_root.set_hexpand(true);
         page_root.set_vexpand(true);
@@ -963,7 +1021,7 @@ impl CbcTabWidgets {
         header_inner.set_margin_start(12);
         header_inner.set_margin_end(12);
 
-        let title = gtk::Label::new(Some("Solveur exact CoinCBC (sous-processus)"));
+        let title = gtk::Label::new(Some(labels.detail_header_title));
         title.add_css_class("title-4");
         title.set_halign(gtk::Align::Start);
 
@@ -1001,16 +1059,16 @@ impl CbcTabWidgets {
         let ilp_dims_val = make_stat_cell(&grid, 0, 0, "Dimensions ILP");
         let warm_start_val = make_stat_cell(&grid, 1, 0, "Warm-start initial");
         let live_injections_val = make_stat_cell(&grid, 2, 0, "Injections à chaud");
-        let cbc_solutions_val = make_stat_cell(&grid, 3, 0, "Solutions CoinCBC");
+        let cbc_solutions_val = make_stat_cell(&grid, 3, 0, labels.solutions_caption);
         let dual_bound_val = make_stat_cell(&grid, 0, 1, "Borne duale");
         let gap_val = make_stat_cell(&grid, 1, 1, "Écart d'optimalité");
-        let cbc_best_val = make_stat_cell(&grid, 2, 1, "Meilleur primal CBC");
+        let cbc_best_val = make_stat_cell(&grid, 2, 1, labels.best_primal_caption);
         let nodes_val = make_stat_cell(&grid, 3, 1, "Nœuds Branch-and-Bound");
 
         kpi_card.append(&grid);
 
-        // Console header label + permanently mounted scrollable console.
-        let console_caption = gtk::Label::new(Some("Sortie console CoinCBC"));
+        // Console header label + permanently mounted scrollable console (zero toggle button).
+        let console_caption = gtk::Label::new(Some(labels.console_caption));
         console_caption.add_css_class("caption-heading");
         console_caption.add_css_class("dimmed");
         console_caption.set_halign(gtk::Align::Start);
@@ -1055,17 +1113,17 @@ impl CbcTabWidgets {
     }
 }
 
-/// Combined card + detail tab GTK4 widget bundle for CoinCBC.
+/// Combined card + detail tab GTK4 widget bundle for the exact ILP solver.
 pub(crate) struct CbcWorkerUi {
     pub card: CbcCardWidgets,
     pub tab: CbcTabWidgets,
 }
 
 impl CbcWorkerUi {
-    pub(crate) fn new(on_select: impl Fn(String) + 'static) -> Self {
+    pub(crate) fn new(backend: ExactBackend, on_select: impl Fn(String) + 'static) -> Self {
         Self {
-            card: CbcCardWidgets::new(on_select),
-            tab: CbcTabWidgets::new(),
+            card: CbcCardWidgets::new(backend, on_select),
+            tab: CbcTabWidgets::new(backend),
         }
     }
 }
@@ -1306,6 +1364,66 @@ mod tests {
     }
 
     #[test]
+    fn exact_ui_labels_reflect_coincbc_and_highs_without_leaks() {
+        let cbc = ExactUiLabels::for_backend(ExactBackend::CoinCbc);
+        assert_eq!(cbc.tab_title, "CoinCBC");
+        assert_eq!(cbc.card_title, "CoinCBC");
+        assert_eq!(
+            cbc.detail_header_title,
+            "Solveur exact CoinCBC (sous-processus)"
+        );
+        for field in [
+            cbc.tab_title,
+            cbc.card_title,
+            cbc.card_tooltip,
+            cbc.detail_header_title,
+            cbc.solutions_caption,
+            cbc.best_primal_caption,
+            cbc.console_caption,
+        ] {
+            assert!(
+                field.contains("CoinCBC"),
+                "CoinCBC label must mention CoinCBC: {field}"
+            );
+            assert!(
+                !field.contains("HiGHS"),
+                "CoinCBC label must not leak HiGHS: {field}"
+            );
+            assert!(
+                !field.contains("intégré"),
+                "CoinCBC label must not claim in-process: {field}"
+            );
+        }
+
+        let highs = ExactUiLabels::for_backend(ExactBackend::Highs);
+        assert_eq!(highs.tab_title, "HiGHS");
+        assert_eq!(highs.card_title, "HiGHS");
+        assert_eq!(highs.detail_header_title, "Solveur exact HiGHS (intégré)");
+        for field in [
+            highs.tab_title,
+            highs.card_title,
+            highs.card_tooltip,
+            highs.detail_header_title,
+            highs.solutions_caption,
+            highs.best_primal_caption,
+            highs.console_caption,
+        ] {
+            assert!(
+                field.contains("HiGHS"),
+                "HiGHS label must mention HiGHS: {field}"
+            );
+            assert!(
+                !field.contains("CoinCBC") && !field.contains("CBC"),
+                "HiGHS label must not leak CoinCBC/CBC: {field}"
+            );
+            assert!(
+                !field.contains("sous-processus"),
+                "HiGHS label must not mention subprocess: {field}"
+            );
+        }
+    }
+
+    #[test]
     fn cbc_card_preview_shows_fallback_then_last_four_truncated_lines() {
         let mut ring = ConsoleRingBuffer::default();
         assert_eq!(
@@ -1313,7 +1431,64 @@ mod tests {
             "En attente de démarrage…"
         );
 
+        // Backend-specific fallbacks for every phase without status_detail.
+        let cbc_cases = [
+            (
+                ExactPhase::WaitingWarmStart,
+                "En attente d'une première solution heuristique…",
+            ),
+            (
+                ExactPhase::LoweringIlp,
+                "Construction du programme linéaire (ILP)…",
+            ),
+            (ExactPhase::Starting, "Lancement du sous-processus CoinCBC…"),
+            (ExactPhase::Running, "Résolution CoinCBC en cours…"),
+            (ExactPhase::Done, "Résolution CoinCBC terminée."),
+            (ExactPhase::Skipped, "CoinCBC ignoré pour cette résolution."),
+            (ExactPhase::Failed, "Échec du sous-processus CoinCBC."),
+        ];
+        for (phase, expected) in cbc_cases {
+            let tel = ExactTelemetry {
+                backend: ExactBackend::CoinCbc,
+                phase,
+                ..Default::default()
+            };
+            let text = format_cbc_card_preview(&ring, Some(&tel), 4);
+            assert_eq!(text, expected, "CoinCbc fallback for {phase:?}");
+            assert!(!text.contains("HiGHS"), "CoinCbc preview leaked HiGHS");
+        }
+
+        let highs_cases = [
+            (
+                ExactPhase::WaitingWarmStart,
+                "En attente d'une première solution heuristique…",
+            ),
+            (
+                ExactPhase::LoweringIlp,
+                "Construction du programme linéaire (ILP)…",
+            ),
+            (ExactPhase::Starting, "Initialisation du solveur HiGHS…"),
+            (ExactPhase::Running, "Résolution HiGHS en cours…"),
+            (ExactPhase::Done, "Résolution HiGHS terminée."),
+            (ExactPhase::Skipped, "HiGHS ignoré pour cette résolution."),
+            (ExactPhase::Failed, "Échec du solveur HiGHS."),
+        ];
+        for (phase, expected) in highs_cases {
+            let tel = ExactTelemetry {
+                backend: ExactBackend::Highs,
+                phase,
+                ..Default::default()
+            };
+            let text = format_cbc_card_preview(&ring, Some(&tel), 4);
+            assert_eq!(text, expected, "Highs fallback for {phase:?}");
+            assert!(
+                !text.contains("CoinCBC") && !text.contains("sous-processus"),
+                "HiGHS preview leaked CoinCBC/subprocess: {text}"
+            );
+        }
+
         let skipped = ExactTelemetry {
+            backend: ExactBackend::Highs,
             phase: ExactPhase::Skipped,
             status_detail: Some("Première solution déjà trouvée".to_string()),
             ..Default::default()
@@ -1324,6 +1499,7 @@ mod tests {
         );
 
         let failed = ExactTelemetry {
+            backend: ExactBackend::CoinCbc,
             phase: ExactPhase::Failed,
             status_detail: Some("Processus CoinCBC interrompu".to_string()),
             ..Default::default()

@@ -1,4 +1,4 @@
-//! Cooperative IR + CoinCBC solver UI (Plans 4–6), isolated from the legacy
+//! Cooperative IR + exact ILP solver UI (CoinCBC / HiGHS, Plans 4–6b), isolated from the legacy
 //! `run_solver` module.
 
 pub mod candidates;

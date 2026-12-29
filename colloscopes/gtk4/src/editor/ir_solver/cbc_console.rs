@@ -1,9 +1,9 @@
-//! Bounded CoinCBC console ring buffer and GTK4 scrollable log viewer (Plan 6).
+//! Bounded exact-solver (CoinCBC / HiGHS) console ring buffer and GTK4 scrollable log viewer (Plans 6–6b).
 //!
 //! Architecture:
 //! - [`ConsoleRingBuffer`]: pure, headless-testable ring buffer capped at
 //!   [`MAX_CBC_CONSOLE_LINES`], tracking total received/dropped lines and providing
-//!   the live tail slice for the dashboard CoinCBC summary card.
+//!   the live tail slice for the dashboard exact-solver summary card.
 //! - [`CbcConsoleView`]: read-only monospace GTK4 `TextView` inside a
 //!   `ScrolledWindow` with single-batch insertion, bounded `TextBuffer` trimming,
 //!   and smart auto-scroll that respects manual user scrolling.
@@ -25,7 +25,7 @@ pub const AUTO_SCROLL_TOLERANCE_PX: f64 = 24.0;
 // Pure headless-testable ring buffer
 // ---------------------------------------------------------------------------
 
-/// Bounded FIFO ring buffer of normalized CoinCBC console lines.
+/// Bounded FIFO ring buffer of normalized exact-solver (CoinCBC / HiGHS) console lines.
 #[derive(Debug, Clone)]
 pub struct ConsoleRingBuffer {
     lines: VecDeque<String>,
@@ -121,7 +121,7 @@ impl ConsoleRingBuffer {
 // ---------------------------------------------------------------------------
 
 /// Read-only monospace GTK4 console view with bounded buffer trimming and smart
-/// auto-scroll. Always visible inside the CoinCBC detail tab (no toggle button).
+/// auto-scroll. Always visible inside the exact-solver detail tab (no toggle button).
 pub struct CbcConsoleView {
     scrolled: gtk::ScrolledWindow,
     #[allow(dead_code)] // Kept alive as child of `scrolled` and available for future inspection.
@@ -165,7 +165,7 @@ impl CbcConsoleView {
         }
     }
 
-    /// Root GTK widget to mount in the CoinCBC tab layout.
+    /// Root GTK widget to mount in the exact-solver tab layout.
     #[inline]
     pub fn widget(&self) -> &gtk::ScrolledWindow {
         &self.scrolled
@@ -228,7 +228,7 @@ impl CbcConsoleView {
     }
 
     /// Replace the entire buffer contents from `ring` (used when re-syncing after
-    /// the CoinCBC tab was hidden long enough for the ring buffer to wrap).
+    /// the exact-solver tab was hidden long enough for the ring buffer to wrap).
     pub fn replace_from_ring(&self, ring: &ConsoleRingBuffer) {
         let vadj = self.scrolled.vadjustment();
         let at_bottom = Self::is_at_bottom(&vadj);

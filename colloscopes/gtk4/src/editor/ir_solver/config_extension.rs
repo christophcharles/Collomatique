@@ -1,12 +1,13 @@
-//! Transactional [`ConfigExtension`] for the cooperative IR + CoinCBC solver,
-//! plugged into [`crate::editor::build_model::config_dialog::Dialog`].
+//! Transactional [`ConfigExtension`] for the cooperative IR + exact ILP solver
+//! (CoinCBC / HiGHS), plugged into [`crate::editor::build_model::config_dialog::Dialog`].
 
 use gtk::prelude::{BoxExt, ButtonExt, CheckButtonExt, OrientableExt, ToggleButtonExt, WidgetExt};
 use relm4::gtk;
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
 use collomatique_constraints_colloscopes::{
-    CooperativeConfig, EngineMode, available_cpus, resolve_auto_total_slots,
+    CooperativeConfig, EngineMode, EngineSlotPlan, ExactBackend, available_cpus,
+    resolve_auto_total_slots, resolve_engine_slots,
 };
 use collomatique_ir_solver::HeuristicConfig;
 
@@ -14,9 +15,13 @@ use crate::editor::build_model::{ConfigExtension, ExtensionOutput};
 
 const TIME_LIMIT_LABELS: &[&str] = &["Sans limite", "10 s", "30 s", "60 s"];
 const ENGINE_MODE_LABELS: &[&str] = &[
-    "Hybride (IR + CoinCBC)",
-    "Heuristique (IR seul)",
-    "CoinCBC seul",
+    "Hybride (Heuristique + Exact)",
+    "Heuristique seule (IR)",
+    "Solveur exact seul",
+];
+const EXACT_BACKEND_LABELS: &[&str] = &[
+    ExactBackend::CoinCbc.display_name(),
+    ExactBackend::Highs.display_name(),
 ];
 const MIN_SEED: u64 = 1;
 const MAX_SEED: u64 = 999_999;
@@ -34,10 +39,12 @@ pub enum IrSolveStopMode {
     FirstSolution,
 }
 
-/// User-facing configuration options for the cooperative IR + CoinCBC solver.
+/// User-facing configuration options for the cooperative IR + exact ILP solver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IrSolveOptions {
     pub engine_mode: EngineMode,
+    /// Exact ILP backend used in [`EngineMode::HybridCooperative`] and [`EngineMode::ExactOnly`].
+    pub exact_backend: ExactBackend,
     pub stop_mode: IrSolveStopMode,
     /// Optional wall-clock time limit in seconds (only applied in [`IrSolveStopMode::Continuous`]).
     pub time_limit_secs: Option<u64>,
@@ -53,6 +60,7 @@ impl Default for IrSolveOptions {
     fn default() -> Self {
         Self {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
@@ -96,20 +104,36 @@ impl IrSolveOptions {
     /// Convert these UI options into a validated [`CooperativeConfig`].
     ///
     /// Always satisfies [`CooperativeConfig::validate`]: `heuristic.threads` is left as
-    /// `None` so concurrency allocation is driven exclusively by `total_threads` and
-    /// `engine_mode`, and `cbc_disable_logging` is set to `false` so the GTK4 dashboard
-    /// streams live CoinCBC console output (while [`CooperativeConfig::default`] stays
-    /// silent for library callers and headless tests).
+    /// `None` so concurrency allocation is driven exclusively by `total_threads`,
+    /// `engine_mode`, and `exact_backend`, and `exact_disable_logging` is set to `false`
+    /// so the GTK4 dashboard streams live exact-solver console output (CoinCBC / HiGHS),
+    /// while [`CooperativeConfig::default`] stays silent for library callers and headless
+    /// tests.
     pub fn to_cooperative_config(self, fallback_seed: u64) -> CooperativeConfig {
         let mut heuristic = self.to_heuristic_config(fallback_seed);
         heuristic.threads = None;
         CooperativeConfig {
             engine_mode: self.engine_mode,
+            exact_backend: self.exact_backend,
             total_threads: self.threads.map(|n| n.max(1)),
             heuristic,
             exact_disable_logging: false,
             ..CooperativeConfig::default()
         }
+    }
+
+    /// Human-readable French summary of how concurrency slots will be distributed across
+    /// the heuristic portfolio and the selected exact ILP backend on a machine with
+    /// `available_cpus` logical cores.
+    pub fn slot_allocation_summary(self, available_cpus: usize) -> String {
+        let slots = resolve_engine_slots(
+            self.engine_mode,
+            self.exact_backend,
+            self.threads.map(|n| n.max(1)),
+            None,
+            available_cpus,
+        );
+        format_slot_allocation_summary(self.engine_mode, self.exact_backend, slots)
     }
 }
 
@@ -126,6 +150,53 @@ fn index_to_engine_mode(index: u32) -> EngineMode {
         1 => EngineMode::HeuristicOnly,
         2 => EngineMode::ExactOnly,
         _ => EngineMode::HybridCooperative,
+    }
+}
+
+fn exact_backend_to_index(backend: ExactBackend) -> u32 {
+    match backend {
+        ExactBackend::CoinCbc => 0,
+        ExactBackend::Highs => 1,
+    }
+}
+
+fn index_to_exact_backend(index: u32) -> ExactBackend {
+    match index {
+        1 => ExactBackend::Highs,
+        _ => ExactBackend::CoinCbc,
+    }
+}
+
+fn format_threads_count(n: usize) -> String {
+    if n > 1 {
+        format!("{n} fils")
+    } else {
+        format!("{n} fil")
+    }
+}
+
+fn format_slot_allocation_summary(
+    mode: EngineMode,
+    backend: ExactBackend,
+    slots: EngineSlotPlan,
+) -> String {
+    let backend_name = backend.display_name();
+    let heur_noun = if slots.heuristic_workers > 1 {
+        "fils heuristiques"
+    } else {
+        "fil heuristique"
+    };
+    match mode {
+        EngineMode::HybridCooperative => format!(
+            "{} {heur_noun} + {backend_name} ({})",
+            slots.heuristic_workers,
+            format_threads_count(slots.exact_threads),
+        ),
+        EngineMode::HeuristicOnly => format!("{} {heur_noun}", slots.heuristic_workers),
+        EngineMode::ExactOnly => format!(
+            "{backend_name} ({})",
+            format_threads_count(slots.exact_threads),
+        ),
     }
 }
 
@@ -171,12 +242,14 @@ fn index_to_threads(index: u32) -> Option<usize> {
     }
 }
 
-/// Model-configuration extension slot for the IR heuristic solver.
+/// Model-configuration extension slot for the cooperative IR + exact solver.
 pub struct Extension {
     options: IrSolveOptions,
     /// Last seed value shown in the deterministic-seed SpinButton so unchecking and
     /// rechecking preserves the user's entry.
     last_seed: u64,
+    /// Logical CPU count captured once in `init` for live slot-allocation previews.
+    available_cpus: usize,
 }
 
 #[derive(Debug)]
@@ -184,6 +257,7 @@ pub enum ExtensionInput {
     /// Seed widgets from the parent configuration dialog without emitting `ValueChanged`.
     SetOptions(IrSolveOptions),
     SetEngineModeIndex(u32),
+    SetExactBackendIndex(u32),
     SetStopMode(IrSolveStopMode),
     SetTimeLimitIndex(u32),
     ToggleFixedSeed(bool),
@@ -199,8 +273,25 @@ impl Extension {
         engine_mode_to_index(self.options.engine_mode)
     }
 
+    fn exact_backend_index(&self) -> u32 {
+        exact_backend_to_index(self.options.exact_backend)
+    }
+
     fn uses_heuristic(&self) -> bool {
         self.options.engine_mode != EngineMode::ExactOnly
+    }
+
+    fn uses_exact(&self) -> bool {
+        self.options.engine_mode != EngineMode::HeuristicOnly
+    }
+
+    fn uses_threads(&self) -> bool {
+        self.options.engine_mode != EngineMode::ExactOnly
+            || self.options.exact_backend == ExactBackend::Highs
+    }
+
+    fn slot_allocation_summary(&self) -> String {
+        self.options.slot_allocation_summary(self.available_cpus)
     }
 
     fn is_continuous(&self) -> bool {
@@ -221,6 +312,106 @@ impl Extension {
 
     fn displayed_seed(&self) -> u64 {
         self.options.fixed_seed.unwrap_or(self.last_seed)
+    }
+
+    /// Pure state transition helper backing [`SimpleComponent::update`].
+    ///
+    /// Returns `Some(updated_options)` iff a user-initiated edit changed `self.options`.
+    /// [`ExtensionInput::SetOptions`] seeds local draft state from the parent dialog and
+    /// always returns `None` so modal reloads/cancels never emit feedback notifications.
+    fn apply_input(&mut self, msg: ExtensionInput) -> Option<IrSolveOptions> {
+        match msg {
+            ExtensionInput::SetOptions(options) => {
+                if let Some(seed) = options.fixed_seed {
+                    self.last_seed = seed.clamp(MIN_SEED, MAX_SEED);
+                }
+                self.options = options;
+                None
+            }
+            ExtensionInput::SetEngineModeIndex(index) => {
+                let new_mode = index_to_engine_mode(index);
+                if self.options.engine_mode != new_mode {
+                    self.options.engine_mode = new_mode;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetExactBackendIndex(index) => {
+                let new_backend = index_to_exact_backend(index);
+                if self.options.exact_backend != new_backend {
+                    self.options.exact_backend = new_backend;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetStopMode(mode) => {
+                if self.options.stop_mode != mode {
+                    self.options.stop_mode = mode;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetTimeLimitIndex(index) => {
+                let new_limit = index_to_time_limit(index);
+                if self.options.time_limit_secs != new_limit {
+                    self.options.time_limit_secs = new_limit;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::ToggleFixedSeed(enabled) => {
+                let new_seed = enabled.then_some(self.last_seed);
+                if self.options.fixed_seed != new_seed {
+                    self.options.fixed_seed = new_seed;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetFixedSeed(seed) => {
+                let clamped = seed.clamp(MIN_SEED, MAX_SEED);
+                self.last_seed = clamped;
+                if self.options.fixed_seed.is_some() && self.options.fixed_seed != Some(clamped) {
+                    self.options.fixed_seed = Some(clamped);
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetEpochBacktrackBudget(budget) => {
+                let clamped = budget.clamp(MIN_EPOCH_BACKTRACK_BUDGET, MAX_EPOCH_BACKTRACK_BUDGET);
+                if self.options.epoch_backtrack_budget != clamped {
+                    self.options.epoch_backtrack_budget = clamped;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::SetThreadsIndex(index) => {
+                let new_threads = index_to_threads(index);
+                if self.options.threads != new_threads {
+                    self.options.threads = new_threads;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::ResetOptions => {
+                let defaults = IrSolveOptions::default();
+                self.last_seed = DEFAULT_FIXED_SEED;
+                if self.options != defaults {
+                    self.options = defaults;
+                    Some(self.options)
+                } else {
+                    None
+                }
+            }
+            ExtensionInput::IgnoreOrRefresh => None,
+        }
     }
 }
 
@@ -310,7 +501,7 @@ impl SimpleComponent for Extension {
                         set_margin_bottom: 12,
                         set_margin_start: 12,
                         set_margin_end: 12,
-                        set_width_request: 320,
+                        set_width_request: 340,
 
                         gtk::Label {
                             add_css_class: "heading",
@@ -333,7 +524,7 @@ impl SimpleComponent for Extension {
                             gtk::DropDown::from_strings(ENGINE_MODE_LABELS) {
                                 set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some(
-                                    "Moteur de résolution (hybride coopératif, heuristique seul ou CoinCBC seul)",
+                                    "Moteur de résolution (hybride coopératif, heuristique seule ou solveur exact seul)",
                                 ),
                                 #[track(engine_mode_dropdown.selected() != model.engine_mode_index())]
                                 #[block_signal(engine_mode_changed)]
@@ -343,6 +534,36 @@ impl SimpleComponent for Extension {
                                         dropdown.selected(),
                                     ));
                                 } @engine_mode_changed,
+                            },
+                        },
+
+                        gtk::Box {
+                            set_orientation: gtk::Orientation::Horizontal,
+                            set_spacing: 8,
+                            set_valign: gtk::Align::Center,
+                            #[watch]
+                            set_sensitive: model.uses_exact(),
+
+                            gtk::Label {
+                                set_label: "Moteur exact",
+                                set_halign: gtk::Align::Start,
+                                set_hexpand: true,
+                            },
+
+                            #[name(exact_backend_dropdown)]
+                            gtk::DropDown::from_strings(EXACT_BACKEND_LABELS) {
+                                set_valign: gtk::Align::Center,
+                                set_tooltip_text: Some(
+                                    "Solveur ILP exact utilisé en mode hybride ou exact seul (CoinCBC en sous-processus ou HiGHS intégré)",
+                                ),
+                                #[track(exact_backend_dropdown.selected() != model.exact_backend_index())]
+                                #[block_signal(exact_backend_changed)]
+                                set_selected: model.exact_backend_index(),
+                                connect_selected_notify[sender] => move |dropdown| {
+                                    sender.input(ExtensionInput::SetExactBackendIndex(
+                                        dropdown.selected(),
+                                    ));
+                                } @exact_backend_changed,
                             },
                         },
 
@@ -430,7 +651,7 @@ impl SimpleComponent for Extension {
                             set_spacing: 8,
                             set_valign: gtk::Align::Center,
                             #[watch]
-                            set_sensitive: model.uses_heuristic(),
+                            set_sensitive: model.uses_threads(),
 
                             gtk::Label {
                                 set_label: "Threads",
@@ -442,7 +663,7 @@ impl SimpleComponent for Extension {
                             gtk::DropDown::from_strings(&threads_labels) {
                                 set_valign: gtk::Align::Center,
                                 set_tooltip_text: Some(
-                                    "Budget total de threads (IR + CoinCBC)",
+                                    "Budget total de threads (heuristique et/ou solveur exact HiGHS)",
                                 ),
                                 #[track(threads_dropdown.selected() != model.threads_index())]
                                 #[block_signal(threads_changed)]
@@ -453,6 +674,15 @@ impl SimpleComponent for Extension {
                                     ));
                                 } @threads_changed,
                             },
+                        },
+
+                        gtk::Label {
+                            add_css_class: "caption",
+                            add_css_class: "dimmed",
+                            set_halign: gtk::Align::End,
+                            set_xalign: 1.0,
+                            #[watch]
+                            set_label: &model.slot_allocation_summary(),
                         },
 
                         gtk::Separator {
@@ -477,11 +707,13 @@ impl SimpleComponent for Extension {
         root: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
+        let cpus = available_cpus();
         let model = Extension {
             options: IrSolveOptions::default(),
             last_seed: DEFAULT_FIXED_SEED,
+            available_cpus: cpus,
         };
-        let auto_label = auto_threads_label(resolve_auto_total_slots(available_cpus()));
+        let auto_label = auto_threads_label(resolve_auto_total_slots(cpus));
         let threads_labels = [auto_label.as_str(), "1", "2", "4"];
 
         let widgets = view_output!();
@@ -490,87 +722,10 @@ impl SimpleComponent for Extension {
     }
 
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
-        match msg {
-            ExtensionInput::SetOptions(options) => {
-                if let Some(seed) = options.fixed_seed {
-                    self.last_seed = seed.clamp(MIN_SEED, MAX_SEED);
-                }
-                self.options = options;
-            }
-            ExtensionInput::SetEngineModeIndex(index) => {
-                let new_mode = index_to_engine_mode(index);
-                if self.options.engine_mode != new_mode {
-                    self.options.engine_mode = new_mode;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::SetStopMode(mode) => {
-                if self.options.stop_mode != mode {
-                    self.options.stop_mode = mode;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::SetTimeLimitIndex(index) => {
-                let new_limit = index_to_time_limit(index);
-                if self.options.time_limit_secs != new_limit {
-                    self.options.time_limit_secs = new_limit;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::ToggleFixedSeed(enabled) => {
-                let new_seed = enabled.then_some(self.last_seed);
-                if self.options.fixed_seed != new_seed {
-                    self.options.fixed_seed = new_seed;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::SetFixedSeed(seed) => {
-                let clamped = seed.clamp(MIN_SEED, MAX_SEED);
-                self.last_seed = clamped;
-                if self.options.fixed_seed.is_some() && self.options.fixed_seed != Some(clamped) {
-                    self.options.fixed_seed = Some(clamped);
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::SetEpochBacktrackBudget(budget) => {
-                let clamped = budget.clamp(MIN_EPOCH_BACKTRACK_BUDGET, MAX_EPOCH_BACKTRACK_BUDGET);
-                if self.options.epoch_backtrack_budget != clamped {
-                    self.options.epoch_backtrack_budget = clamped;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::SetThreadsIndex(index) => {
-                let new_threads = index_to_threads(index);
-                if self.options.threads != new_threads {
-                    self.options.threads = new_threads;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::ResetOptions => {
-                let defaults = IrSolveOptions::default();
-                self.last_seed = DEFAULT_FIXED_SEED;
-                if self.options != defaults {
-                    self.options = defaults;
-                    sender
-                        .output(ExtensionOutput::ValueChanged(self.options))
-                        .unwrap();
-                }
-            }
-            ExtensionInput::IgnoreOrRefresh => {}
+        if let Some(updated) = self.apply_input(msg) {
+            sender
+                .output(ExtensionOutput::ValueChanged(updated))
+                .unwrap();
         }
     }
 }
@@ -593,6 +748,7 @@ mod tests {
     fn default_options_produce_valid_continuous_config() {
         let opts = IrSolveOptions::default();
         assert_eq!(opts.engine_mode, EngineMode::HybridCooperative);
+        assert_eq!(opts.exact_backend, ExactBackend::CoinCbc);
         assert_eq!(opts.stop_mode, IrSolveStopMode::Continuous);
         assert_eq!(opts.time_limit_secs, None);
         assert_eq!(opts.fixed_seed, None);
@@ -618,6 +774,7 @@ mod tests {
     fn continuous_mode_applies_time_limit_and_fixed_seed() {
         let opts = IrSolveOptions {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(30),
             fixed_seed: Some(42),
@@ -637,6 +794,7 @@ mod tests {
     fn first_solution_mode_disables_continuous_time_limit() {
         let opts = IrSolveOptions {
             engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: Some(10),
             fixed_seed: None,
@@ -656,6 +814,7 @@ mod tests {
     fn out_of_range_budget_and_overflow_time_limit_still_validate() {
         let low = IrSolveOptions {
             engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(u64::MAX),
             fixed_seed: Some(1),
@@ -670,6 +829,7 @@ mod tests {
 
         let high = IrSolveOptions {
             engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::Highs,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: None,
@@ -696,6 +856,16 @@ mod tests {
     }
 
     #[test]
+    fn exact_backend_index_roundtrips() {
+        for (idx, expected) in [(0, ExactBackend::CoinCbc), (1, ExactBackend::Highs)] {
+            assert_eq!(index_to_exact_backend(idx), expected);
+            assert_eq!(exact_backend_to_index(expected), idx);
+        }
+        assert_eq!(index_to_exact_backend(99), ExactBackend::CoinCbc);
+        assert_eq!(EXACT_BACKEND_LABELS, &["CoinCBC", "HiGHS"]);
+    }
+
+    #[test]
     fn to_cooperative_config_covers_all_modes_and_validates() {
         assert!(CooperativeConfig::default().exact_disable_logging);
 
@@ -704,57 +874,274 @@ mod tests {
             EngineMode::HeuristicOnly,
             EngineMode::ExactOnly,
         ] {
-            for (threads_in, expected_total) in [
-                (None, None),
-                (Some(0), Some(1)),
-                (Some(1), Some(1)),
-                (Some(4), Some(4)),
-            ] {
-                let cont = IrSolveOptions {
-                    engine_mode: mode,
-                    stop_mode: IrSolveStopMode::Continuous,
-                    time_limit_secs: Some(30),
-                    fixed_seed: Some(42),
-                    epoch_backtrack_budget: 256,
-                    threads: threads_in,
-                };
-                let cfg = cont.to_cooperative_config(999);
-                assert!(
-                    cfg.validate().is_ok(),
-                    "mode={mode:?} threads={threads_in:?}"
-                );
-                assert_eq!(cfg.engine_mode, mode);
-                assert_eq!(cfg.total_threads, expected_total);
-                assert_eq!(cfg.heuristic.threads, None);
-                assert_eq!(cfg.heuristic.seed, 42);
-                assert!(!cfg.heuristic.stop_on_first_solution);
-                assert_eq!(cfg.heuristic.time_limit_ms, Some(30_000));
-                assert_eq!(cfg.heuristic.epoch_backtrack_budget, 256);
-                assert!(!cfg.exact_disable_logging);
+            for backend in [ExactBackend::CoinCbc, ExactBackend::Highs] {
+                for (threads_in, expected_total) in [
+                    (None, None),
+                    (Some(0), Some(1)),
+                    (Some(1), Some(1)),
+                    (Some(4), Some(4)),
+                ] {
+                    let cont = IrSolveOptions {
+                        engine_mode: mode,
+                        exact_backend: backend,
+                        stop_mode: IrSolveStopMode::Continuous,
+                        time_limit_secs: Some(30),
+                        fixed_seed: Some(42),
+                        epoch_backtrack_budget: 256,
+                        threads: threads_in,
+                    };
+                    let cfg = cont.to_cooperative_config(999);
+                    assert!(
+                        cfg.validate().is_ok(),
+                        "mode={mode:?} backend={backend:?} threads={threads_in:?}"
+                    );
+                    assert_eq!(cfg.engine_mode, mode);
+                    assert_eq!(cfg.exact_backend, backend);
+                    assert_eq!(cfg.total_threads, expected_total);
+                    assert_eq!(cfg.heuristic.threads, None);
+                    assert_eq!(cfg.heuristic.seed, 42);
+                    assert!(!cfg.heuristic.stop_on_first_solution);
+                    assert_eq!(cfg.heuristic.time_limit_ms, Some(30_000));
+                    assert_eq!(cfg.heuristic.epoch_backtrack_budget, 256);
+                    assert!(!cfg.exact_disable_logging);
 
-                let first = IrSolveOptions {
-                    engine_mode: mode,
-                    stop_mode: IrSolveStopMode::FirstSolution,
-                    time_limit_secs: Some(60),
-                    fixed_seed: None,
-                    epoch_backtrack_budget: 0,
-                    threads: threads_in,
-                };
-                let first_cfg = first.to_cooperative_config(777);
-                assert!(first_cfg.validate().is_ok());
-                assert_eq!(first_cfg.engine_mode, mode);
-                assert_eq!(first_cfg.total_threads, expected_total);
-                assert_eq!(first_cfg.heuristic.threads, None);
-                assert_eq!(first_cfg.heuristic.seed, 777);
-                assert!(first_cfg.heuristic.stop_on_first_solution);
-                assert_eq!(first_cfg.heuristic.time_limit_ms, None);
-                assert_eq!(
-                    first_cfg.heuristic.epoch_backtrack_budget,
-                    MIN_EPOCH_BACKTRACK_BUDGET
-                );
-                assert!(!first_cfg.exact_disable_logging);
+                    let first = IrSolveOptions {
+                        engine_mode: mode,
+                        exact_backend: backend,
+                        stop_mode: IrSolveStopMode::FirstSolution,
+                        time_limit_secs: Some(60),
+                        fixed_seed: None,
+                        epoch_backtrack_budget: 0,
+                        threads: threads_in,
+                    };
+                    let first_cfg = first.to_cooperative_config(777);
+                    assert!(first_cfg.validate().is_ok());
+                    assert_eq!(first_cfg.engine_mode, mode);
+                    assert_eq!(first_cfg.exact_backend, backend);
+                    assert_eq!(first_cfg.total_threads, expected_total);
+                    assert_eq!(first_cfg.heuristic.threads, None);
+                    assert_eq!(first_cfg.heuristic.seed, 777);
+                    assert!(first_cfg.heuristic.stop_on_first_solution);
+                    assert_eq!(first_cfg.heuristic.time_limit_ms, None);
+                    assert_eq!(
+                        first_cfg.heuristic.epoch_backtrack_budget,
+                        MIN_EPOCH_BACKTRACK_BUDGET
+                    );
+                    assert!(!first_cfg.exact_disable_logging);
+                }
             }
         }
+    }
+
+    #[test]
+    fn sensitivity_predicates_cover_all_mode_and_backend_combinations() {
+        let cases = [
+            // (mode, backend, uses_heuristic, uses_exact, uses_threads)
+            (
+                EngineMode::HybridCooperative,
+                ExactBackend::CoinCbc,
+                true,
+                true,
+                true,
+            ),
+            (
+                EngineMode::HybridCooperative,
+                ExactBackend::Highs,
+                true,
+                true,
+                true,
+            ),
+            (
+                EngineMode::HeuristicOnly,
+                ExactBackend::CoinCbc,
+                true,
+                false,
+                true,
+            ),
+            (
+                EngineMode::HeuristicOnly,
+                ExactBackend::Highs,
+                true,
+                false,
+                true,
+            ),
+            (
+                EngineMode::ExactOnly,
+                ExactBackend::CoinCbc,
+                false,
+                true,
+                false,
+            ),
+            (
+                EngineMode::ExactOnly,
+                ExactBackend::Highs,
+                false,
+                true,
+                true,
+            ),
+        ];
+
+        for (mode, backend, exp_heur, exp_exact, exp_threads) in cases {
+            let ext = Extension {
+                options: IrSolveOptions {
+                    engine_mode: mode,
+                    exact_backend: backend,
+                    ..IrSolveOptions::default()
+                },
+                last_seed: DEFAULT_FIXED_SEED,
+                available_cpus: 8,
+            };
+            assert_eq!(
+                ext.uses_heuristic(),
+                exp_heur,
+                "uses_heuristic for ({mode:?}, {backend:?})"
+            );
+            assert_eq!(
+                ext.uses_exact(),
+                exp_exact,
+                "uses_exact for ({mode:?}, {backend:?})"
+            );
+            assert_eq!(
+                ext.uses_threads(),
+                exp_threads,
+                "uses_threads for ({mode:?}, {backend:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn slot_allocation_summary_formats_singular_plural_and_backends() {
+        // Hybrid: 1 worker (singular) vs 3 workers (plural), CoinCBC vs HiGHS.
+        let hyb_cbc_1 = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
+            threads: Some(2),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(
+            hyb_cbc_1.slot_allocation_summary(8),
+            "1 fil heuristique + CoinCBC (1 fil)"
+        );
+
+        let hyb_highs_3 = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
+            threads: None, // Auto on 8 CPUs -> 4 total slots -> 3 heur + 1 HiGHS
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(
+            hyb_highs_3.slot_allocation_summary(8),
+            "3 fils heuristiques + HiGHS (1 fil)"
+        );
+
+        // HeuristicOnly: singular vs plural.
+        let heur_1 = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
+            threads: Some(1),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(heur_1.slot_allocation_summary(8), "1 fil heuristique");
+
+        let heur_4 = IrSolveOptions {
+            engine_mode: EngineMode::HeuristicOnly,
+            threads: Some(4),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(heur_4.slot_allocation_summary(8), "4 fils heuristiques");
+
+        // ExactOnly: CoinCBC always 1 fil; HiGHS scales with threads (1 fil vs 4 fils).
+        let exact_cbc = IrSolveOptions {
+            engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::CoinCbc,
+            threads: Some(4),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(exact_cbc.slot_allocation_summary(8), "CoinCBC (1 fil)");
+
+        let exact_highs_1 = IrSolveOptions {
+            engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::Highs,
+            threads: Some(1),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(exact_highs_1.slot_allocation_summary(8), "HiGHS (1 fil)");
+
+        let exact_highs_4 = IrSolveOptions {
+            engine_mode: EngineMode::ExactOnly,
+            exact_backend: ExactBackend::Highs,
+            threads: Some(4),
+            ..IrSolveOptions::default()
+        };
+        assert_eq!(exact_highs_4.slot_allocation_summary(8), "HiGHS (4 fils)");
+    }
+
+    #[test]
+    fn extension_modal_state_is_transactional_on_reload_and_reset() {
+        let committed = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::CoinCbc,
+            stop_mode: IrSolveStopMode::Continuous,
+            time_limit_secs: Some(30),
+            fixed_seed: Some(123),
+            epoch_backtrack_budget: 256,
+            threads: Some(2),
+        };
+
+        let mut ext = Extension {
+            options: IrSolveOptions::default(),
+            last_seed: DEFAULT_FIXED_SEED,
+            available_cpus: 8,
+        };
+
+        // 1. Seeding from parent dialog updates draft without emitting ValueChanged.
+        assert_eq!(ext.apply_input(ExtensionInput::SetOptions(committed)), None);
+        assert_eq!(ext.options, committed);
+        assert_eq!(ext.last_seed, 123);
+        assert_eq!(ext.exact_backend_index(), 0);
+        assert_eq!(
+            ext.slot_allocation_summary(),
+            "1 fil heuristique + CoinCBC (1 fil)"
+        );
+
+        // 2. User switches backend to HiGHS -> emits updated draft; same index is a no-op.
+        let after_highs = ext
+            .apply_input(ExtensionInput::SetExactBackendIndex(1))
+            .expect("switching to HiGHS must emit updated options");
+        assert_eq!(after_highs.exact_backend, ExactBackend::Highs);
+        assert_eq!(
+            ext.apply_input(ExtensionInput::SetExactBackendIndex(1)),
+            None
+        );
+        assert_eq!(
+            ext.slot_allocation_summary(),
+            "1 fil heuristique + HiGHS (1 fil)"
+        );
+
+        // 3. User switches to ExactOnly + 4 threads -> draft updates locally.
+        let after_mode = ext
+            .apply_input(ExtensionInput::SetEngineModeIndex(2))
+            .expect("switching to ExactOnly must emit");
+        assert_eq!(after_mode.engine_mode, EngineMode::ExactOnly);
+        let after_threads = ext
+            .apply_input(ExtensionInput::SetThreadsIndex(3))
+            .expect("switching to 4 threads must emit");
+        assert_eq!(after_threads.threads, Some(4));
+        assert_eq!(ext.slot_allocation_summary(), "HiGHS (4 fils)");
+
+        // 4. Parent cancels modal and reloads committed state via SetOptions -> discards draft
+        //    silently without emitting ValueChanged.
+        assert_eq!(ext.apply_input(ExtensionInput::SetOptions(committed)), None);
+        assert_eq!(ext.options, committed);
+        assert_eq!(ext.options.exact_backend, ExactBackend::CoinCbc);
+        assert_eq!(ext.last_seed, 123);
+
+        // 5. ResetOptions restores defaults (including exact_backend = CoinCbc) and emits once.
+        let after_reset = ext
+            .apply_input(ExtensionInput::ResetOptions)
+            .expect("reset from non-default options must emit defaults");
+        assert_eq!(after_reset, IrSolveOptions::default());
+        assert_eq!(ext.last_seed, DEFAULT_FIXED_SEED);
+        assert_eq!(ext.apply_input(ExtensionInput::ResetOptions), None);
     }
 
     #[test]

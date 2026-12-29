@@ -1,6 +1,7 @@
-//! Non-modal GTK4 window hosting the real-time cooperative IR + CoinCBC solver
-//! dashboard, vector [`ConvergenceChart`], GPU-rendered [`ColloscopeMinimap`],
-//! per-worker detail tabs, and permanently integrated CoinCBC console (Plan 6).
+//! Non-modal GTK4 window hosting the real-time cooperative IR + exact ILP solver
+//! (CoinCBC / HiGHS) dashboard, vector [`ConvergenceChart`], GPU-rendered
+//! [`ColloscopeMinimap`], per-worker detail tabs, and permanently integrated exact-solver
+//! console (Plans 6–6b).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,8 +37,9 @@ use crate::editor::ir_solver::minimap::{
 };
 use crate::editor::ir_solver::score_breakdown::{ScoreBreakdown, compute_score_breakdown};
 use crate::editor::ir_solver::worker_views::{
-    CbcWorkerUi, HeuristicWorkerState, HeuristicWorkerUi, format_cbc_card_preview,
-    format_cbc_metrics, format_count, format_gap, format_objective, valid_dual_bound,
+    CbcWorkerUi, EXACT_TAB, ExactUiLabels, HeuristicWorkerState, HeuristicWorkerUi,
+    format_cbc_card_preview, format_cbc_metrics, format_count, format_gap, format_objective,
+    valid_dual_bound,
 };
 use crate::editor::ir_solver::{IrSolveOptions, IrSolveStopMode};
 
@@ -53,10 +55,7 @@ const WORKER_CHANNEL_CAPACITY: usize = 64;
 /// Tab name for the main dashboard page in `adw::ViewStack`.
 const DASHBOARD_TAB: &str = "dashboard";
 
-/// Tab name for the CoinCBC detail page in `adw::ViewStack`.
-const CBC_TAB: &str = "cbc";
-
-/// Number of live console lines shown on the dashboard CoinCBC summary card.
+/// Number of live console lines shown on the dashboard exact-solver summary card.
 const CBC_CARD_PREVIEW_LINES: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,8 +92,8 @@ pub(crate) enum WorkerMsg {
 }
 
 /// Execute IR construction, minimap layout precomputation, per-incumbent score
-/// breakdown evaluation, and cooperative IR + CoinCBC solving off the UI thread,
-/// streaming structured telemetry over `tx`.
+/// breakdown evaluation, and cooperative IR + exact ILP (CoinCBC / HiGHS) solving
+/// off the UI thread, streaming structured telemetry over `tx`.
 ///
 /// Purely headless (no GTK main loop required) so it can be exercised end-to-end
 /// in unit tests.
@@ -174,7 +173,10 @@ pub(crate) fn run_worker(
                             sol.objective,
                             &mut breakdown_scratch,
                         );
-                        let origin = CandidateOrigin::from(sol.source);
+                        let origin = CandidateOrigin::from_incumbent_source(
+                            sol.source,
+                            options.exact_backend,
+                        );
                         let found_at_ms = sol.stats.elapsed_ms;
                         if tx
                             .blocking_send(WorkerMsg::Incumbent {
@@ -388,12 +390,26 @@ fn format_candidate_header(selected: Option<&CandidateSolution>, phase: &DialogP
     }
 }
 
-fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> String {
+fn format_engine_mode_summary(
+    mode: EngineMode,
+    exact_backend: ExactBackend,
+    slot_plan: EngineSlotPlan,
+) -> String {
+    let backend_name = exact_backend.display_name();
     match mode {
         EngineMode::HybridCooperative => {
-            format!("Hybride ({} IR + CBC)", slot_plan.heuristic_workers)
+            format!(
+                "Hybride ({} IR + {backend_name})",
+                slot_plan.heuristic_workers
+            )
         }
-        EngineMode::ExactOnly => "CoinCBC".to_string(),
+        EngineMode::ExactOnly => {
+            if slot_plan.exact_threads > 1 {
+                format!("{backend_name} ({} fils)", slot_plan.exact_threads)
+            } else {
+                backend_name.to_string()
+            }
+        }
         EngineMode::HeuristicOnly => {
             if slot_plan.heuristic_workers > 1 {
                 format!("Heuristique ({} fils)", slot_plan.heuristic_workers)
@@ -401,6 +417,16 @@ fn format_engine_mode_summary(mode: EngineMode, slot_plan: EngineSlotPlan) -> St
                 "Heuristique".to_string()
             }
         }
+    }
+}
+
+fn finalize_pending_exact_detail(backend: ExactBackend, status: SolveStatus) -> String {
+    let name = backend.display_name();
+    match status {
+        SolveStatus::Infeasible => "Infaisabilité prouvée à la racine".to_string(),
+        SolveStatus::FirstSolutionFound => "Première solution déjà trouvée".to_string(),
+        SolveStatus::Stopped => format!("Résolution arrêtée avant le lancement de {name}"),
+        _ => format!("Résolution terminée avant le lancement de {name}"),
     }
 }
 
@@ -434,7 +460,7 @@ fn format_header_subtitle(
     format!("{status} · {elapsed}")
 }
 
-/// Non-modal real-time cooperative IR + CoinCBC solver dashboard window.
+/// Non-modal real-time cooperative IR + exact ILP solver dashboard window.
 pub struct Dialog {
     hidden: bool,
     move_front: bool,
@@ -442,6 +468,7 @@ pub struct Dialog {
     phase: DialogPhase,
     stop_mode: IrSolveStopMode,
     engine_mode: EngineMode,
+    exact_backend: ExactBackend,
     slot_plan: EngineSlotPlan,
     pending_close: bool,
     close_confirm_open: bool,
@@ -628,7 +655,7 @@ impl Dialog {
     }
 
     fn engines_kpi(&self) -> String {
-        format_engine_mode_summary(self.engine_mode, self.slot_plan)
+        format_engine_mode_summary(self.engine_mode, self.exact_backend, self.slot_plan)
     }
 
     fn candidate_header(&self) -> String {
@@ -804,7 +831,7 @@ impl Dialog {
                 ui.update_card(state, layout);
             }
             self.refresh_cbc_card();
-        } else if self.active_tab == CBC_TAB {
+        } else if self.active_tab == EXACT_TAB {
             self.refresh_cbc_tab();
         } else {
             for (state, ui) in self.worker_states.iter().zip(self.worker_uis.iter()) {
@@ -826,15 +853,7 @@ impl Dialog {
         {
             tel.phase = ExactPhase::Skipped;
             if tel.status_detail.is_none() {
-                tel.status_detail = Some(
-                    match status {
-                        SolveStatus::Infeasible => "Infaisabilité prouvée à la racine",
-                        SolveStatus::FirstSolutionFound => "Première solution déjà trouvée",
-                        SolveStatus::Stopped => "Résolution arrêtée avant le lancement de CoinCBC",
-                        _ => "Résolution terminée avant le lancement de CoinCBC",
-                    }
-                    .to_string(),
-                );
+                tel.status_detail = Some(finalize_pending_exact_detail(tel.backend, status));
             }
         }
     }
@@ -887,18 +906,20 @@ impl Dialog {
                 ExactPhase::WaitingWarmStart
             };
             let initial_tel = ExactTelemetry {
+                backend: self.exact_backend,
                 phase: initial_phase,
                 ..Default::default()
             };
             let input_sender = sender.input_sender().clone();
-            let cbc_ui = CbcWorkerUi::new(move |tab_name| {
+            let cbc_ui = CbcWorkerUi::new(self.exact_backend, move |tab_name| {
                 input_sender.emit(DialogInput::SelectTab(tab_name));
             });
 
+            let exact_labels = ExactUiLabels::for_backend(self.exact_backend);
             self.view_stack.add_titled_with_icon(
                 &cbc_ui.tab.page_root,
-                Some(CBC_TAB),
-                "CoinCBC",
+                Some(EXACT_TAB),
+                exact_labels.tab_title,
                 "accessories-calculator-symbolic",
             );
             self.cards_strip_box.append(&cbc_ui.card.card_button);
@@ -1220,7 +1241,7 @@ impl Component for Dialog {
                         },
                     },
 
-                    // Borne duale & Écart (when CoinCBC is active or dual bound is known)
+                    // Borne duale & Écart (when the exact solver is active or dual bound is known)
                     append = &gtk::Box {
                         set_orientation: gtk::Orientation::Vertical,
                         set_spacing: 2,
@@ -1492,13 +1513,9 @@ impl Component for Dialog {
         let minimap = ColloscopeMinimap::new();
         let chart = ConvergenceChart::new();
         let default_mode = EngineMode::default();
-        let default_plan = resolve_engine_slots(
-            default_mode,
-            ExactBackend::default(),
-            None,
-            None,
-            available_cpus(),
-        );
+        let default_backend = ExactBackend::default();
+        let default_plan =
+            resolve_engine_slots(default_mode, default_backend, None, None, available_cpus());
 
         let model = Dialog {
             hidden: true,
@@ -1507,6 +1524,7 @@ impl Component for Dialog {
             phase: DialogPhase::Idle,
             stop_mode: IrSolveStopMode::default(),
             engine_mode: default_mode,
+            exact_backend: default_backend,
             slot_plan: default_plan,
             pending_close: false,
             close_confirm_open: false,
@@ -1591,9 +1609,10 @@ impl Component for Dialog {
                 self.phase = DialogPhase::BuildingIr;
                 self.stop_mode = options.stop_mode;
                 self.engine_mode = options.engine_mode;
+                self.exact_backend = options.exact_backend;
                 self.slot_plan = resolve_engine_slots(
                     options.engine_mode,
-                    ExactBackend::default(),
+                    options.exact_backend,
                     options.threads.map(|n| n.max(1)),
                     None,
                     available_cpus(),
@@ -1934,7 +1953,7 @@ impl Component for Dialog {
                         if self.active_tab == DASHBOARD_TAB {
                             self.refresh_dashboard_minimap();
                             self.refresh_cbc_card();
-                        } else if self.active_tab == CBC_TAB {
+                        } else if self.active_tab == EXACT_TAB {
                             self.refresh_cbc_tab();
                         }
 
@@ -1955,7 +1974,7 @@ impl Component for Dialog {
 
                         if self.active_tab == DASHBOARD_TAB {
                             self.refresh_cbc_card();
-                        } else if self.active_tab == CBC_TAB {
+                        } else if self.active_tab == EXACT_TAB {
                             self.refresh_cbc_tab();
                         }
                     }
@@ -1965,7 +1984,7 @@ impl Component for Dialog {
                         }
                         self.cbc_console_buf.push_batch(lines.clone());
                         if let Some(cbc_ui) = &self.cbc_ui {
-                            if self.active_tab == CBC_TAB {
+                            if self.active_tab == EXACT_TAB {
                                 cbc_ui.tab.console.append_owned_lines(&lines);
                                 self.cbc_console_synced = self.cbc_console_buf.total_received();
                             } else if self.active_tab == DASHBOARD_TAB {
@@ -2179,21 +2198,35 @@ mod tests {
         assert_eq!(format_solutions_kpi(142, 18), "142 (18 amél.)");
         assert_eq!(format_solutions_kpi(3, 5), "5 (5 amél.)");
 
-        // Engine mode summary.
+        // Engine mode summary across CoinCBC and HiGHS.
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::HybridCooperative,
+                ExactBackend::CoinCbc,
                 EngineSlotPlan {
                     heuristic_workers: 3,
                     run_exact: true,
                     exact_threads: 1,
                 }
             ),
-            "Hybride (3 IR + CBC)"
+            "Hybride (3 IR + CoinCBC)"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::HybridCooperative,
+                ExactBackend::Highs,
+                EngineSlotPlan {
+                    heuristic_workers: 3,
+                    run_exact: true,
+                    exact_threads: 1,
+                }
+            ),
+            "Hybride (3 IR + HiGHS)"
         );
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::ExactOnly,
+                ExactBackend::CoinCbc,
                 EngineSlotPlan {
                     heuristic_workers: 0,
                     run_exact: true,
@@ -2204,7 +2237,32 @@ mod tests {
         );
         assert_eq!(
             format_engine_mode_summary(
+                EngineMode::ExactOnly,
+                ExactBackend::Highs,
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_exact: true,
+                    exact_threads: 1,
+                }
+            ),
+            "HiGHS"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
+                EngineMode::ExactOnly,
+                ExactBackend::Highs,
+                EngineSlotPlan {
+                    heuristic_workers: 0,
+                    run_exact: true,
+                    exact_threads: 4,
+                }
+            ),
+            "HiGHS (4 fils)"
+        );
+        assert_eq!(
+            format_engine_mode_summary(
                 EngineMode::HeuristicOnly,
+                ExactBackend::Highs,
                 EngineSlotPlan {
                     heuristic_workers: 1,
                     run_exact: false,
@@ -2216,6 +2274,7 @@ mod tests {
         assert_eq!(
             format_engine_mode_summary(
                 EngineMode::HeuristicOnly,
+                ExactBackend::CoinCbc,
                 EngineSlotPlan {
                     heuristic_workers: 4,
                     run_exact: false,
@@ -2223,6 +2282,28 @@ mod tests {
                 }
             ),
             "Heuristique (4 fils)"
+        );
+
+        // Finalize pending exact detail reflects backend dynamically.
+        assert_eq!(
+            finalize_pending_exact_detail(ExactBackend::CoinCbc, SolveStatus::Stopped),
+            "Résolution arrêtée avant le lancement de CoinCBC"
+        );
+        assert_eq!(
+            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::Stopped),
+            "Résolution arrêtée avant le lancement de HiGHS"
+        );
+        assert_eq!(
+            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::Exhausted),
+            "Résolution terminée avant le lancement de HiGHS"
+        );
+        assert_eq!(
+            finalize_pending_exact_detail(ExactBackend::Highs, SolveStatus::FirstSolutionFound),
+            "Première solution déjà trouvée"
+        );
+        assert_eq!(
+            finalize_pending_exact_detail(ExactBackend::CoinCbc, SolveStatus::Infeasible),
+            "Infaisabilité prouvée à la racine"
         );
 
         // Header subtitle.
@@ -2314,7 +2395,7 @@ mod tests {
             Colloscope::default(),
             ScoreBreakdown::default(),
             450,
-            CandidateOrigin::CoinCbc,
+            CandidateOrigin::Exact(ExactBackend::CoinCbc),
         );
         let selected = store.selected().unwrap();
         assert_eq!(
@@ -2364,6 +2445,7 @@ mod tests {
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
             engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: None,
             fixed_seed: Some(42),
@@ -2548,6 +2630,7 @@ mod tests {
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
             engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: Some(1),
             fixed_seed: Some(42),
@@ -2975,7 +3058,7 @@ mod tests {
             },
             source: IncumbentSource::HeuristicWorker(1),
         };
-        let origin_1 = CandidateOrigin::from(inc_1.source);
+        let origin_1 = CandidateOrigin::from_incumbent_source(inc_1.source, ExactBackend::CoinCbc);
         assert_eq!(origin_1, CandidateOrigin::HeuristicWorker(1));
         store.upsert_global_best(inc_1, Colloscope::default(), bd_1, 200, origin_1);
         first_solution_ms.get_or_insert(200);
@@ -3139,7 +3222,7 @@ mod tests {
                 },
                 source: IncumbentSource::HeuristicWorker(0),
             };
-            let origin = CandidateOrigin::from(inc.source);
+            let origin = CandidateOrigin::from_incumbent_source(inc.source, ExactBackend::CoinCbc);
             store.upsert_global_best(inc, Colloscope::default(), bd, t_ms, origin);
             incumbent_count += 1;
             if leader_worker_id != 0 {
@@ -3174,7 +3257,10 @@ mod tests {
             Colloscope::default(),
             bd_cbc,
             6_000,
-            CandidateOrigin::from(IncumbentSource::ExternalExact),
+            CandidateOrigin::from_incumbent_source(
+                IncumbentSource::ExternalExact,
+                ExactBackend::CoinCbc,
+            ),
         );
         incumbent_count += 1;
         series.push_primal(6_000, 3_700.0);
@@ -3318,6 +3404,7 @@ mod tests {
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
             engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::FirstSolution,
             time_limit_secs: None,
             fixed_seed: Some(42),
@@ -3438,6 +3525,7 @@ mod tests {
         let config = SolveConfig::default().sanitize(&inner.params);
         let options = IrSolveOptions {
             engine_mode: EngineMode::HeuristicOnly,
+            exact_backend: ExactBackend::CoinCbc,
             stop_mode: IrSolveStopMode::Continuous,
             time_limit_secs: None,
             fixed_seed: Some(7),
@@ -3487,5 +3575,175 @@ mod tests {
         handle.join().expect("worker thread should exit cleanly");
         assert!(cancelled, "expected at least Ready before cancellation");
         assert!(saw_finished, "expected clean Finished(Stopped) on cancel");
+    }
+
+    #[test]
+    fn run_worker_hybrid_highs_streams_telemetry_logs_and_finishes_cleanly() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let options = IrSolveOptions {
+            engine_mode: EngineMode::HybridCooperative,
+            exact_backend: ExactBackend::Highs,
+            stop_mode: IrSolveStopMode::Continuous,
+            time_limit_secs: Some(15),
+            fixed_seed: Some(42),
+            epoch_backtrack_budget: 128,
+            threads: Some(2),
+        };
+
+        // Nonexistent EngineExe proves HiGHS runs strictly in-process without spawning a subprocess.
+        let bogus_engine = EngineExe::Explicit(PathBuf::from(
+            "/nonexistent/collomatique-engine-must-never-be-spawned-for-highs",
+        ));
+
+        let cancel = CancelToken::new();
+        let worker_cancel = cancel.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
+
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
+        let handle = std::thread::spawn(move || {
+            run_worker(
+                config,
+                options,
+                params,
+                colloscope,
+                bogus_engine,
+                1,
+                worker_cancel,
+                tx,
+            );
+        });
+
+        let mut saw_ready = false;
+        let mut saw_incumbent = false;
+        let mut exact_phases: Vec<ExactPhase> = Vec::new();
+        let mut latest_exact_telemetry: Option<ExactTelemetry> = None;
+        let mut console_buf = ConsoleRingBuffer::default();
+        let mut store = CandidateStore::new();
+        let mut finished_outcome: Option<SolveOutcome> = None;
+        let mut cancelled_early = false;
+
+        while let Some(msg) = rx.blocking_recv() {
+            assert!(
+                finished_outcome.is_none(),
+                "WorkerMsg::Finished must be strictly the final message, got {msg:?}"
+            );
+            match msg {
+                WorkerMsg::Ready { layout, ir_stats } => {
+                    assert!(!saw_ready, "Ready must be emitted once");
+                    assert!(!layout.is_empty());
+                    assert!(ir_stats.num_base_vars > 0);
+                    saw_ready = true;
+                }
+                WorkerMsg::Snapshot(_) => {
+                    assert!(saw_ready, "Snapshots must follow Ready");
+                }
+                WorkerMsg::Incumbent {
+                    solution,
+                    colloscope,
+                    breakdown,
+                    origin,
+                    found_at_ms,
+                } => {
+                    assert!(saw_ready, "Incumbent must follow Ready");
+                    assert!(
+                        !matches!(origin, CandidateOrigin::Exact(ExactBackend::CoinCbc)),
+                        "HiGHS hybrid run must never attribute incumbents to CoinCBC"
+                    );
+                    saw_incumbent = true;
+                    store.upsert_global_best(
+                        *solution,
+                        *colloscope,
+                        *breakdown,
+                        found_at_ms,
+                        origin,
+                    );
+                }
+                WorkerMsg::CbcStatus(telemetry) => {
+                    assert_eq!(
+                        telemetry.backend,
+                        ExactBackend::Highs,
+                        "every ExactStatus in a HiGHS run must report ExactBackend::Highs"
+                    );
+                    exact_phases.push(telemetry.phase);
+                    latest_exact_telemetry = Some(*telemetry);
+                }
+                WorkerMsg::CbcLogBatch(lines) => {
+                    console_buf.push_batch(lines);
+                }
+                WorkerMsg::Finished { outcome, .. } => {
+                    assert!(saw_ready, "Finished must follow Ready");
+                    finished_outcome = Some(*outcome);
+                }
+                WorkerMsg::Failed(err) => {
+                    panic!("unexpected hybrid HiGHS worker failure on hogwarts: {err}");
+                }
+            }
+
+            // Cancel promptly once we have verified live HiGHS telemetry + logs + incumbent.
+            let highs_active = exact_phases
+                .iter()
+                .any(|p| matches!(p, ExactPhase::Running | ExactPhase::Done));
+            if !cancelled_early && saw_incumbent && highs_active && !console_buf.is_empty() {
+                cancel.cancel();
+                cancelled_early = true;
+            }
+        }
+
+        handle.join().expect("worker thread should exit cleanly");
+
+        assert!(saw_ready, "expected Ready message");
+        assert!(saw_incumbent, "expected at least one incumbent on hogwarts");
+        assert!(
+            exact_phases
+                .iter()
+                .any(|p| matches!(p, ExactPhase::Running | ExactPhase::Done)),
+            "expected HiGHS to reach Running/Done, observed phases: {exact_phases:?}"
+        );
+        assert!(
+            !console_buf.is_empty(),
+            "expected HiGHS log lines in ConsoleRingBuffer (exact_disable_logging = false)"
+        );
+
+        let outcome = finished_outcome.expect("expected terminal Finished message");
+        assert!(
+            matches!(outcome.status, SolveStatus::Stopped | SolveStatus::Optimal),
+            "expected Stopped or Optimal, got {:?}",
+            outcome.status
+        );
+        assert!(outcome.best_solution.is_some());
+
+        // Dynamic UI labels and summaries for HiGHS must contain "HiGHS" and zero "CoinCBC" leaks.
+        let slot_plan = resolve_engine_slots(
+            options.engine_mode,
+            options.exact_backend,
+            options.threads,
+            None,
+            8,
+        );
+        let mode_summary =
+            format_engine_mode_summary(options.engine_mode, options.exact_backend, slot_plan);
+        assert_eq!(mode_summary, "Hybride (1 IR + HiGHS)");
+        assert!(!mode_summary.contains("CoinCBC"));
+
+        let labels = ExactUiLabels::for_backend(ExactBackend::Highs);
+        assert_eq!(labels.tab_title, "HiGHS");
+        assert_eq!(labels.card_title, "HiGHS");
+        assert!(!labels.detail_header_title.contains("CoinCBC"));
+        assert!(!labels.console_caption.contains("CoinCBC"));
+
+        let highs_origin = CandidateOrigin::from_incumbent_source(
+            IncumbentSource::ExternalExact,
+            ExactBackend::Highs,
+        );
+        assert_eq!(highs_origin.short_label(), "HiGHS");
+
+        let tel = latest_exact_telemetry.expect("expected ExactTelemetry from HiGHS");
+        assert_eq!(tel.backend, ExactBackend::Highs);
+        let preview = format_cbc_card_preview(&console_buf, Some(&tel), CBC_CARD_PREVIEW_LINES);
+        assert!(!preview.is_empty());
+        assert!(!preview.contains("CoinCBC"));
+        assert!(store.selected().is_some());
     }
 }
