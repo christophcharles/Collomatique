@@ -1,7 +1,6 @@
 {
     rustPlatform,
     lib,
-    cbc,
     cmake,
     pkg-config,
     gettext,
@@ -50,14 +49,12 @@ rustPlatform.buildRustPackage rec {
         gettext
         pkg-config
         wrapGAppsHook4
-        cbc # We need it for tests
         clippy
         rustfmt
         python3
     ];
 
     buildInputs = [
-        cbc
         gdk-pixbuf
         glib
         gtk4
