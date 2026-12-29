@@ -73,7 +73,19 @@ if [ -d "$out/build" ] && [ -n "$(ls -A "$out/build" 2>/dev/null)" ] &&
 fi
 
 echo "building $app_id $version into $out"
+
+# Nix's fuse3 binary in /nix/store cannot be setuid-root, so rofiles-fuse fails
+# to unmount its staging mountpoint. Disable rofiles-fuse only when
+# flatpak-builder comes from the Nix store; system installs and CI keep it on.
+fb_bin=$(command -v flatpak-builder)
+fb_real=$(readlink -f "$fb_bin" 2>/dev/null || printf '%s\n' "$fb_bin")
+set --
+case "$fb_real" in
+    /nix/store/*) set -- --disable-rofiles-fuse ;;
+esac
+
 flatpak-builder \
+    "$@" \
     --force-clean \
     --state-dir="$out/state" \
     --repo="$out/repo" \
