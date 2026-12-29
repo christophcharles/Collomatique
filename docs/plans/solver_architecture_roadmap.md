@@ -1,6 +1,6 @@
 # Rapport d'architecture et feuille de route (`solver_revamp`)
 
-*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6b : backend exact HiGHS in-process, sélecteur CoinCBC/HiGHS dans GTK4 & benchmarks A/B).*
+*Date : 29 décembre 2026 — État de référence : branche `new_solver` (post-Plan 6b : backend exact HiGHS in-process validé ; Plan 6c rédigé : répartition par affinité, HiGHS multicoeur & refonte config/UI).*
 
 ### État d'avancement global
 
@@ -16,7 +16,8 @@
 | **Plan 5** — Backend CoinCBC direct en sous-processus & résolution coopérative bidirectionnelle (`SharedEliteHub`, injection à chaud `CbcHeuristic`) | `docs/plans/plan5_direct_cbc_cooperative.md` | ✅ Terminé |
 | **Plan 6** — Refonte du tableau de bord GTK4 & télémétrie multi-moteurs (courbe score/borne, miniatures par fil, console CoinCBC, détail par famille) | `docs/plans/plan6_solver_dashboard_telemetry.md` | ✅ Terminé |
 | **Plan 6b** — Backend exact **HiGHS** (*in-process* via `collo-highs` / `highs-sys`, choix CoinCBC/HiGHS dans l'UI, benchmarks A/B) | `docs/plans/plan6b_highs_backend.md` | ✅ Terminé |
-| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, en conservant `ExactBackend` CoinCBC / HiGHS) | *À rédiger* | 📋 Planifié |
+| **Plan 6c** — Répartition des cœurs par affinité (*weighted water-filling*), **HiGHS multicoeur** en hybride, refonte de la configuration (préréglages + modale dédiée sans CoinCBC) & retouches UI | `docs/plans/plan6c_solver_config_and_multicore_highs.md` | 📋 Planifié |
+| **Plan 7** — Bascule complète & suppression de l'ancien moteur (`strategies`, `lower_to_modeler_model`, et arbitrage final sur le retrait de CoinCBC / `SolverSubprocess`) | *À rédiger* | 📋 Planifié |
 | **Plan 8** — Archive multi-critères passive (Front de Pareto / Profils par `ObjectiveTag`) | *À rédiger* | 📋 Planifié |
 
 Ce document conserve l'analyse d'origine post-Plan 1 (sections 1 à 4, annotées de ce qui a été réglé aux Plans 2 et 3), puis présente l'architecture cible (section 5) et la feuille de route à jour (section 6).
@@ -515,7 +516,18 @@ cargo test --release -p collomatique-constraints-colloscopes --test ir_coop_real
 1. **Hybride (`ir-solver` + exact) indétrônable** : sur les deux grandes instances à contraintes soft (`soft_8w_3s`, `hogwarts_fixed`), aucun solveur exact seul (`CoinCBC` ou `HiGHS`, même sur 4 fils) ne trouve de solution primale en 10 s, alors que le mode hybride trouve immédiatement des solutions vérifiées de haute qualité tout en recevant une borne duale et des injections à chaud (`inj = 1..4`).
 2. **HiGHS nettement supérieur en montée en charge et en réactivité** : 1ʳᵉ borne duale **2,5–3× plus rapide** sur `soft_4w_2s`, borne duale publiée en `~0,55 s` (`23 951`, écart `32–33 %`) sur `soft_8w_3s` et en `~3,9 s` sur `hogwarts_fixed` là où CoinCBC n'a toujours pas quitté la racine après 10 s, preuve `Optimal` en `2,99 s` en mode `ExactOnly` sur `tight_coupled_33s` (échec de `ExactOnly+CBC`), respect strict du budget temps (`10.0–10.3 s` vs `12.1 s` de dépassement sous-processus pour CBC), et zéro sous-processus / zéro RPC.
 3. **CoinCBC (`clean`) conserve un avantage réel sur petits MIP soft denses** : sur `soft_4w_2s`, CoinCBC serre nettement mieux la borne duale (`7 773.8`, écart `8.7 %` vs `6 908.5`, écart `18.9 %` pour HiGHS) et prouve légèrement plus vite `tight_coupled_33s` en hybride (`2.33 s` vs `2.94 s`).
-4. **Décision pour le Plan 7** : **conserver les deux moteurs derrière l'abstraction légère `ExactBackend`** pendant la bascule du Plan 7 (au lieu de supprimer prématurément CoinCBC), avec possibilité de promouvoir `ExactBackend::Highs` par défaut après retours sur colloscopes réels en production.
+4. **Décision issue des essais en production (post-Plan 6b → Plan 6c)** : sur des colloscopes réels de grande taille, HiGHS surclasse nettement CoinCBC (borne duale nettement plus réactive et deux fois meilleure en moins de temps, zéro sous-processus). Le **Plan 6c** promeut donc **HiGHS** comme seul moteur exact exposé dans l'UI du nouveau solveur (et backend par défaut de `ir-coop`), active **HiGHS multicoeur** en mode hybride via un allocateur générique par affinité, et aligne la fenêtre de configuration sur le modèle de l'ancien solveur avant la bascule complète du Plan 7.
+
+---
+
+### Plan 6c — Répartition des cœurs par affinité, HiGHS multicoeur & refonte UX du nouveau solveur — 📋 Planifié
+
+*Plan détaillé : `docs/plans/plan6c_solver_config_and_multicore_highs.md`.*
+
+- **Étape 6c.1 — Allocateur par affinité & HiGHS multicoeur (`generic/ir-coop`)** : budget auto `(cpus / 2).clamp(1, 8)`, algorithme général *weighted water-filling* `allocate_threads_by_affinity` sur `TaskAffinity { min_threads, max_threads, weight }` (`Heuristic(cap=2, w=1)` + `HiGHS(cap=None, w=1)` → `1+1`, `2+1`, `2+2`, `2+4`, `2+6`), `exact_threads_override`, `ExactBackend::Highs` par défaut et test d'intégration hybride multicoeur HiGHS.
+- **Étape 6c.2 — Modale de configuration personnalisée & préréglages (`config_extension.rs` + `solver_config_dialog.rs`)** : alignement sur `strategy_extension.rs` / `conductor_config.rs` (**Optimisation complète** / **Recherche simple** + bouton **Personnalisée** ouvrant une modale transactionnelle), retrait de CoinCBC / dropdown Moteur / budget retours de l'UI, déplacement de la limite de temps et de la graine déterministe dans la modale avec allocation par tâche (auto ou manuelle).
+- **Étape 6c.3 — Retouches du tableau de bord (`dialog.rs` & `worker_views.rs`)** : suppression du sous-titre global du `HeaderBar`, bouton `"Arrêter"` explicite avec icône stop, libellé `"Afficher les 5 dernières minutes"`, et affichage du nombre de fils HiGHS dans le KPI **Moteurs** et l'onglet HiGHS.
+- **Étape 6c.4 — Validation bout-en-bout & benchmark multicoeur `--release`** : mesure comparative HiGHS hybride mono-fil vs multicoeur dans `ir_coop_real.rs`, tests headless GTK4 et mise à jour de la roadmap.
 
 ---
 
