@@ -1,5 +1,10 @@
 # Flatpak manifest for Collomatique.
 #
+# Build with pkgs/flatpak/build.sh, which generates cargo-sources.json from
+# Cargo.lock and produces a .flatpak bundle. If invoking flatpak-builder
+# directly instead, run pkgs/flatpak/generate-cargo-sources.sh first:
+#
+#     pkgs/flatpak/generate-cargo-sources.sh
 #     flatpak-builder --user --install --force-clean \
 #         --state-dir=/tmp/collomatique-flatpak/state \
 #         /tmp/collomatique-flatpak/build \
@@ -194,6 +199,10 @@ modules:
           - .flatpak-builder
           - .git
           - target
+          # Generated beside this manifest before the build; read directly by
+          # the entry below and not needed inside the copied source tree.
+          - cargo-sources.json
       # Every crate of Cargo.lock, pre-declared so cargo never needs the
-      # network. Regenerate with flatpak/generate-cargo-sources.sh.
+      # network. Generated on the fly by pkgs/flatpak/generate-cargo-sources.sh
+      # (called automatically by pkgs/flatpak/build.sh).
       - cargo-sources.json

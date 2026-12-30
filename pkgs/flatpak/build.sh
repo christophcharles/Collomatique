@@ -74,6 +74,16 @@ fi
 
 echo "building $app_id $version into $out"
 
+# cargo-sources.json is gitignored and generated from Cargo.lock right before
+# flatpak-builder reads the manifest, then removed on exit so the working tree
+# stays clean.
+cargo_sources=$(pwd)/pkgs/flatpak/cargo-sources.json
+cleanup() { rm -f "$cargo_sources"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+pkgs/flatpak/generate-cargo-sources.sh
+
 # Nix's fuse3 binary in /nix/store cannot be setuid-root, so rofiles-fuse fails
 # to unmount its staging mountpoint. Disable rofiles-fuse only when
 # flatpak-builder comes from the Nix store; system installs and CI keep it on.

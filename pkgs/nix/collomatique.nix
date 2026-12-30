@@ -18,7 +18,10 @@
 }:
 rustPlatform.buildRustPackage rec {
     pname = "collomatique";
-    version = "0.1.0-alpha.5.99";
+    # Read from Cargo.toml rather than repeated by hand, matching
+    # collomatique-python.nix.
+    version = (builtins.fromTOML
+        (builtins.readFile ../../Cargo.toml)).workspace.package.version;
 
     src = lib.cleanSourceWith {
         # The whole repository: this file lives two levels down from its root.

@@ -16,35 +16,27 @@ fi
 
 staged() { git diff --cached --name-only | grep -qx "$1"; }
 
-# The version is written out by hand in three places. Read them as the commit
-# would contain them, not as the working tree happens to have them, and refuse
-# a commit that would leave them disagreeing. Cargo.lock repeats the version
-# once per workspace member, but cargo writes those; nothing in pkgs/flatpak/
-# declares a version at all, build.sh takes it from Cargo.toml.
+# Cargo.toml is the single source of truth for the workspace version —
+# pkgs/nix/collomatique.nix, pkgs/flatpak/build.sh and pkgs/windows/build.ps1
+# all read it directly, and Cargo.lock is updated by cargo. The one exception
+# is colloscopes/python/Cargo.toml below, which cannot inherit it verbatim.
+# Read the staged index rather than the working tree so an unstaged fix cannot
+# slip through.
 staged_content() { git show ":$1" 2>/dev/null || true; }
 
 cargo_version=$(staged_content Cargo.toml | awk '
     /^\[workspace\.package\]/ { in_section = 1; next }
     /^\[/                     { in_section = 0 }
     in_section && /^version = / { gsub(/"/, "", $3); print $3; exit }')
-nix_version=$(staged_content pkgs/nix/collomatique.nix | awk '
-    /^[[:space:]]*version = / { gsub(/[";]/, "", $3); print $3; exit }')
 
-if [ -z "$cargo_version" ] || [ -z "$nix_version" ]; then
-    echo "pre-commit: could not read the version out of Cargo.toml or" >&2
-    echo "  pkgs/nix/collomatique.nix. The hook expects both to declare one." >&2
+if [ -z "$cargo_version" ]; then
+    echo "pre-commit: could not read the version out of Cargo.toml." >&2
+    echo "  The hook expects [workspace.package] to declare one." >&2
     exit 1
 fi
 
-if [ "$cargo_version" != "$nix_version" ]; then
-    echo "pre-commit: the two files declaring the version disagree." >&2
-    echo "  Cargo.toml:                $cargo_version" >&2
-    echo "  pkgs/nix/collomatique.nix: $nix_version" >&2
-    exit 1
-fi
-
-# The third one cannot repeat the string. colloscopes/python/Cargo.toml is what maturin
-# reads to build the wheel's metadata, and it wants PEP 440, which allows
+# colloscopes/python/Cargo.toml cannot repeat the workspace string verbatim:
+# maturin reads it to build the wheel's metadata and wants PEP 440, which allows
 # nothing numeric after a prerelease -- so `0.1.0-alpha.1.99` is refused
 # outright. That crate therefore carries the same version with the dev counter
 # cut off, and this cuts it off the same way rather than trusting the two to
@@ -93,31 +85,13 @@ if [ "$python_version" != "$expected_python_version" ]; then
     exit 1
 fi
 
-# pkgs/nix/collomatique.nix uses cargoLock.lockFile = ../../Cargo.lock directly,
-# so there is no separate cargoHash to regenerate. Every crates.io entry carries
-# its checksum in Cargo.lock (enforced by the foreign-source check below).
-
-# pkgs/flatpak/cargo-sources.json is derived from the crates.io packages of
-# Cargo.lock and from nothing else, so a lock change that only moves dependency
-# edges around leaves it byte-identical and there is nothing to stage. Check
-# what actually matters instead — that the two agree. Each archive entry of the
-# json carries its crate's checksum, so the two sets of checksums must match
-# exactly. Checked on every commit, not only when one of them is staged: a stale
-# json that slipped through an earlier commit is worth catching too.
-lock_sums=$(staged_content Cargo.lock | sed -n 's/^checksum = "\(.*\)"$/\1/p' | sort)
-json_sums=$(staged_content pkgs/flatpak/cargo-sources.json |
-            sed -n 's/.*"sha256": "\(.*\)".*/\1/p' | sort)
-
-if [ "$lock_sums" != "$json_sums" ]; then
-    echo "pre-commit: pkgs/flatpak/cargo-sources.json does not match Cargo.lock." >&2
-    echo "  Run ./pkgs/flatpak/generate-cargo-sources.sh and stage the result." >&2
-    exit 1
-fi
-
-# That comparison only sees packages that have a checksum, which today means all
-# of them: every source in the lock is crates.io. A git dependency would carry
-# no checksum and slip through unnoticed, so refuse rather than check less than
-# the file contains.
+# pkgs/nix/collomatique.nix reads Cargo.lock directly via cargoLock.lockFile
+# (with no outputHashes map), and pkgs/flatpak/build.sh generates
+# cargo-sources.json on the fly from Cargo.lock without hitting the network.
+# Both rely on every dependency coming from crates.io with its checksum in
+# Cargo.lock; a git dependency carries no checksum and would break Nix (missing
+# outputHashes) and require network access in the Flatpak generator, so refuse
+# it up front.
 foreign=$(staged_content Cargo.lock |
           sed -n 's/^source = "\(.*\)"$/\1/p' |
           grep -v '^registry+https://github.com/rust-lang/crates.io-index$' |
@@ -125,8 +99,8 @@ foreign=$(staged_content Cargo.lock |
 if [ -n "$foreign" ]; then
     echo "pre-commit: Cargo.lock has a dependency that is not from crates.io:" >&2
     echo "$foreign" | sed 's/^/  /' >&2
-    echo "  The cargo-sources.json check above compares checksums and cannot see" >&2
-    echo "  it. Teach the hook about this source kind before committing." >&2
+    echo "  Nix cargoLock.lockFile (without outputHashes) and offline Flatpak" >&2
+    echo "  source generation expect crates.io dependencies only." >&2
     exit 1
 fi
 

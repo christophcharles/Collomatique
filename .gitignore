@@ -19,5 +19,10 @@
 # would be stale nearly all of the time, and a stale pin is worse than none.
 /flake.lock
 
+# ---> Flatpak
+# Generated on the fly from Cargo.lock by pkgs/flatpak/generate-cargo-sources.sh
+# (called automatically by pkgs/flatpak/build.sh and CI).
+/pkgs/flatpak/cargo-sources.json
+
 # ---> Vscode
 /.vscode

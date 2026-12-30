@@ -24,7 +24,9 @@ jobs:
       - name: Install flatpak tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y flatpak flatpak-builder appstream appstream-compose
+          sudo apt-get install -y \
+            flatpak flatpak-builder appstream appstream-compose \
+            python3-aiohttp python3-tomlkit
 
       # Ubuntu 24.04's AppArmor blocks unprivileged user namespaces, which is
       # what bubblewrap -- flatpak-builder's sandbox -- is made of.
@@ -42,8 +44,13 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /home/runner/flatpak-out/state
-          key: flatpak-state-${{ hashFiles('pkgs/flatpak/fr.collomatique.Collomatique.yml', 'pkgs/flatpak/cargo-sources.json') }}
+          key: flatpak-state-${{ hashFiles('pkgs/flatpak/fr.collomatique.Collomatique.yml', 'Cargo.lock') }}
           restore-keys: flatpak-state-
+
+      # flatpak-builder parses the manifest (and its included cargo-sources.json)
+      # even with --install-deps-only, so generate it before that step.
+      - name: Generate cargo-sources.json
+        run: pkgs/flatpak/generate-cargo-sources.sh
 
       # The manifest names the runtime, SDK and extensions it needs, so let
       # flatpak-builder read it rather than repeat versions here. A separate
