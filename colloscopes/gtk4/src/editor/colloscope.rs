@@ -2,7 +2,7 @@ use gtk::prelude::{
     BoxExt, ButtonExt, GtkWindowExt, ObjectExt, OrientableExt, ToggleButtonExt, WidgetExt,
 };
 use relm4::{
-    Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmWidgetExt,
+    Component, ComponentController, ComponentParts, ComponentSender, Controller, SimpleComponent,
 };
 use relm4::{adw, gtk};
 
@@ -14,6 +14,7 @@ use crate::editor::canvas_zoom::{
 };
 use crate::editor::entity_dialogs::DirectEditRequest;
 use crate::editor::ir_solver;
+use crate::editor::verification::{VerificationButton, VerificationStatus, has_verifiable_content};
 
 /// The model-configuration dialog instantiated for the solve path: its extension slot holds the
 /// cooperative IR + HiGHS solver options, so the dialog hands them back alongside [`SolveConfig`].
@@ -22,7 +23,6 @@ use crate::editor::ir_solver;
 type ConfigDialog = config_dialog::Dialog<ir_solver::config_extension::Extension>;
 
 mod appearance_dialog;
-mod blame_dialog;
 mod colloscope_display;
 mod popovers;
 
@@ -94,19 +94,11 @@ pub enum ColloscopeInput {
     SolverClosed(SolveId),
     EraseColloscopeClicked,
 
+    SetVerificationStatus(VerificationStatus),
     ShowBlamedConstraints,
     /// A dialog of this panel just closed. The panel hosts no window of its
     /// own, so it passes the request up to the editor.
     PresentParent,
-}
-
-#[derive(Debug)]
-pub enum ColloscopeCommandOutput {
-    EvaluatorBuilt {
-        generation: u64,
-        params: collomatique_state_colloscopes::colloscope_params::Parameters,
-        evaluator: std::sync::Arc<collomatique_constraints_colloscopes::ColloscopeEvaluator>,
-    },
 }
 
 #[derive(Debug)]
@@ -122,17 +114,10 @@ pub enum ColloscopeOutput {
         SolveId,
         collomatique_state_colloscopes::colloscopes::Colloscope,
     ),
+    ShowBlamedConstraints,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
-}
-
-/// Compiled programmatic evaluator and reusable scratch buffers for a snapshot
-/// of [`Parameters`](collomatique_state_colloscopes::colloscope_params::Parameters).
-struct EvaluatorCache {
-    params: collomatique_state_colloscopes::colloscope_params::Parameters,
-    evaluator: std::sync::Arc<collomatique_constraints_colloscopes::ColloscopeEvaluator>,
-    scratch: collomatique_constraints_colloscopes::ColloscopeEvalScratch,
 }
 
 /// Names one launched solve — and its window — for the round trip through the
@@ -161,10 +146,10 @@ pub struct Colloscope {
     freeze_headers: bool,
     zoom: f64,
     zoom_controls: ZoomControls,
+    verification_button: VerificationButton,
 
     appearance_dialog: Controller<appearance_dialog::Dialog>,
     colloscope_display: Controller<colloscope_display::Display>,
-    blame_dialog: Controller<blame_dialog::Dialog>,
     config_dialog: Controller<ConfigDialog>,
     /// The last-validated solve configuration, kept so the config dialog reopens pre-primed
     /// instead of resetting every time.
@@ -173,10 +158,6 @@ pub struct Colloscope {
     solve_options: ir_solver::IrSolveOptions,
 
     initialized: bool,
-    evaluator_cache: Option<EvaluatorCache>,
-    evaluator_generation: u64,
-    evaluator_build_in_flight: bool,
-    warnings: Option<Vec<(collomatique_constraints_colloscopes::SeverityLevel, String)>>,
     /// The open solver windows, one per launched solve. An entry lives from
     /// `SolveConfigAccepted` to `SolverClosed`.
     solves: std::collections::BTreeMap<SolveId, SolveInstance>,
@@ -206,28 +187,6 @@ impl Colloscope {
             .unwrap();
     }
 
-    fn is_computing(&self) -> bool {
-        self.warnings.is_none()
-    }
-
-    fn has_success(&self) -> bool {
-        matches!(&self.warnings, Some(w) if w.is_empty())
-    }
-
-    fn has_warnings(&self) -> bool {
-        matches!(&self.warnings, Some(w) if !w.is_empty())
-    }
-
-    fn generate_warning_text(&self) -> String {
-        match &self.warnings {
-            Some(warnings) => match warnings.len() {
-                1 => "1 problème".into(),
-                n => format!("{n} problèmes"),
-            },
-            None => String::new(),
-        }
-    }
-
     fn first_week_menu_tooltip(&self) -> String {
         match &self.params.periods.first_week {
             Some(date) => format!(
@@ -245,59 +204,13 @@ impl Colloscope {
             "Effacer toutes les affectations du colloscope"
         }
     }
-
-    fn worst_severity_level(&self) -> Option<collomatique_constraints_colloscopes::SeverityLevel> {
-        self.warnings
-            .as_ref()
-            .and_then(|warnings| warnings.first().map(|(s, _)| *s))
-    }
-
-    fn warning_icon_name(&self) -> &'static str {
-        use collomatique_constraints_colloscopes::SeverityLevel;
-        match self.worst_severity_level() {
-            Some(SeverityLevel::Infeasibility) => "computer-fail-symbolic",
-            Some(SeverityLevel::Structural | SeverityLevel::Quality) => "dialog-error-symbolic",
-            Some(SeverityLevel::Progressive) => "dialog-warning-symbolic",
-            Some(SeverityLevel::Preference) => "dialog-information-symbolic",
-            None => "dialog-warning-symbolic",
-        }
-    }
-
-    /// Whether the document has at least one week and one subject with
-    /// interrogations (used to gate the solver/verification controls on an
-    /// otherwise empty document).
-    fn has_colloscope_grid(&self) -> bool {
-        !self.params.periods.is_empty()
-            && self.params.count_weeks() > 0
-            && self
-                .params
-                .subjects
-                .ordered_subject_list
-                .iter()
-                .any(|(_, s)| s.parameters.interrogation_parameters.is_some())
-    }
-
-    fn has_group_lists(&self) -> bool {
-        !self.params.group_lists.group_list_map.is_empty()
-    }
-
-    fn warning_css_class(&self) -> &'static str {
-        use collomatique_constraints_colloscopes::SeverityLevel;
-        match self.worst_severity_level() {
-            Some(
-                SeverityLevel::Infeasibility | SeverityLevel::Structural | SeverityLevel::Quality,
-            ) => "error",
-            _ => "warning",
-        }
-    }
 }
 
 #[relm4::component(pub)]
-impl Component for Colloscope {
+impl SimpleComponent for Colloscope {
     type Input = ColloscopeInput;
     type Output = ColloscopeOutput;
     type Init = ();
-    type CommandOutput = ColloscopeCommandOutput;
 
     view! {
         #[root]
@@ -643,73 +556,9 @@ impl Component for Colloscope {
                     set_spacing: 8,
                     set_valign: gtk::Align::Center,
                     #[watch]
-                    set_visible: model.has_colloscope_grid() || model.has_group_lists(),
-                    gtk::Button {
-                        add_css_class: "flat",
-                        set_valign: gtk::Align::Center,
-                        set_tooltip: "Afficher le détail de la vérification du colloscope",
-                        connect_clicked => ColloscopeInput::ShowBlamedConstraints,
-                        gtk::Box {
-                            set_orientation: gtk::Orientation::Horizontal,
-                            set_valign: gtk::Align::Center,
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 6,
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                set_visible: model.is_computing(),
-                                adw::Spinner {
-                                    set_valign: gtk::Align::Center,
-                                },
-                                gtk::Label {
-                                    add_css_class: "caption",
-                                    add_css_class: "dimmed",
-                                    set_label: "Vérification en cours…",
-                                },
-                            },
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 6,
-                                set_valign: gtk::Align::Center,
-                                add_css_class: "success",
-                                #[watch]
-                                set_visible: model.has_success(),
-                                gtk::Image {
-                                    set_icon_name: Some("object-select-symbolic"),
-                                },
-                                gtk::Label {
-                                    add_css_class: "caption",
-                                    add_css_class: "heading",
-                                    set_label: "Colloscope valide",
-                                },
-                            },
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 6,
-                                set_valign: gtk::Align::Center,
-                                #[watch]
-                                remove_css_class: "error",
-                                #[watch]
-                                remove_css_class: "warning",
-                                #[watch]
-                                add_css_class: model.warning_css_class(),
-                                #[watch]
-                                set_visible: model.has_warnings(),
-                                gtk::Image {
-                                    #[watch]
-                                    set_icon_name: Some(model.warning_icon_name()),
-                                },
-                                gtk::Label {
-                                    add_css_class: "caption",
-                                    add_css_class: "heading",
-                                    add_css_class: "numeric",
-                                    set_use_markup: false,
-                                    #[watch]
-                                    set_label: &model.generate_warning_text(),
-                                },
-                            },
-                        },
-                    },
+                    set_visible: has_verifiable_content(&model.params),
+                    #[local_ref]
+                    verification_button -> gtk::Button {},
                     gtk::Button {
                         add_css_class: "suggested-action",
                         set_valign: gtk::Align::Center,
@@ -767,13 +616,6 @@ impl Component for Colloscope {
             },
         );
 
-        let blame_dialog = blame_dialog::Dialog::builder()
-            .transient_for(&root)
-            .launch(())
-            .forward(sender.input_sender(), |msg| match msg {
-                blame_dialog::DialogOutput::PresentParent => ColloscopeInput::PresentParent,
-            });
-
         let config_dialog = ConfigDialog::builder()
             .transient_for(&root)
             .launch(())
@@ -800,6 +642,13 @@ impl Component for Colloscope {
             },
         );
 
+        let verification_button = {
+            let input_sender = sender.input_sender().clone();
+            VerificationButton::new(move || {
+                input_sender.emit(ColloscopeInput::ShowBlamedConstraints);
+            })
+        };
+
         let model = Colloscope {
             params: collomatique_state_colloscopes::colloscope_params::Parameters::default(),
             colloscope: collomatique_state_colloscopes::colloscopes::Colloscope::default(),
@@ -808,22 +657,19 @@ impl Component for Colloscope {
             freeze_headers: true,
             zoom: DEFAULT_ZOOM,
             zoom_controls,
+            verification_button,
             appearance_dialog,
             colloscope_display,
-            blame_dialog,
             config_dialog,
             solve_config: collomatique_constraints_colloscopes::SolveConfig::default(),
             solve_options: ir_solver::IrSolveOptions::default(),
             initialized: false,
-            evaluator_cache: None,
-            evaluator_generation: 0,
-            evaluator_build_in_flight: false,
-            warnings: None,
             solves: std::collections::BTreeMap::new(),
             next_solve_id: 1,
         };
 
         let zoom_controls_box = model.zoom_controls.widget();
+        let verification_button = model.verification_button.widget();
         let colloscope_display_box = model.colloscope_display.widget();
         let widgets = view_output!();
 
@@ -933,7 +779,7 @@ impl Component for Colloscope {
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>, _root: &Self::Root) {
+    fn update(&mut self, message: Self::Input, sender: ComponentSender<Self>) {
         match message {
             ColloscopeInput::Update(params, colloscope, display_config) => {
                 let params_changed = !self.initialized || params != self.params;
@@ -954,31 +800,6 @@ impl Component for Colloscope {
                         if instance.incumbent.is_some() {
                             Self::push_import_redundancy(instance, &self.colloscope);
                         }
-                    }
-
-                    if params_changed {
-                        self.evaluator_generation += 1;
-                        if self
-                            .evaluator_cache
-                            .as_ref()
-                            .is_some_and(|cache| cache.params == self.params)
-                        {
-                            self.evaluate_current_colloscope();
-                        } else {
-                            self.warnings = None;
-                            if !self.evaluator_build_in_flight {
-                                self.launch_evaluator_build(sender.clone());
-                            }
-                        }
-                        self.notify_blame_dialog();
-                    } else if colloscope_changed
-                        && self
-                            .evaluator_cache
-                            .as_ref()
-                            .is_some_and(|cache| cache.params == self.params)
-                    {
-                        self.evaluate_current_colloscope();
-                        self.notify_blame_dialog();
                     }
                 }
 
@@ -1195,10 +1016,12 @@ impl Component for Colloscope {
                     .expect("a solver window emits Closed exactly once");
                 instance.dialog.widget().destroy();
             }
+            ColloscopeInput::SetVerificationStatus(status) => {
+                self.verification_button.set_status(status);
+            }
             ColloscopeInput::ShowBlamedConstraints => {
-                self.blame_dialog
-                    .sender()
-                    .send(blame_dialog::DialogInput::Show)
+                sender
+                    .output(ColloscopeOutput::ShowBlamedConstraints)
                     .unwrap();
             }
             ColloscopeInput::PresentParent => {
@@ -1206,88 +1029,9 @@ impl Component for Colloscope {
             }
         }
     }
-
-    fn update_cmd(
-        &mut self,
-        message: Self::CommandOutput,
-        sender: ComponentSender<Self>,
-        _root: &Self::Root,
-    ) {
-        match message {
-            ColloscopeCommandOutput::EvaluatorBuilt {
-                generation,
-                params,
-                evaluator,
-            } => {
-                self.evaluator_build_in_flight = false;
-                if generation == self.evaluator_generation || params == self.params {
-                    let scratch = evaluator.new_scratch();
-                    self.evaluator_cache = Some(EvaluatorCache {
-                        params,
-                        evaluator,
-                        scratch,
-                    });
-                    self.evaluate_current_colloscope();
-                    self.notify_blame_dialog();
-                } else if self.warnings.is_none() && self.initialized {
-                    self.launch_evaluator_build(sender);
-                }
-            }
-        }
-    }
 }
 
 impl Colloscope {
-    /// Compile the programmatic IR evaluator off the UI thread for the current
-    /// parameters. At most one build runs at a time.
-    fn launch_evaluator_build(&mut self, sender: ComponentSender<Self>) {
-        assert!(!self.evaluator_build_in_flight);
-        self.evaluator_build_in_flight = true;
-
-        let generation = self.evaluator_generation;
-        let params = self.params.clone();
-
-        sender.spawn_oneshot_command(move || {
-            let evaluator = std::sync::Arc::new(
-                collomatique_constraints_colloscopes::ColloscopeEvaluator::new(&params),
-            );
-            ColloscopeCommandOutput::EvaluatorBuilt {
-                generation,
-                params,
-                evaluator,
-            }
-        });
-    }
-
-    /// Evaluate the current colloscope synchronously against the cached IR
-    /// evaluator and store the sorted warnings.
-    fn evaluate_current_colloscope(&mut self) {
-        let Some(cache) = &mut self.evaluator_cache else {
-            return;
-        };
-        let blame = cache
-            .evaluator
-            .check_with_scratch(&self.colloscope, &mut cache.scratch);
-        let mut warnings: Vec<_> = blame
-            .iter()
-            .map(|desc| (desc.severity_level(), desc.user_readable(&self.params)))
-            .collect();
-        warnings.sort();
-        self.warnings = Some(warnings);
-    }
-
-    /// Push the current verification state to the blame dialog.
-    fn notify_blame_dialog(&self) {
-        let state = match &self.warnings {
-            Some(warnings) => blame_dialog::ComputationState::Ready(warnings.clone()),
-            None => blame_dialog::ComputationState::Computing,
-        };
-        self.blame_dialog
-            .sender()
-            .send(blame_dialog::DialogInput::Update(state))
-            .unwrap();
-    }
-
     fn update_colloscope_display(&self) {
         self.colloscope_display
             .sender()

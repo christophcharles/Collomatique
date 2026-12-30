@@ -22,6 +22,7 @@ use crate::editor::canvas_zoom::{
     DEFAULT_ZOOM, ZoomControls, clamp_zoom, zoom_step_in, zoom_step_out,
 };
 use crate::editor::entity_dialogs::DirectEditRequest;
+use crate::editor::verification::{VerificationButton, VerificationStatus, has_verifiable_content};
 
 /// One generated list: the group list, its placements, and the `(period, subject)` pairs it must be
 /// associated to — the payload `GroupListsUpdateOp::AddGeneratedGroupLists` takes.
@@ -76,6 +77,7 @@ pub struct ColloscopeGroupLists {
     freeze_headers: bool,
     zoom: f64,
     zoom_controls: ZoomControls,
+    verification_button: VerificationButton,
     active_tab: ActiveTab,
     params: Parameters,
     colloscope: Colloscope,
@@ -132,6 +134,8 @@ pub enum ColloscopeGroupListsInput {
     OpenImportPanel,
     OpenSubjects,
     OpenGeneralPlanning,
+    SetVerificationStatus(VerificationStatus),
+    ShowBlamedConstraints,
     PresentParent,
 }
 
@@ -142,6 +146,7 @@ pub enum ColloscopeGroupListsOutput {
     OpenImportPanel,
     OpenSubjects,
     OpenGeneralPlanning,
+    ShowBlamedConstraints,
     /// A dialog of this panel just closed: the window underneath should be
     /// brought back to the front, because Windows will not do it on its own.
     PresentParent,
@@ -481,6 +486,12 @@ impl SimpleComponent for ColloscopeGroupLists {
                         set_orientation: gtk::Orientation::Horizontal,
                     },
 
+                    #[local_ref]
+                    verification_button -> gtk::Button {
+                        #[watch]
+                        set_visible: has_verifiable_content(&model.params),
+                    },
+
                     gtk::Button {
                         add_css_class: "suggested-action",
                         set_valign: gtk::Align::Center,
@@ -771,11 +782,19 @@ impl SimpleComponent for ColloscopeGroupLists {
             )
         };
 
+        let verification_button = {
+            let input_sender = sender.input_sender().clone();
+            VerificationButton::new(move || {
+                input_sender.emit(ColloscopeGroupListsInput::ShowBlamedConstraints);
+            })
+        };
+
         let model = ColloscopeGroupLists {
             root_widget: root.clone(),
             freeze_headers: true,
             zoom: DEFAULT_ZOOM,
             zoom_controls,
+            verification_button,
             active_tab: ActiveTab::Overview,
             params: Parameters::default(),
             colloscope: Colloscope::default(),
@@ -793,6 +812,7 @@ impl SimpleComponent for ColloscopeGroupLists {
         };
 
         let zoom_controls_widget = model.zoom_controls.widget();
+        let verification_button = model.verification_button.widget();
         let overview_display_box = model.overview_display.widget();
         let associations_display_box = model.associations_display.widget();
         let per_list_display_box = model.per_list_display.widget();
@@ -1174,6 +1194,15 @@ impl SimpleComponent for ColloscopeGroupLists {
                 self.dismiss_all_popovers();
                 sender
                     .output(ColloscopeGroupListsOutput::OpenGeneralPlanning)
+                    .unwrap();
+            }
+            ColloscopeGroupListsInput::SetVerificationStatus(status) => {
+                self.verification_button.set_status(status);
+            }
+            ColloscopeGroupListsInput::ShowBlamedConstraints => {
+                self.dismiss_all_popovers();
+                sender
+                    .output(ColloscopeGroupListsOutput::ShowBlamedConstraints)
                     .unwrap();
             }
             ColloscopeGroupListsInput::PresentParent => {

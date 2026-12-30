@@ -84,6 +84,7 @@ mod slot_pairings;
 mod slots;
 mod subjects;
 mod teachers;
+mod verification;
 mod week_patterns;
 
 mod warning_compact_ids;
@@ -154,6 +155,8 @@ pub enum EditorInput {
     OpenIncompatExceptions,
     OpenBalancing,
     OpenStudentSettings,
+    VerificationStatusChanged(verification::VerificationStatus),
+    ShowBlamedConstraints,
     /// Install the colloscope a solver window produced. Unlike `UpdateOp`, the outcome is
     /// reported back to that window (through the colloscope panel, which named it with the
     /// id — echoed back verbatim), so a rejected install keeps the window open with an
@@ -528,6 +531,7 @@ pub struct EditorPanel {
 
     error_dialog: Controller<error_dialog::Dialog>,
     entity_dialogs: Controller<entity_dialogs::EntityDialogs>,
+    verification: Controller<verification::VerificationController>,
     onboarding_guide: Controller<onboarding_guide::OnboardingGuide>,
     onboarding_guide_visible: bool,
     onboarding_guide_relevant: bool,
@@ -859,6 +863,13 @@ impl EditorPanel {
             .send(entity_dialogs::EntityDialogsInput::Update(
                 self.data.get_data().get_inner_data().params.clone(),
                 week_pattern_ctx,
+            ))
+            .unwrap();
+        self.verification
+            .sender()
+            .send(verification::VerificationInput::Update(
+                Box::new(self.data.get_data().get_inner_data().params.clone()),
+                Box::new(self.data.get_data().get_inner_data().colloscope.clone()),
             ))
             .unwrap();
         self.onboarding_guide
@@ -1360,6 +1371,7 @@ impl Component for EditorPanel {
                     ColloscopeOutput::NewColloscope(id, colloscope) => {
                         EditorInput::InstallSolverColloscope(id, colloscope)
                     }
+                    ColloscopeOutput::ShowBlamedConstraints => EditorInput::ShowBlamedConstraints,
                     ColloscopeOutput::PresentParent => EditorInput::PresentParent,
                 });
 
@@ -1403,6 +1415,9 @@ impl Component for EditorPanel {
                 }
                 colloscope_group_lists::ColloscopeGroupListsOutput::OpenGeneralPlanning => {
                     EditorInput::OpenGeneralPlanning
+                }
+                colloscope_group_lists::ColloscopeGroupListsOutput::ShowBlamedConstraints => {
+                    EditorInput::ShowBlamedConstraints
                 }
                 colloscope_group_lists::ColloscopeGroupListsOutput::PresentParent => {
                     EditorInput::PresentParent
@@ -1591,6 +1606,15 @@ impl Component for EditorPanel {
                 entity_dialogs::EntityDialogsOutput::PresentParent => EditorInput::PresentParent,
             });
 
+        let verification = verification::VerificationController::builder()
+            .launch(root.clone().upcast::<gtk::Widget>())
+            .forward(sender.input_sender(), |msg| match msg {
+                verification::VerificationOutput::StatusChanged(status) => {
+                    EditorInput::VerificationStatusChanged(status)
+                }
+                verification::VerificationOutput::PresentParent => EditorInput::PresentParent,
+            });
+
         let warning_op_dialog = warning_op::Dialog::builder()
             .transient_for(&root)
             .launch(())
@@ -1673,6 +1697,7 @@ impl Component for EditorPanel {
             pending_script_usage: None,
             error_dialog,
             entity_dialogs,
+            verification,
             onboarding_guide,
             onboarding_guide_visible: false,
             onboarding_guide_relevant,
@@ -2181,6 +2206,26 @@ impl Component for EditorPanel {
             }
             EditorInput::OpenStudentSettings => {
                 self.set_active_panel(PanelNumbers::ExtraSettings, true);
+            }
+            EditorInput::VerificationStatusChanged(status) => {
+                self.colloscope
+                    .sender()
+                    .send(colloscope::ColloscopeInput::SetVerificationStatus(status))
+                    .unwrap();
+                self.colloscope_group_lists
+                    .sender()
+                    .send(
+                        colloscope_group_lists::ColloscopeGroupListsInput::SetVerificationStatus(
+                            status,
+                        ),
+                    )
+                    .unwrap();
+            }
+            EditorInput::ShowBlamedConstraints => {
+                self.verification
+                    .sender()
+                    .send(verification::VerificationInput::ShowBlamedConstraints)
+                    .unwrap();
             }
             EditorInput::InstallSolverColloscope(id, colloscope) => {
                 let op = collomatique_ops::UpdateOp::Colloscope(
