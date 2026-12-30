@@ -55,6 +55,11 @@ pub struct ParetoConfig {
     pub max_curated_solutions: usize,
     /// Minimum interval in milliseconds between live [`crate::IrSolverEvent::ParetoArchive`] events.
     pub emit_interval_ms: u64,
+    /// Include Stage 3 intermediate [`ParetoRole::Compromise`] entries in [`ParetoArchive`].
+    ///
+    /// Defaults to `false`, exposing only [`ParetoRole::GlobalBest`] and distinct per-axis
+    /// [`ParetoRole::AxisChampion`] solutions.
+    pub include_compromises: bool,
     /// Optional relative degradation ceiling applied **only** to [`ParetoRole::Compromise`] entries
     /// when `best_objective > PARETO_EPS` (`cand.objective <= best * (1.0 + ratio) + PARETO_EPS`).
     /// Never blocks [`ParetoRole::AxisChampion`] entries.
@@ -68,6 +73,7 @@ impl Default for ParetoConfig {
             max_front_size: DEFAULT_PARETO_FRONT_SIZE,
             max_curated_solutions: DEFAULT_PARETO_CURATED_SOLUTIONS,
             emit_interval_ms: DEFAULT_PARETO_EMIT_INTERVAL_MS,
+            include_compromises: false,
             max_compromise_degradation_ratio: Some(DEFAULT_PARETO_MAX_COMPROMISE_DEGRADATION_RATIO),
         }
     }
@@ -773,7 +779,7 @@ impl ParetoFront {
         }
 
         // Stage 3 — Spaced compromises with outlier guard and anti-nadir-distortion normalization.
-        if selected.len() < cap && !pool.is_empty() {
+        if self.config.include_compromises && selected.len() < cap && !pool.is_empty() {
             let within_compromise_budget = |entry: &FrontEntry| -> bool {
                 if let Some(ratio) = self.config.max_compromise_degradation_ratio
                     && best_obj > PARETO_EPS
@@ -1118,6 +1124,7 @@ mod tests {
     fn pareto_config_default_and_validation() {
         let cfg = ParetoConfig::default();
         assert!(cfg.enabled);
+        assert!(!cfg.include_compromises);
         assert_eq!(cfg.max_front_size, DEFAULT_PARETO_FRONT_SIZE);
         assert_eq!(cfg.max_front_size, 32);
         assert_eq!(cfg.max_curated_solutions, DEFAULT_PARETO_CURATED_SOLUTIONS);
@@ -1160,6 +1167,7 @@ mod tests {
             max_front_size: 2,
             max_curated_solutions: 1,
             emit_interval_ms: 0,
+            include_compromises: false,
             max_compromise_degradation_ratio: Some(0.0),
         };
         assert!(boundary.validate().is_ok());
@@ -1169,6 +1177,7 @@ mod tests {
             max_front_size: MAX_PARETO_FRONT_SIZE,
             max_curated_solutions: MAX_PARETO_CURATED_SOLUTIONS,
             emit_interval_ms: 1000,
+            include_compromises: true,
             max_compromise_degradation_ratio: None,
         };
         assert!(max_boundary.validate().is_ok());
@@ -1482,9 +1491,65 @@ mod tests {
     }
 
     #[test]
-    fn curated_selection_deduplicates_global_best_fuses_multi_axis_champions_and_sorts() {
+    fn curated_selection_excludes_compromises_by_default() {
         let plan = make_plan_with_active(&[true, true, true]);
         let mut front = ParetoFront::new(&plan, ParetoConfig::default());
+
+        front.insert_global_best(
+            &[0],
+            100.0,
+            &[0.0, 50.0, 50.0],
+            1,
+            IncumbentSource::HeuristicWorker(0),
+        );
+        front.try_insert_candidate(
+            &[1],
+            140.0,
+            &[80.0, 5.0, 5.0],
+            2,
+            IncumbentSource::HeuristicWorker(1),
+        );
+        front.try_insert_candidate(
+            &[2],
+            110.0,
+            &[30.0, 30.0, 30.0],
+            3,
+            IncumbentSource::HeuristicWorker(0),
+        );
+        front.try_insert_candidate(
+            &[3],
+            120.0,
+            &[55.0, 18.0, 18.0],
+            4,
+            IncumbentSource::ExternalExact,
+        );
+
+        let archive = front.build_curated_archive();
+        assert_eq!(archive.front_size, 4);
+        assert_eq!(archive.solutions.len(), 2);
+        assert_eq!(archive.solutions[0].role, ParetoRole::GlobalBest);
+        assert_eq!(
+            archive.solutions[1].role,
+            ParetoRole::AxisChampion { axes: vec![1, 2] }
+        );
+        assert!(
+            !archive
+                .solutions
+                .iter()
+                .any(|s| matches!(s.role, ParetoRole::Compromise))
+        );
+    }
+
+    #[test]
+    fn curated_selection_deduplicates_global_best_fuses_multi_axis_champions_and_sorts() {
+        let plan = make_plan_with_active(&[true, true, true]);
+        let mut front = ParetoFront::new(
+            &plan,
+            ParetoConfig {
+                include_compromises: true,
+                ..Default::default()
+            },
+        );
 
         // GlobalBest is already best on axis 0 (0.0), mid on axes 1 & 2.
         front.insert_global_best(
@@ -1549,7 +1614,13 @@ mod tests {
         // Only axes 0 and 1 vary; a compromise at 6% separation on axes 0 & 1 must pass
         // MIN_CURATED_NORM_DIST (0.05) because RMS divides by spread_axes_count (= 2), not 4.
         let plan = make_plan_with_active(&[true, true, true, true]);
-        let mut front = ParetoFront::new(&plan, ParetoConfig::default());
+        let mut front = ParetoFront::new(
+            &plan,
+            ParetoConfig {
+                include_compromises: true,
+                ..Default::default()
+            },
+        );
 
         front.insert_global_best(
             &[0],
@@ -1586,7 +1657,13 @@ mod tests {
     #[test]
     fn extreme_outlier_champion_is_admitted_and_does_not_distort_stage3_compromises() {
         let plan = make_plan_with_active(&[true, true]);
-        let mut front = ParetoFront::new(&plan, ParetoConfig::default());
+        let mut front = ParetoFront::new(
+            &plan,
+            ParetoConfig {
+                include_compromises: true,
+                ..Default::default()
+            },
+        );
 
         // GlobalBest: obj = 100, axes = [50, 50].
         front.insert_global_best(
@@ -1659,9 +1736,13 @@ mod tests {
     #[test]
     fn curated_selection_filters_near_duplicates_and_respects_outlier_guard_modes() {
         let plan = make_plan_with_active(&[true, true]);
+        let with_compromises = ParetoConfig {
+            include_compromises: true,
+            ..Default::default()
+        };
 
         // 1. Default outlier guard (ratio = Some(3.0), best_obj = 100 => limit = 400).
-        let mut front = ParetoFront::new(&plan, ParetoConfig::default());
+        let mut front = ParetoFront::new(&plan, with_compromises.clone());
         front.insert_global_best(&[0], 100.0, &[0.0, 100.0], 1, IncumbentSource::Unknown);
         // Axis 1 champion (obj = 900, allowed by Stage 2 despite > 400).
         front.try_insert_candidate(&[1], 900.0, &[100.0, 0.0], 2, IncumbentSource::Unknown);
@@ -1684,6 +1765,7 @@ mod tests {
         let mut front_no_guard = ParetoFront::new(
             &plan,
             ParetoConfig {
+                include_compromises: true,
                 max_compromise_degradation_ratio: None,
                 ..Default::default()
             },
@@ -1713,7 +1795,7 @@ mod tests {
 
         // 3. Guard automatically bypassed when `best_obj <= 0.0` (0.0 or negative objectives).
         for best_obj in [0.0, -50.0] {
-            let mut front_non_pos = ParetoFront::new(&plan, ParetoConfig::default());
+            let mut front_non_pos = ParetoFront::new(&plan, with_compromises.clone());
             front_non_pos.insert_global_best(
                 &[0],
                 best_obj,
@@ -1754,6 +1836,7 @@ mod tests {
             ParetoConfig {
                 max_front_size: 32,
                 max_curated_solutions: 8,
+                include_compromises: true,
                 ..Default::default()
             },
         );

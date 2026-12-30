@@ -22,10 +22,14 @@ pub fn format_pareto_card_title(curated_len: usize) -> String {
     format!("Solutions retenues ({curated_len})")
 }
 
-/// Format the optional right-aligned front-size caption when the solver's internal
-/// non-dominated front holds more solutions than the curated list.
-pub fn format_pareto_front_caption(curated_len: usize, front_size: usize) -> Option<String> {
-    if front_size > curated_len {
+/// Format the optional right-aligned front-size caption when intermediate compromises are
+/// displayed and the solver's internal non-dominated front holds more solutions than the curated list.
+pub fn format_pareto_front_caption(
+    curated_len: usize,
+    front_size: usize,
+    has_compromises: bool,
+) -> Option<String> {
+    if has_compromises && front_size > curated_len {
         Some(format!("{front_size} non-dominées"))
     } else {
         None
@@ -231,8 +235,13 @@ impl ParetoCandidatesCard {
         self.syncing.set(true);
 
         let len = store.len();
+        let has_compromises = store
+            .as_slice()
+            .iter()
+            .any(|cand| matches!(cand.role, ParetoRole::Compromise));
         self.title_label.set_label(&format_pareto_card_title(len));
-        if let Some(caption) = format_pareto_front_caption(len, store.front_size()) {
+        if let Some(caption) = format_pareto_front_caption(len, store.front_size(), has_compromises)
+        {
             self.front_caption_label.set_label(&caption);
             self.front_caption_label.set_visible(true);
         } else {
@@ -388,10 +397,11 @@ mod tests {
         assert_eq!(format_pareto_card_title(0), "Solutions retenues (0)");
         assert_eq!(format_pareto_card_title(5), "Solutions retenues (5)");
 
-        assert_eq!(format_pareto_front_caption(4, 4), None);
-        assert_eq!(format_pareto_front_caption(4, 3), None);
+        assert_eq!(format_pareto_front_caption(4, 4, true), None);
+        assert_eq!(format_pareto_front_caption(4, 3, true), None);
+        assert_eq!(format_pareto_front_caption(4, 19, false), None);
         assert_eq!(
-            format_pareto_front_caption(8, 19),
+            format_pareto_front_caption(8, 19, true),
             Some("19 non-dominées".to_string())
         );
 
