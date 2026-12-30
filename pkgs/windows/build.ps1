@@ -385,9 +385,8 @@ Show-Tool -Label 'pkgconf' `
 # the gvsbuild one above. A Python that exists to be linked against is not
 # necessarily one a teacher can install packages into, which is why pip is
 # reported rather than assumed. The port ships pip as a bundled wheel rather than
-# installed, so the pip line reads "printed nothing" until
-# `python -m ensurepip --upgrade` has been run once. Whether the shipped bundle
-# does that, and when, is still undecided.
+# installed, so the pip line reads "printed nothing" here; the staging step below
+# unpacks that bundled wheel directly into Lib\site-packages.
 $VcpkgPython = Join-Path $Prefix 'tools\python3\python.exe'
 Show-Tool -Label 'python' -Path $VcpkgPython -Arguments @('--version')
 Show-Tool -Label 'python pip' -Path $VcpkgPython -Arguments @('-m', 'pip', '--version')

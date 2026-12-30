@@ -85,8 +85,7 @@ fn check_laws<T: ContentOrd + std::fmt::Debug>(shape: &str, universe: &[T]) {
 
 /// A tiny deterministic generator: a linear congruential step over a `u64`
 /// seed, whose bits drive every choice below. Same pattern as
-/// `cascade_on_derived_order.rs` — no new dependency, so no `Cargo.lock` or
-/// `cargoHash` churn.
+/// `cascade_on_derived_order.rs` — no new dependency, so no `Cargo.lock` churn.
 struct Walk(u64);
 
 impl Walk {

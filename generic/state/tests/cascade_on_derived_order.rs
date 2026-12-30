@@ -296,7 +296,7 @@ fn a_growing_fix_through_a_derived_order_panics() {
 
 /// A tiny deterministic op-walk: a linear congruential step over a `u64`
 /// seed selects the op kind and the ids from its bits. No new dependency,
-/// so no `Cargo.lock`/`cargoHash` churn.
+/// so no `Cargo.lock` churn.
 struct Walk(u64);
 
 impl Walk {

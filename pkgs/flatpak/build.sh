@@ -46,7 +46,7 @@ fi
 
 # appstreamcli is called by flatpak-builder itself, at the end of the build, to
 # compose the catalogue data software centres read. It also validates
-# flatpak/fr.collomatique.Collomatique.metainfo.xml on the way.
+# pkgs/flatpak/fr.collomatique.Collomatique.metainfo.xml on the way.
 if ! command -v flatpak >/dev/null 2>&1; then
     echo "error: flatpak itself is not in PATH; it is needed to make the bundle." >&2
     exit 1

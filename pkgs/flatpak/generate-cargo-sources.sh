@@ -1,16 +1,16 @@
 #!/bin/sh
-# Regenerate pkgs/flatpak/cargo-sources.json from Cargo.lock.
+# Generate pkgs/flatpak/cargo-sources.json from Cargo.lock.
 #
 # The flatpak build sandbox has no network, so every crate cargo will need must
-# be declared in the manifest beforehand. cargo-sources.json is that list, and
-# it has to be regenerated every time Cargo.lock changes.
+# be declared in the manifest beforehand. cargo-sources.json is that list; it
+# is gitignored and generated on the fly by pkgs/flatpak/build.sh and CI.
 #
 # flatpak-cargo-generator.py next to this script is a verbatim copy of
 # cargo/flatpak-cargo-generator.py from the flatpak/flatpak-builder-tools
 # repository, at commit f03a673abe6ce189cea1c2857e2b44af2dd79d1f. It needs
-# python3 (3.9 or later) with the aiohttp and tomlkit modules, and it reads the
-# checksum of every crate from crates.io, so this script — unlike the flatpak
-# build itself — does need network access.
+# python3 (3.9 or later) with the aiohttp and tomlkit modules. For crates.io
+# packages (the only source kind allowed in Cargo.lock), it reads every
+# checksum directly from Cargo.lock without accessing the network.
 #
 # If the python3 in PATH does not have those two modules, the script fetches
 # one that does with nix-shell and re-runs itself inside it. Just run it.
