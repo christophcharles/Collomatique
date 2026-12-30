@@ -2468,15 +2468,18 @@ mod tests {
     use std::path::PathBuf;
 
     use collomatique_constraints_colloscopes::{
-        ConfiguredObjectiveTag, ObjectiveTag, available_cpus,
+        ColloscopeParetoAxis, ConfiguredObjectiveTag, ObjectiveTag, available_cpus,
     };
     use collomatique_ir_solver::{BaseVarVisualState, IncumbentSource, SolverPhase};
     use collomatique_storage::deserialize_data;
 
+    use crate::editor::ir_solver::candidates::axis_scores_from_breakdown;
     use crate::editor::ir_solver::convergence_chart::{
         ConvergenceSeries, compute_viewport, format_chart_tooltip,
     };
     use crate::editor::ir_solver::minimap::{MinimapCellKind, MinimapCellState};
+    use crate::editor::ir_solver::pareto_list::format_candidate_row_summary;
+    use crate::editor::ir_solver::score_breakdown::TAG_DISPLAY_ORDER;
     use crate::editor::ir_solver::worker_views::ExactUiLabels;
     use crate::editor::ir_solver::{IrSolveStopMode, ThreadAllocation};
 
@@ -4376,5 +4379,521 @@ mod tests {
             "Compromis · 32\u{202f}800,0 (\u{2212}120,0) · Heuristique 1"
         );
         assert!(!lower_hdr.contains("+-"));
+    }
+
+    fn assert_valid_prepared_pareto_archive(
+        candidates: &[PreparedCandidate],
+        front_size: usize,
+        active_axes: &[bool],
+    ) {
+        assert!(
+            !candidates.is_empty(),
+            "prepared Pareto archive must be non-empty"
+        );
+        assert!(
+            candidates.len() <= front_size,
+            "curated candidates len ({}) must be <= front_size ({front_size})",
+            candidates.len()
+        );
+        assert_eq!(
+            active_axes.len(),
+            ColloscopeParetoAxis::COUNT,
+            "active_axes length must equal ColloscopeParetoAxis::COUNT"
+        );
+        let active_count = active_axes.iter().filter(|&&a| a).count();
+        assert!(
+            active_count >= 2,
+            "expected at least 2 active Pareto axes, got {active_axes:?}"
+        );
+        assert_eq!(
+            candidates[0].role,
+            ParetoRole::GlobalBest,
+            "slot 0 must have role ParetoRole::GlobalBest"
+        );
+
+        let global_obj = candidates[0].solution.objective;
+        for (idx, cand) in candidates.iter().enumerate() {
+            assert!(
+                global_obj <= cand.solution.objective + 1e-6,
+                "slot 0 objective ({global_obj}) must be <= candidate {idx} objective ({})",
+                cand.solution.objective
+            );
+            assert!(
+                !cand.label.is_empty(),
+                "candidate {idx} must have a non-empty label"
+            );
+            assert!(
+                cand.solution.objective.is_finite(),
+                "candidate {idx} objective must be finite, got {}",
+                cand.solution.objective
+            );
+            assert!(
+                (cand.breakdown.total - cand.solution.objective).abs() < 1e-6,
+                "candidate {idx} breakdown.total ({}) != objective ({})",
+                cand.breakdown.total,
+                cand.solution.objective
+            );
+            assert!(
+                (cand.breakdown.items_sum() - cand.breakdown.total).abs() < 1e-6,
+                "candidate {idx} breakdown.items_sum() ({}) != breakdown.total ({})",
+                cand.breakdown.items_sum(),
+                cand.breakdown.total
+            );
+            assert_eq!(
+                cand.axis_scores.len(),
+                ColloscopeParetoAxis::COUNT,
+                "candidate {idx} must have {} axis_scores",
+                ColloscopeParetoAxis::COUNT
+            );
+            assert!(
+                cand.axis_scores.iter().all(|v| v.is_finite()),
+                "candidate {idx} axis_scores must all be finite: {:?}",
+                cand.axis_scores
+            );
+            let expected_axes = axis_scores_from_breakdown(&cand.breakdown);
+            for (axis_idx, (&got, &expected)) in cand
+                .axis_scores
+                .iter()
+                .zip(expected_axes.iter())
+                .enumerate()
+            {
+                assert!(
+                    (got - expected).abs() < 1e-5,
+                    "candidate {idx} axis {axis_idx} score ({got}) != breakdown sum ({expected})"
+                );
+            }
+        }
+
+        const EPS: f64 = 1e-6;
+        for i in 0..candidates.len() {
+            for j in 0..candidates.len() {
+                if i == j {
+                    continue;
+                }
+                let mut all_le = true;
+                let mut any_lt = false;
+                for (a, &is_active) in active_axes.iter().enumerate() {
+                    if !is_active {
+                        continue;
+                    }
+                    let ci = candidates[i].axis_scores[a];
+                    let cj = candidates[j].axis_scores[a];
+                    if ci > cj + EPS {
+                        all_le = false;
+                        break;
+                    }
+                    if ci < cj - EPS {
+                        any_lt = true;
+                    }
+                }
+                assert!(
+                    !(all_le && any_lt),
+                    "candidate {i} ({:?}) strictly dominates candidate {j} ({:?}) on active axes {active_axes:?}",
+                    candidates[i].axis_scores,
+                    candidates[j].axis_scores
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_worker_continuous_streams_pareto_archive_and_preserves_selection() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let options = IrSolveOptions {
+            thread_allocation: ThreadAllocation::Manual {
+                heuristic_threads: 2,
+                highs_threads: 1,
+            },
+            stop_mode: IrSolveStopMode::Continuous,
+            time_limit_secs: Some(2),
+            fixed_seed: Some(42),
+        };
+        let cancel = CancelToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
+
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
+        let handle = std::thread::spawn(move || {
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
+        });
+
+        let mut saw_ready = false;
+        let mut saw_incumbent = false;
+        let mut pareto_msg_count = 0usize;
+        let mut saw_final_pareto = false;
+        let mut store = CandidateStore::new();
+        let mut latest_stats = SolverStats::default();
+        let mut final_prepared: Option<(Vec<PreparedCandidate>, usize, Vec<bool>)> = None;
+        let mut finished_outcome: Option<SolveOutcome> = None;
+
+        while let Some(msg) = rx.blocking_recv() {
+            assert!(
+                finished_outcome.is_none(),
+                "WorkerMsg::Finished must be strictly the last message, got {msg:?}"
+            );
+            match msg {
+                WorkerMsg::Ready { layout, ir_stats } => {
+                    assert!(!saw_ready, "Ready must be emitted once");
+                    assert!(!layout.is_empty());
+                    assert!(ir_stats.num_base_vars > 0);
+                    saw_ready = true;
+                }
+                WorkerMsg::Snapshot(snap) => {
+                    assert!(saw_ready, "Snapshot must follow Ready");
+                    latest_stats = snap.stats;
+                }
+                WorkerMsg::Incumbent {
+                    solution,
+                    colloscope,
+                    breakdown,
+                    origin,
+                    found_at_ms,
+                } => {
+                    assert!(saw_ready, "Incumbent must follow Ready");
+                    saw_incumbent = true;
+                    latest_stats = solution.stats.clone();
+                    let prev_alt_id = if store.is_inspecting_alternative() {
+                        store.selected().and_then(|c| c.pareto_id)
+                    } else {
+                        None
+                    };
+                    store.upsert_global_best(
+                        *solution,
+                        *colloscope,
+                        *breakdown,
+                        found_at_ms,
+                        origin,
+                    );
+                    if let Some(alt_id) = prev_alt_id {
+                        assert!(
+                            store.is_inspecting_alternative(),
+                            "Incumbent must not yank selection away from inspected alternative"
+                        );
+                        assert_eq!(store.selected().and_then(|c| c.pareto_id), Some(alt_id));
+                    }
+                    assert_eq!(
+                        compute_best_objective(&store, &latest_stats),
+                        store.global_best().map(CandidateSolution::objective)
+                    );
+                }
+                WorkerMsg::ParetoArchive {
+                    candidates,
+                    front_size,
+                    active_axes,
+                } => {
+                    assert!(saw_ready, "ParetoArchive must follow Ready");
+                    assert_valid_prepared_pareto_archive(&candidates, front_size, &active_axes);
+                    pareto_msg_count += 1;
+
+                    let prev_alt_id = if store.is_inspecting_alternative() {
+                        store.selected().and_then(|c| c.pareto_id)
+                    } else {
+                        None
+                    };
+                    let still_present = prev_alt_id
+                        .is_some_and(|pid| candidates.iter().any(|c| c.pareto_id == pid));
+
+                    store.replace_from_pareto(candidates, front_size, active_axes);
+
+                    if still_present {
+                        assert_eq!(
+                            store.selected().and_then(|c| c.pareto_id),
+                            prev_alt_id,
+                            "live ParetoArchive update must preserve selected pareto_id"
+                        );
+                    } else if !store.is_inspecting_alternative() && store.len() > 1 {
+                        assert!(store.select(1));
+                        assert!(store.is_inspecting_alternative());
+                    }
+                    assert_eq!(
+                        compute_best_objective(&store, &latest_stats),
+                        store.global_best().map(CandidateSolution::objective)
+                    );
+                }
+                WorkerMsg::ExactStatus(_) | WorkerMsg::ExactLogBatch(_) => {}
+                WorkerMsg::Finished {
+                    outcome,
+                    final_pareto,
+                    ..
+                } => {
+                    assert!(saw_ready, "Finished must follow Ready");
+                    latest_stats = outcome.stats.clone();
+                    if let Some((candidates, front_size, active_axes)) = final_pareto {
+                        assert_valid_prepared_pareto_archive(&candidates, front_size, &active_axes);
+                        saw_final_pareto = true;
+                        final_prepared =
+                            Some((candidates.clone(), front_size, active_axes.clone()));
+
+                        let prev_alt_id = if store.is_inspecting_alternative() {
+                            store.selected().and_then(|c| c.pareto_id)
+                        } else {
+                            None
+                        };
+                        let still_present = prev_alt_id
+                            .is_some_and(|pid| candidates.iter().any(|c| c.pareto_id == pid));
+
+                        store.replace_from_pareto(candidates, front_size, active_axes);
+
+                        if still_present {
+                            assert_eq!(
+                                store.selected().and_then(|c| c.pareto_id),
+                                prev_alt_id,
+                                "Finished final_pareto update must preserve selected pareto_id"
+                            );
+                        }
+                    }
+                    finished_outcome = Some(*outcome);
+                }
+                WorkerMsg::Failed(err) => {
+                    panic!("unexpected continuous hybrid worker failure on hogwarts: {err}");
+                }
+            }
+        }
+
+        handle.join().expect("worker thread should exit cleanly");
+
+        assert!(saw_ready, "expected Ready message");
+        assert!(saw_incumbent, "expected at least one Incumbent on hogwarts");
+        assert!(
+            pareto_msg_count > 0 || saw_final_pareto,
+            "expected at least one streamed ParetoArchive or Finished.final_pareto"
+        );
+
+        let outcome = finished_outcome.expect("expected Finished message");
+        let best_sol = outcome
+            .best_solution
+            .as_ref()
+            .expect("expected best_solution in outcome");
+        let store_global = store
+            .global_best()
+            .expect("CandidateStore must contain global_best");
+        assert!(
+            (store_global.objective() - best_sol.objective).abs() < 1e-6,
+            "store.global_best() objective ({}) != outcome.best_solution ({})",
+            store_global.objective(),
+            best_sol.objective
+        );
+        assert_eq!(store_global.base_values(), best_sol.base_values.as_slice());
+        assert_eq!(store_global.role, ParetoRole::GlobalBest);
+        assert_eq!(
+            compute_best_objective(&store, &outcome.stats),
+            Some(store_global.objective()),
+            "best_objective KPI must stay anchored on Slot 0"
+        );
+
+        // Deterministic verification of reordered-alternative selection preservation,
+        // Slot 0 KPI anchoring, and per-tag ScoreBreakdownDelta + format_score_delta coherence.
+        let (final_candidates, final_front_size, final_active_axes) = final_prepared
+            .expect("continuous hybrid run on hogwarts must deliver Finished.final_pareto");
+        let sim_candidates = if final_candidates.len() > 1 {
+            final_candidates.clone()
+        } else {
+            // Defensive fallback if an overloaded CI host found only 1 non-dominated solution
+            // within the 2 s budget: synthesize a distinct alternative from Slot 0 so the
+            // selection-preservation and ScoreBreakdownDelta assertions always execute.
+            let mut alt = final_candidates[0].clone();
+            alt.pareto_id = alt.pareto_id.saturating_add(500);
+            alt.role = ParetoRole::Compromise;
+            alt.label = "Compromis synthétique".to_string();
+            if let Some(first_item) = alt.breakdown.items.first_mut() {
+                first_item.score += 120.0;
+                alt.breakdown.total += 120.0;
+                alt.solution.objective += 120.0;
+                alt.axis_scores = axis_scores_from_breakdown(&alt.breakdown);
+            }
+            vec![final_candidates[0].clone(), alt]
+        };
+
+        let mut sim_store = CandidateStore::new();
+        sim_store.replace_from_pareto(
+            sim_candidates.clone(),
+            final_front_size.max(sim_candidates.len()),
+            final_active_axes.clone(),
+        );
+
+        assert!(sim_store.len() > 1);
+        assert!(sim_store.select(1));
+        assert!(sim_store.is_inspecting_alternative());
+        let selected_pid = sim_store
+            .selected()
+            .and_then(|c| c.pareto_id)
+            .expect("selected alternative must have pareto_id");
+        let slot0_obj = sim_store.global_best().unwrap().objective();
+        assert_eq!(
+            compute_best_objective(&sim_store, &outcome.stats),
+            Some(slot0_obj),
+            "KPI must remain anchored on Slot 0 while inspecting alternative"
+        );
+
+        // Reorder alternatives (1..) so the inspected candidate shifts index while
+        // keeping its pareto_id.
+        let mut reordered = sim_candidates.clone();
+        if reordered.len() > 2 {
+            reordered[1..].reverse();
+        } else {
+            let mut extra = reordered[1].clone();
+            extra.pareto_id = reordered.iter().map(|c| c.pareto_id).max().unwrap_or(0) + 1_000;
+            reordered.insert(1, extra);
+        }
+        let new_expected_pos = reordered
+            .iter()
+            .position(|c| c.pareto_id == selected_pid)
+            .expect("selected pareto_id must still exist in reordered list");
+        assert!(new_expected_pos > 1);
+
+        let changed = sim_store.replace_from_pareto(
+            reordered.clone(),
+            final_front_size.max(reordered.len()),
+            final_active_axes.clone(),
+        );
+        assert!(
+            !changed,
+            "preserving exact pareto_id across reordered alternatives must report unchanged selection"
+        );
+        assert_eq!(sim_store.selected_index(), new_expected_pos);
+        assert_eq!(
+            sim_store.selected().and_then(|c| c.pareto_id),
+            Some(selected_pid)
+        );
+        assert!(sim_store.is_inspecting_alternative());
+        assert_eq!(
+            compute_best_objective(&sim_store, &outcome.stats),
+            Some(slot0_obj),
+            "KPI must remain anchored on Slot 0 after reordered Pareto update"
+        );
+
+        // Verify ScoreBreakdownDelta + format_score_delta + header/row formatters across
+        // every alternative against Slot 0.
+        let global = sim_store.global_best().unwrap();
+        for alt in &sim_store.as_slice()[1..] {
+            let mut delta_sum = 0.0_f64;
+            for tag in TAG_DISPLAY_ORDER {
+                let delta = alt.breakdown.delta_for_tag(tag, &global.breakdown);
+                delta_sum += delta.delta;
+                match (delta.direction, format_score_delta(delta)) {
+                    (DeltaDirection::Equal, None) => {}
+                    (DeltaDirection::Better, Some(text)) => {
+                        assert!(
+                            text.starts_with('\u{2212}'),
+                            "Better delta must start with Unicode minus: {text}"
+                        );
+                        assert!(
+                            !text.contains("+-"),
+                            "formatted delta must never contain '+-': {text}"
+                        );
+                    }
+                    (DeltaDirection::Worse, Some(text)) => {
+                        assert!(
+                            text.starts_with('+'),
+                            "Worse delta must start with '+': {text}"
+                        );
+                        assert!(
+                            !text.contains("+-"),
+                            "formatted delta must never contain '+-': {text}"
+                        );
+                    }
+                    (dir, formatted) => {
+                        panic!(
+                            "inconsistent ScoreBreakdownDelta ({dir:?}, {formatted:?}) for {tag:?}"
+                        );
+                    }
+                }
+            }
+            let expected_total_delta = alt.breakdown.total - global.breakdown.total;
+            assert!(
+                (delta_sum - expected_total_delta).abs() < 1e-5,
+                "per-tag delta sum ({delta_sum}) != total delta ({expected_total_delta})"
+            );
+
+            let header = format_candidate_header(Some(alt), Some(global), &DialogPhase::Running);
+            assert!(
+                !header.contains("+-"),
+                "candidate header must never contain '+-': {header}"
+            );
+            let row = format_candidate_row_summary(alt, global, sim_store.active_axes(), false);
+            if let Some(ref d) = row.delta_text {
+                assert!(
+                    !d.contains("+-"),
+                    "row delta_text must never contain '+-': {d}"
+                );
+            }
+            assert!(
+                !row.subtitle.contains("+-"),
+                "row subtitle must never contain '+-': {}",
+                row.subtitle
+            );
+        }
+    }
+
+    #[test]
+    fn run_worker_first_solution_emits_zero_pareto_archive() {
+        let inner = load_hogwarts();
+        let config = SolveConfig::default().sanitize(&inner.params);
+        let options = IrSolveOptions::simple_search();
+        let cancel = CancelToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerMsg>(WORKER_CHANNEL_CAPACITY);
+
+        let params = inner.params.clone();
+        let colloscope = inner.colloscope.clone();
+        let handle = std::thread::spawn(move || {
+            run_worker(config, options, params, colloscope, 1, cancel, tx);
+        });
+
+        let mut saw_ready = false;
+        let mut pareto_msg_count = 0usize;
+        let mut finished_outcome: Option<SolveOutcome> = None;
+
+        while let Some(msg) = rx.blocking_recv() {
+            assert!(
+                finished_outcome.is_none(),
+                "WorkerMsg::Finished must be strictly the last message, got {msg:?}"
+            );
+            match msg {
+                WorkerMsg::Ready { layout, ir_stats } => {
+                    assert!(!saw_ready, "Ready must be emitted once");
+                    assert!(!layout.is_empty());
+                    assert!(ir_stats.num_base_vars > 0);
+                    saw_ready = true;
+                }
+                WorkerMsg::Snapshot(_)
+                | WorkerMsg::Incumbent { .. }
+                | WorkerMsg::ExactStatus(_)
+                | WorkerMsg::ExactLogBatch(_) => {}
+                WorkerMsg::ParetoArchive { .. } => {
+                    pareto_msg_count += 1;
+                }
+                WorkerMsg::Finished {
+                    outcome,
+                    final_pareto,
+                    ..
+                } => {
+                    assert!(saw_ready, "Finished must follow Ready");
+                    assert!(
+                        final_pareto.is_none(),
+                        "FirstSolution Finished must leave final_pareto = None"
+                    );
+                    finished_outcome = Some(*outcome);
+                }
+                WorkerMsg::Failed(err) => {
+                    panic!("unexpected simple_search worker failure on hogwarts: {err}");
+                }
+            }
+        }
+
+        handle.join().expect("worker thread should exit cleanly");
+
+        assert!(saw_ready, "expected Ready message");
+        assert_eq!(
+            pareto_msg_count, 0,
+            "FirstSolution must emit 0 WorkerMsg::ParetoArchive messages"
+        );
+        let outcome = finished_outcome.expect("expected Finished message");
+        assert_eq!(outcome.status, SolveStatus::FirstSolutionFound);
+        assert!(outcome.best_solution.is_some());
+        assert!(
+            outcome.pareto_archive.is_empty(),
+            "FirstSolution outcome.pareto_archive must be empty"
+        );
     }
 }
