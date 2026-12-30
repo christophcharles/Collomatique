@@ -14,10 +14,9 @@ the colloscope a solve produced -- the second file is the first plus its
 `Colloscope` block, and nothing else. So the two blames below are the same model
 asked about two colloscopes, which is what makes them worth comparing.
 
-A blame runs a real engine: the constraints are written against helper variables
-a colloscope does not carry, and filling those in takes a solver. The child
-running this script *is* collomatique, so the engine is the rung the runner
-injected -- the ordinary case, and the one the application itself is on.
+A blame runs in memory against the model's compiled constraint IR, with no
+external solver subprocess. Running inside `collomatique --python-file` still
+checks the full embedded Python path on the real Hogwarts documents.
 """
 
 import os

@@ -1,20 +1,10 @@
 """The one script the end-to-end solve tests run.
 
 It is started as `collomatique --python-file <this>`, once per test, in a child
-process of its own. A script run that way has no argv and no `__file__`, so the
-test chooses what it should do through the `E2E_MODE` environment variable, and
-hands over an engine path -- where the test is about one -- through `E2E_ENGINE`.
+process of its own. The test selects the scenario through `E2E_MODE`.
 
-Everything this asserts, it asserts itself: the rust side reads only the exit
-status, which is zero exactly when every assertion below held. So an assertion
-message here is what a failing test will show, and they are written to be read.
-
-The document is built from nothing rather than loaded from a fixture file, so
-the problem stays small enough to solve in a moment: one period of two weeks,
-one subject interrogated every week, one teacher, four students placed in two
-groups, and two slots. Two groups needing one colle a week each, and two slots a
-week to hold them, leaves exactly one shape of answer -- which is what lets the
-`full` mode check the cells it installs.
+Everything this asserts, it asserts itself: the Rust side reads only the exit
+status, which is zero exactly when every assertion below held.
 """
 
 import datetime
@@ -23,26 +13,21 @@ import sys
 
 import collomatique as clm
 
-# The tests read this script's output through a pipe, and a pipe is what makes
-# python buffer a whole block at a time. An assertion below ends the run before
-# such a block is ever flushed, so the lines that would say what happened just
-# before it would be the ones lost.
 sys.stdout.reconfigure(line_buffering=True)
 
-# The four the api can hand back. A stopped run is `NO_SOLUTION` when it found
-# nothing, so this really is the whole vocabulary and not a subset of it.
 EVERY_STATUS = frozenset(
     {
         clm.SolveStatus.OPTIMAL,
         clm.SolveStatus.FEASIBLE,
+        clm.SolveStatus.INFEASIBLE,
         clm.SolveStatus.NO_SOLUTION,
         clm.SolveStatus.ERROR,
     }
 )
 
 
-def tiny_document():
-    """A document holding one small, feasible colloscope problem."""
+def tiny_document(*, slot_hours=(8, 10)):
+    """A document holding one small colloscope problem (2 slots feasible, 1 infeasible)."""
 
     doc = clm.new_document()
 
@@ -54,6 +39,7 @@ def tiny_document():
                 "Maths",
                 interrogation=clm.InterrogationData(
                     students_per_group=(2, 2),
+                    groups_per_interrogation=(1, 1),
                     duration=60,
                     periodicity=clm.EveryNWeeks(1),
                 ),
@@ -69,15 +55,11 @@ def tiny_document():
             for i in range(4)
         ]
 
-        for hour in (8, 10):
+        for hour in slot_hours:
             doc.slots.add(
                 clm.SlotData(maths, teacher, clm.Weekday.MONDAY, datetime.time(hour, 0))
             )
 
-        # Placements are written directly in the colloscope and kept pinned by
-        # `ColloscopeSolveConfig()`, so the solver has only the colles to place
-        # and not the groups as well: fewer variables, and a colloscope this
-        # script can predict.
         group_list = doc.group_lists.add(
             clm.GroupListData(
                 "Groupes",
@@ -110,53 +92,49 @@ def built_model(doc, on_log=None):
     return doc.build_colloscope_model(clm.ColloscopeSolveConfig(), on_log=on_log)
 
 
-def engine_from_environment():
-    """The `engine=` the test wants passed, or `None` for « say nothing ».
-
-    An unset variable and an empty one mean the same thing here, which is what
-    lets one mode serve both the test that passes an engine and the tests that
-    leave the choice to the rungs below.
-    """
-
-    return os.environ.get("E2E_ENGINE") or None
-
-
 def full():
-    """The whole road: warnings, log, solve, install, and a stop."""
+    """The whole road: warnings, search preset, hybrid optimization with logs, install, and stop."""
 
-    preset = clm.ConductorStrategy.search()
-
-    # Printed rather than asserted on: the preset's warnings are pinned by the
-    # python module's own tests, and what matters here is that asking for them
-    # from a real command line works at all.
-    for warning in preset.warnings():
-        print(f"warning: {warning}")
+    preset = clm.SolverOptions.search()
+    assert preset.warnings() == ()
 
     doc = tiny_document()
 
-    lines = []
-    model = built_model(doc, on_log=lines.append)
-    assert lines, "the build says something on the way"
+    build_lines = []
+    model = built_model(doc, on_log=build_lines.append)
+    assert build_lines, "the build says something on the way"
     print(f"model: {model!r}")
 
-    # No `engine=`: the child running this script *is* collomatique, so the
-    # engine is the rung the runner injected.
-    run = model.solve(preset, on_log=lines.append)
+    # 1. `SolverOptions.search()` runs in-process (ignoring COLLOMATIQUE_ENGINE).
+    run = model.solve(preset)
     outcome = run.wait()
-    print(f"outcome: {outcome!r}")
+    print(f"search outcome: {outcome!r}")
 
     assert outcome.status in (clm.SolveStatus.OPTIMAL, clm.SolveStatus.FEASIBLE), (
         f"a feasible problem is solved, not {outcome.status!r}"
     )
     assert outcome.colloscope is not None, "a solved problem hands back a colloscope"
-
-    # Waiting twice answers the very same object.
     assert run.wait() is outcome
 
-    doc.colloscope.install(outcome.colloscope)
+    # 2. Hybrid optimization with `SolverOptions(time_limit=2)` streams progress & HiGHS logs.
+    progress_events = []
+    solver_logs = []
+    opt_run = model.solve(
+        clm.SolverOptions(time_limit=2),
+        on_progress=progress_events.append,
+        on_log=solver_logs.append,
+    )
+    opt_outcome = opt_run.wait()
+    print(
+        f"optimize outcome: {opt_outcome!r}, "
+        f"{len(progress_events)} progress event(s), {len(solver_logs)} log line(s)"
+    )
+    assert opt_outcome.status in (clm.SolveStatus.OPTIMAL, clm.SolveStatus.FEASIBLE)
+    assert opt_outcome.colloscope is not None
+    assert progress_events, "expected at least one progress event"
 
-    # Two groups, one colle each a week, two slots to hold them: every week has
-    # both groups interrogated once, one per slot.
+    doc.colloscope.install(opt_outcome.colloscope)
+
     for week in doc.weeks:
         placed = [doc.colloscope.interrogation(slot, week) for slot in doc.slots]
         assert all(cell is not None for cell in placed), (
@@ -166,14 +144,7 @@ def full():
             f"week {week.index} does not interrogate each group once: {placed}"
         )
 
-    # -------------------------------------------------------------- and a stop
-
-    # `stop()` is called straight after the start rather than from the first
-    # progress event: a problem this small may well finish before it reports
-    # anything at all, and a stop that never happens would test nothing. What
-    # the two race over is which of them the engine hears first, so the only
-    # thing asserted is that the run answers -- with any of the four -- and does
-    # not wedge.
+    # 3. Cooperative `stop()` is safe and idempotent.
     events = []
     stopped_run = model.solve(preset, on_progress=events.append)
     stopped_run.stop()
@@ -182,94 +153,29 @@ def full():
 
     assert stopped_outcome.status in EVERY_STATUS
     assert repr(stopped_run) == "<SolveRun: finished>"
-
-    # Stopping a finished run does nothing, and says so by not raising.
     stopped_run.stop()
 
 
-def engine_rung():
-    """A solve, on whichever engine the rungs settle on.
+def infeasible():
+    """An infeasible problem is proven `SolveStatus.INFEASIBLE` with no colloscope."""
 
-    The engine is never named in the assertions: a solve that produced a
-    colloscope is the proof that one was found and that it ran. Which rung
-    answered is the test's business, and it arranges that from outside.
-    """
-
-    doc = tiny_document()
+    doc = tiny_document(slot_hours=(8,))
     model = built_model(doc)
 
-    run = model.solve(clm.ConductorStrategy.search(), engine=engine_from_environment())
-    outcome = run.wait()
-    print(f"outcome: {outcome!r}")
+    outcome = model.solve(
+        clm.SolverOptions(heuristic_threads=0, highs_threads=1, time_limit=5)
+    ).wait()
+    print(f"infeasible outcome: {outcome!r}")
 
-    assert outcome.status in (clm.SolveStatus.OPTIMAL, clm.SolveStatus.FEASIBLE), (
-        f"a feasible problem is solved, not {outcome.status!r}"
+    assert outcome.status == clm.SolveStatus.INFEASIBLE, (
+        f"expected INFEASIBLE, got {outcome.status!r}"
     )
-    assert outcome.colloscope is not None, "a solved problem hands back a colloscope"
-
-
-def no_engine():
-    """Nothing names an engine, and the refusal says where to name one."""
-
-    assert issubclass(clm.NoEngine, clm.SolveError)
-    assert issubclass(clm.SolveError, clm.Error)
-
-    doc = tiny_document()
-    model = built_model(doc)
-
-    try:
-        model.solve(clm.ConductorStrategy.search())
-    except clm.NoEngine as e:
-        # Kept in a name of this scope's own: `e` is unbound at the end of the
-        # clause, and the assertions below outlive it.
-        error = e
-    else:
-        raise AssertionError("a solve with no engine anywhere must refuse")
-
-    assert isinstance(error, clm.SolveError)
-
-    message = str(error)
-    print(f"refusal: {message}")
-
-    # The two doors a script can use are both named, because a message that
-    # only says « no engine » leaves the reader nowhere to go.
-    assert "engine=" in message, message
-    assert "COLLOMATIQUE_ENGINE" in message, message
-
-
-def dead_engine():
-    """An engine that names a path with nothing at it.
-
-    The failure has two possible doors -- the spawn itself, or the wait that
-    finds the engine gone -- and which one it comes out of is the process
-    machinery's business, not the api's. Either is a `SolveError`, and neither
-    is a `NoEngine`: something *was* named.
-    """
-
-    doc = tiny_document()
-    model = built_model(doc)
-
-    try:
-        run = model.solve(clm.ConductorStrategy.search())
-    except clm.SolveError as e:
-        error = e
-    else:
-        try:
-            run.wait()
-        except clm.SolveError as e:
-            error = e
-        else:
-            raise AssertionError("an engine that does not exist cannot solve")
-
-    print(f"failure: {error}")
-    assert not isinstance(error, clm.NoEngine), "an engine was named; it was dead"
+    assert outcome.colloscope is None
 
 
 MODES = {
     "full": full,
-    "engine_rung": engine_rung,
-    "no_engine": no_engine,
-    "dead_engine": dead_engine,
+    "infeasible": infeasible,
 }
 
 mode = os.environ["E2E_MODE"]

@@ -4,19 +4,21 @@
 //! All tests are feasibility-only (or exact `solution_from_data` evaluations on
 //! tiny synthetic documents) so the suite stays fast and deterministic.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_constraints_colloscopes::convert::build_complete_config;
 use collomatique_constraints_colloscopes::ids::{GlobalWeek, GroupNum};
 use collomatique_constraints_colloscopes::{
-    ColloscopeModel, ConfiguredExtra, ConstraintDesc, ConstraintSource, ExtraVarName,
-    GroupListSolveData, InternalVar, PeriodSolveData, SolveConfig, StructuralConstraint, Var,
-    build_model,
+    ColloscopeIrModel, ConfiguredExtra, ConstraintDesc, ExtraVarName, GroupListSolveData,
+    IlpConstraintSource, IlpVar, MinimalBlame, PeriodSolveData, SolveConfig, StructuralConstraint,
+    Var, lower_to_ilp_problem,
 };
-use collomatique_ilp::solvers::collo_cbc::ColloCbcSolver;
-use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver};
-use collomatique_ilp::{ConfigData, Variable};
+use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
+use collomatique_ilp::solvers::{CallbackSolverModel, ProgressIncumbentInfo, Solver, SolverModel};
+use collomatique_ilp::{ConfigData, LinExpr, ProblemBuilder, Variable};
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::balancing::BalancingOptions;
 use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters};
@@ -137,95 +139,143 @@ macro_rules! apply_ok {
     }};
 }
 
-/// Solve `model` stopping as soon as any feasible incumbent is found.
-fn solve_first_feasible<'a>(
-    model: &'a ColloscopeModel,
-) -> Option<
-    collomatique_constraints_colloscopes::FeasibleSolution<'a, Var, ExtraVarName, ConstraintDesc>,
-> {
-    let solver = ColloCbcSolver::new();
-    model.solve_with(|pb| {
-        solver
-            .build_model(pb)
-            .solve_with_callback(|progress| progress.incumbent_info().is_none())
-            .config
-    })
+type BaseIlpProblem = common::IrIlpProblem<ExtraVarName, ConstraintDesc>;
+
+fn lower_full(ir: &ColloscopeIrModel) -> BaseIlpProblem {
+    lower_to_ilp_problem(ir).expect("full ILP lowering should succeed")
 }
 
-fn count_incompat_saturated_rows(
-    problem: &collomatique_ilp::Problem<
-        InternalVar<Var, ExtraVarName>,
-        ConstraintSource<ExtraVarName, ConstraintDesc>,
-    >,
-) -> usize {
+fn lower_checker(ir: &ColloscopeIrModel) -> BaseIlpProblem {
+    lower_to_ilp_problem(&ir.without_objectives()).expect("checker ILP lowering should succeed")
+}
+
+/// Solve `pb` stopping as soon as any feasible incumbent is found.
+fn solve_first_feasible(pb: &BaseIlpProblem) -> Option<ConfigData<IlpVar<Var, ExtraVarName>>> {
+    let solver = ColloHighsSolver::new();
+    solver
+        .build_model(pb)
+        .solve_with_callback(|progress| progress.incumbent_info().is_none())
+        .config
+        .map(|cfg| ConfigData::from(cfg.get_values()))
+}
+
+struct ReconstructedSolution {
+    values: ConfigData<IlpVar<Var, ExtraVarName>>,
+    eval: f64,
+    minimal_blame: MinimalBlame<ConstraintDesc>,
+}
+
+/// Reconstruct all extra/helper variables (including `Polarity::PosOnly` objective extras
+/// such as `IncompatExcess` defined via `ExtraDef::MaxZero`) from `base_config` by solving
+/// the `DefiningExtra` + base-pin problem **to optimality** under `full_pb`'s objective,
+/// evaluating `full_pb`'s objective, and computing hard-constraint blame via the
+/// objective-free checker oracle.
+fn reconstruct_full_solution(
+    ir: &ColloscopeIrModel,
+    base_config: &ConfigData<Var>,
+) -> ReconstructedSolution {
+    let full_pb = lower_full(ir);
+    let mut builder = ProblemBuilder::<IlpVar<Var, ExtraVarName>, ()>::new()
+        .set_variables(
+            full_pb
+                .get_variables()
+                .iter()
+                .map(|(v, d)| (v.clone(), d.clone())),
+        )
+        .set_objective(full_pb.get_objective().clone());
+    for (constraint, source) in full_pb.get_constraints() {
+        if matches!(source, IlpConstraintSource::DefiningExtra { .. }) {
+            builder = builder.add_constraint(constraint.clone(), ());
+        }
+    }
+    for var in full_pb.get_variables().keys() {
+        if let IlpVar::Base(base_var) = var {
+            let val = base_config
+                .get(base_var.clone())
+                .unwrap_or_else(|| panic!("missing base variable {base_var:?} in base ConfigData"));
+            builder =
+                builder.add_constraint(LinExpr::var(var.clone()).eq(&LinExpr::constant(val)), ());
+        }
+    }
+    let recon_pb = builder
+        .build()
+        .expect("full reconstruction problem should build");
+    let solver = ColloHighsSolver::new();
+    let recon_sol = solver
+        .build_model(&recon_pb)
+        .solve()
+        .expect("full reconstruction should be feasible");
+    let values = ConfigData::from(recon_sol.get_values());
+    let eval = full_pb
+        .build_config(values.clone())
+        .expect("reconstructed values should conform to full_pb")
+        .eval();
+    let minimal_blame = common::ilp_check_blame_from_ir(ir, base_config);
+    ReconstructedSolution {
+        values,
+        eval,
+        minimal_blame,
+    }
+}
+
+fn count_incompat_saturated_rows(problem: &BaseIlpProblem) -> usize {
     problem
         .get_constraints()
         .iter()
         .filter(|(_c, src)| {
             matches!(
                 src,
-                ConstraintSource::User(ConstraintDesc::Level1(
-                    StructuralConstraint::IncompatSaturated { .. }
-                ))
+                IlpConstraintSource::User {
+                    desc: ConstraintDesc::Level1(StructuralConstraint::IncompatSaturated { .. }),
+                    ..
+                }
             )
         })
         .count()
 }
 
-fn count_incompat_non_saturated_rows(
-    problem: &collomatique_ilp::Problem<
-        InternalVar<Var, ExtraVarName>,
-        ConstraintSource<ExtraVarName, ConstraintDesc>,
-    >,
-) -> usize {
+fn count_incompat_non_saturated_rows(problem: &BaseIlpProblem) -> usize {
     problem
         .get_constraints()
         .iter()
         .filter(|(_c, src)| {
             matches!(
                 src,
-                ConstraintSource::User(ConstraintDesc::Level1(
-                    StructuralConstraint::IncompatNonSaturated { .. }
-                ))
+                IlpConstraintSource::User {
+                    desc: ConstraintDesc::Level1(StructuralConstraint::IncompatNonSaturated { .. }),
+                    ..
+                }
             )
         })
         .count()
 }
 
-fn incompat_saturated_weeks(model: &ColloscopeModel) -> BTreeSet<usize> {
-    model
-        .problem()
-        .get_constraints()
+fn incompat_saturated_weeks(ir: &ColloscopeIrModel) -> BTreeSet<usize> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_c, src)| match src {
-            ConstraintSource::User(ConstraintDesc::Level1(
-                StructuralConstraint::IncompatSaturated { week, .. },
-            )) => Some(week.0),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level1(StructuralConstraint::IncompatSaturated { week, .. }) => {
+                Some(week.0)
+            }
             _ => None,
         })
         .collect()
 }
 
-fn incompat_non_saturated_weeks(model: &ColloscopeModel) -> BTreeSet<usize> {
-    model
-        .problem()
-        .get_constraints()
+fn incompat_non_saturated_weeks(ir: &ColloscopeIrModel) -> BTreeSet<usize> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_c, src)| match src {
-            ConstraintSource::User(ConstraintDesc::Level1(
-                StructuralConstraint::IncompatNonSaturated { week, .. },
-            )) => Some(week.0),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level1(StructuralConstraint::IncompatNonSaturated { week, .. }) => {
+                Some(week.0)
+            }
             _ => None,
         })
         .collect()
 }
 
-fn obj_coef(model: &ColloscopeModel, extra: ExtraVarName) -> Option<f64> {
-    model
-        .problem()
-        .get_objective()
-        .get_function()
-        .get(InternalVar::Extra(extra))
+fn obj_coef(pb: &BaseIlpProblem, extra: ExtraVarName) -> Option<f64> {
+    pb.get_objective().get_function().get(IlpVar::Extra(extra))
 }
 
 fn assert_close(actual: f64, expected: f64, context: &str) {
@@ -379,8 +429,6 @@ fn build_saturated_doc(
 
 #[test]
 fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
-    let solver = ColloCbcSolver::new();
-
     // Single forced slot overlapping a saturated Hard incompat -> infeasible.
     let hard_doc = build_saturated_doc(
         IncompatLevel::Hard,
@@ -388,14 +436,16 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let hard_model = build_model(&hard_doc.inner.params, &BTreeMap::new());
+    let hard_ir = common::build_specialized_ir(&hard_doc.inner.params, &BTreeMap::new());
+    let hard_full = lower_full(&hard_ir);
+    let hard_checker = lower_checker(&hard_ir);
     assert_eq!(
-        count_incompat_saturated_rows(hard_model.problem()),
+        count_incompat_saturated_rows(&hard_full),
         1,
         "Hard saturated incompat must emit an IncompatSaturated row"
     );
     assert!(
-        hard_model.solve_checker(&solver).is_none(),
+        solve_first_feasible(&hard_checker).is_none(),
         "Hard saturated incompat on a forced slot must be infeasible"
     );
 
@@ -406,20 +456,22 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
+    let soft_ir = common::build_specialized_ir(&soft_doc.inner.params, &BTreeMap::new());
+    let soft_full = lower_full(&soft_ir);
+    let soft_checker = lower_checker(&soft_ir);
     assert_eq!(
-        count_incompat_saturated_rows(soft_model.problem()),
+        count_incompat_saturated_rows(&soft_full),
         0,
         "Soft saturated incompat must emit 0 IncompatSaturated rows in problem"
     );
     assert_eq!(
-        count_incompat_saturated_rows(soft_model.checker_problem()),
+        count_incompat_saturated_rows(&soft_checker),
         0,
         "Soft saturated incompat must emit 0 IncompatSaturated rows in checker_problem"
     );
     assert_close(
         obj_coef(
-            &soft_model,
+            &soft_full,
             ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: soft_doc.slot_mon,
@@ -431,7 +483,7 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         "saturated Soft objective coefficient",
     );
     assert!(
-        solve_first_feasible(&soft_model).is_some(),
+        solve_first_feasible(&soft_full).is_some(),
         "Soft saturated incompat on a forced slot must be feasible"
     );
 
@@ -443,7 +495,7 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let two_slot_model = build_model(&two_slot_doc.inner.params, &BTreeMap::new());
+    let two_slot_ir = common::build_specialized_ir(&two_slot_doc.inner.params, &BTreeMap::new());
     let slot_tue = two_slot_doc.slot_tue.expect("Tuesday slot present");
     let g0 = GroupNum::new(&two_slot_doc.inner.params, two_slot_doc.group_list, 0)
         .expect("valid group 0");
@@ -473,12 +525,10 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
             },
             0.0,
         );
-    let sol_conflict = two_slot_model
-        .solution_from_data(&cfg_conflict, &solver)
-        .expect("reconstruct conflict solution");
-    assert_close(sol_conflict.eval(), EXPECTED_WEIGHT, "conflict eval");
+    let sol_conflict = reconstruct_full_solution(&two_slot_ir, &cfg_conflict);
+    assert_close(sol_conflict.eval, EXPECTED_WEIGHT, "conflict eval");
     assert!(
-        sol_conflict.minimal_blame().is_empty(),
+        sol_conflict.minimal_blame.is_empty(),
         "violating a Soft saturated incompat must not produce blame"
     );
 
@@ -507,17 +557,13 @@ fn saturated_hard_infeasible_soft_feasible_and_exact_objective() {
             },
             1.0,
         );
-    let sol_free = two_slot_model
-        .solution_from_data(&cfg_free, &solver)
-        .expect("reconstruct non-overlapping solution");
-    assert_close(sol_free.eval(), 0.0, "non-overlapping eval");
-    assert!(sol_free.minimal_blame().is_empty());
+    let sol_free = reconstruct_full_solution(&two_slot_ir, &cfg_free);
+    assert_close(sol_free.eval, 0.0, "non-overlapping eval");
+    assert!(sol_free.minimal_blame.is_empty());
 }
 
 #[test]
 fn saturated_soft_deduplicates_overlapping_windows_for_same_slot() {
-    let solver = ColloCbcSolver::new();
-
     // Two overlapping windows inside one saturated Soft incompat (min_free == 2),
     // both overlapping the single Monday 08:00-09:00 slot.
     let doc = build_saturated_doc(
@@ -529,10 +575,11 @@ fn saturated_soft_deduplicates_overlapping_windows_for_same_slot() {
         ],
         2,
     );
-    let model = build_model(&doc.inner.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&doc.inner.params, &BTreeMap::new());
+    let full_pb = lower_full(&ir);
     assert_close(
         obj_coef(
-            &model,
+            &full_pb,
             ExtraVarName::StudentAtInterrogation {
                 student: doc.student,
                 slot: doc.slot_mon,
@@ -562,10 +609,8 @@ fn saturated_soft_deduplicates_overlapping_windows_for_same_slot() {
             },
             1.0,
         );
-    let sol = model
-        .solution_from_data(&cfg, &solver)
-        .expect("reconstruct overlapping-windows solution");
-    assert_close(sol.eval(), EXPECTED_WEIGHT, "deduplicated conflict eval");
+    let sol = reconstruct_full_solution(&ir, &cfg);
+    assert_close(sol.eval, EXPECTED_WEIGHT, "deduplicated conflict eval");
 }
 
 // ============================================================================
@@ -767,31 +812,33 @@ fn build_non_saturated_doc(level: IncompatLevel) -> NonSaturatedDoc {
 
 #[test]
 fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
-    let solver = ColloCbcSolver::new();
-
     // Hard: 2 forced subjects on Mon and Tue leave at most 1 free window < 2 -> infeasible.
     let hard_doc = build_non_saturated_doc(IncompatLevel::Hard);
-    let hard_model = build_model(&hard_doc.inner.params, &BTreeMap::new());
+    let hard_ir = common::build_specialized_ir(&hard_doc.inner.params, &BTreeMap::new());
+    let hard_full = lower_full(&hard_ir);
+    let hard_checker = lower_checker(&hard_ir);
     assert_eq!(
-        count_incompat_non_saturated_rows(hard_model.problem()),
+        count_incompat_non_saturated_rows(&hard_full),
         1,
         "Hard non-saturated incompat must emit an IncompatNonSaturated row"
     );
     assert!(
-        hard_model.solve_checker(&solver).is_none(),
+        solve_first_feasible(&hard_checker).is_none(),
         "Hard non-saturated incompat with 2 forced windows and min_free=2 must be infeasible"
     );
 
     // Soft: feasible, 0 IncompatNonSaturated rows, IncompatExcess present in problem only.
     let soft_doc = build_non_saturated_doc(IncompatLevel::Soft);
-    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
+    let soft_ir = common::build_specialized_ir(&soft_doc.inner.params, &BTreeMap::new());
+    let soft_full = lower_full(&soft_ir);
+    let soft_checker = lower_checker(&soft_ir);
     assert_eq!(
-        count_incompat_non_saturated_rows(soft_model.problem()),
+        count_incompat_non_saturated_rows(&soft_full),
         0,
         "Soft non-saturated incompat must emit 0 IncompatNonSaturated rows in problem"
     );
     assert_eq!(
-        count_incompat_non_saturated_rows(soft_model.checker_problem()),
+        count_incompat_non_saturated_rows(&soft_checker),
         0,
         "Soft non-saturated incompat must emit 0 IncompatNonSaturated rows in checker_problem"
     );
@@ -801,32 +848,32 @@ fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
         incompat: soft_doc.incompat,
         week: GlobalWeek(0),
     };
-    let excess_internal = InternalVar::Extra(excess_extra.clone());
+    let excess_ilp = IlpVar::Extra(excess_extra.clone());
+    // `IncompatExcess` is defined via `ExtraDef::MaxZero`, which lowers as a bounded
+    // continuous variable in `[0, max]` (exact at integer vertices since the inner
+    // expression is integer-valued and minimized).
     assert_eq!(
-        soft_model.problem().get_variables().get(&excess_internal),
-        Some(&Variable::uinteger().max(2.0)),
-        "IncompatExcess must be declared in problem with Variable::uinteger().max(2.0)"
+        soft_full.get_variables().get(&excess_ilp),
+        Some(&Variable::continuous().min(0.0).max(2.0)),
+        "IncompatExcess must be declared in problem with Variable::continuous().min(0.0).max(2.0)"
     );
     assert!(
-        !soft_model
-            .checker_problem()
-            .get_variables()
-            .contains_key(&excess_internal),
+        !soft_checker.get_variables().contains_key(&excess_ilp),
         "IncompatExcess must be absent from checker_problem"
     );
     assert_close(
-        obj_coef(&soft_model, excess_extra.clone())
+        obj_coef(&soft_full, excess_extra.clone())
             .expect("IncompatExcess must appear in objective"),
         EXPECTED_WEIGHT,
         "IncompatExcess objective coefficient",
     );
 
     assert!(
-        solve_first_feasible(&soft_model).is_some(),
+        solve_first_feasible(&soft_full).is_some(),
         "Soft non-saturated incompat must be feasible"
     );
 
-    // Exact reconstruction checks via solution_from_data:
+    // Exact reconstruction checks:
     let g0 = GroupNum::new(&soft_doc.inner.params, soft_doc.group_list, 0).expect("valid group 0");
     let make_cfg = |mon: f64, tue: f64, wed: f64, thu: f64| {
         ConfigData::new()
@@ -873,73 +920,63 @@ fn non_saturated_hard_infeasible_soft_feasible_and_excess_semantics() {
     };
 
     // 1 occupied window (Mon only, free = 2) -> excess == 0.0, eval == 0.0.
-    let sol_1 = soft_model
-        .solution_from_data(&make_cfg(1.0, 0.0, 0.0, 1.0), &solver)
-        .expect("reconstruct 1-occupied solution");
+    let sol_1 = reconstruct_full_solution(&soft_ir, &make_cfg(1.0, 0.0, 0.0, 1.0));
     assert_close(
         sol_1
-            .get_complete_data()
-            .get(excess_internal.clone())
+            .values
+            .get(excess_ilp.clone())
             .expect("excess present"),
         0.0,
         "1 occupied window excess",
     );
-    assert_close(sol_1.eval(), 0.0, "1 occupied window eval");
+    assert_close(sol_1.eval, 0.0, "1 occupied window eval");
 
     // 2 occupied windows (Mon + Tue, S3 on Thu -> free = 1) -> excess == 1.0, eval == 100.0, minimal_blame empty.
-    let sol_2 = soft_model
-        .solution_from_data(&make_cfg(1.0, 1.0, 0.0, 1.0), &solver)
-        .expect("reconstruct 2-occupied solution");
+    let sol_2 = reconstruct_full_solution(&soft_ir, &make_cfg(1.0, 1.0, 0.0, 1.0));
     assert_close(
         sol_2
-            .get_complete_data()
-            .get(excess_internal.clone())
+            .values
+            .get(excess_ilp.clone())
             .expect("excess present"),
         1.0,
         "2 occupied windows excess",
     );
-    assert_close(sol_2.eval(), 100.0, "2 occupied windows eval");
+    assert_close(sol_2.eval, 100.0, "2 occupied windows eval");
     assert!(
-        sol_2.minimal_blame().is_empty(),
+        sol_2.minimal_blame.is_empty(),
         "violating a Soft non-saturated incompat must produce empty minimal_blame"
     );
 
     // 3 occupied windows (Mon + Tue + Wed -> free = 0) -> excess == 2.0, eval == 200.0.
-    let sol_3 = soft_model
-        .solution_from_data(&make_cfg(1.0, 1.0, 1.0, 0.0), &solver)
-        .expect("reconstruct 3-occupied solution");
+    let sol_3 = reconstruct_full_solution(&soft_ir, &make_cfg(1.0, 1.0, 1.0, 0.0));
     assert_close(
-        sol_3
-            .get_complete_data()
-            .get(excess_internal)
-            .expect("excess present"),
+        sol_3.values.get(excess_ilp).expect("excess present"),
         2.0,
         "3 occupied windows excess",
     );
-    assert_close(sol_3.eval(), 200.0, "3 occupied windows eval");
-    assert!(sol_3.minimal_blame().is_empty());
+    assert_close(sol_3.eval, 200.0, "3 occupied windows eval");
+    assert!(sol_3.minimal_blame.is_empty());
 }
 
 // ============================================================================
 // 3. NotEnforced emits nothing (both saturated and non-saturated)
 // ============================================================================
 
-fn assert_no_incompat_artifacts(model: &ColloscopeModel) {
-    assert_eq!(count_incompat_saturated_rows(model.problem()), 0);
-    assert_eq!(count_incompat_non_saturated_rows(model.problem()), 0);
-    assert_eq!(count_incompat_saturated_rows(model.checker_problem()), 0);
-    assert_eq!(
-        count_incompat_non_saturated_rows(model.checker_problem()),
-        0
-    );
+fn assert_no_incompat_artifacts(ir: &ColloscopeIrModel) {
+    let full_pb = lower_full(ir);
+    let checker_pb = lower_checker(ir);
+    assert_eq!(count_incompat_saturated_rows(&full_pb), 0);
+    assert_eq!(count_incompat_non_saturated_rows(&full_pb), 0);
+    assert_eq!(count_incompat_saturated_rows(&checker_pb), 0);
+    assert_eq!(count_incompat_non_saturated_rows(&checker_pb), 0);
 
-    for problem in [model.problem(), model.checker_problem()] {
+    for problem in [&full_pb, &checker_pb] {
         for var in problem.get_variables().keys() {
             assert!(
                 !matches!(
                     var,
-                    InternalVar::Extra(ExtraVarName::IncompatExcess { .. })
-                        | InternalVar::Extra(ExtraVarName::StudentNotAtIncompatSlot { .. })
+                    IlpVar::Extra(ExtraVarName::IncompatExcess { .. })
+                        | IlpVar::Extra(ExtraVarName::StudentNotAtIncompatSlot { .. })
                 ),
                 "NotEnforced must emit neither IncompatExcess nor StudentNotAtIncompatSlot, found {var:?}"
             );
@@ -947,12 +984,7 @@ fn assert_no_incompat_artifacts(model: &ColloscopeModel) {
     }
 
     assert_eq!(
-        model
-            .problem()
-            .get_objective()
-            .get_function()
-            .coefficients()
-            .len(),
+        full_pb.get_objective().get_function().coefficients().len(),
         0,
         "NotEnforced must emit no objective terms"
     );
@@ -960,29 +992,27 @@ fn assert_no_incompat_artifacts(model: &ColloscopeModel) {
 
 #[test]
 fn not_enforced_saturated_emits_nothing_and_is_feasible() {
-    let solver = ColloCbcSolver::new();
     let doc = build_saturated_doc(
         IncompatLevel::NotEnforced,
         false,
         vec![window(chrono::Weekday::Mon, 8, 0, 60)],
         1,
     );
-    let model = build_model(&doc.inner.params, &BTreeMap::new());
-    assert_no_incompat_artifacts(&model);
+    let ir = common::build_specialized_ir(&doc.inner.params, &BTreeMap::new());
+    assert_no_incompat_artifacts(&ir);
     assert!(
-        model.solve_checker(&solver).is_some(),
+        solve_first_feasible(&lower_checker(&ir)).is_some(),
         "NotEnforced saturated incompat must be feasible"
     );
 }
 
 #[test]
 fn not_enforced_non_saturated_emits_nothing_and_is_feasible() {
-    let solver = ColloCbcSolver::new();
     let doc = build_non_saturated_doc(IncompatLevel::NotEnforced);
-    let model = build_model(&doc.inner.params, &BTreeMap::new());
-    assert_no_incompat_artifacts(&model);
+    let ir = common::build_specialized_ir(&doc.inner.params, &BTreeMap::new());
+    assert_no_incompat_artifacts(&ir);
     assert!(
-        model.solve_checker(&solver).is_some(),
+        solve_first_feasible(&lower_checker(&ir)).is_some(),
         "NotEnforced non-saturated incompat must be feasible"
     );
 }
@@ -1160,11 +1190,12 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     // P1 Hard, P2 Soft: IncompatSaturated only on week 0, objective term only on week 1.
     let soft_doc =
         build_two_period_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::Soft), true);
-    let soft_model = build_model(&soft_doc.inner.params, &BTreeMap::new());
-    assert_eq!(incompat_saturated_weeks(&soft_model), BTreeSet::from([0]));
+    let soft_ir = common::build_specialized_ir(&soft_doc.inner.params, &BTreeMap::new());
+    let soft_full = lower_full(&soft_ir);
+    assert_eq!(incompat_saturated_weeks(&soft_ir), BTreeSet::from([0]));
     assert!(
         obj_coef(
-            &soft_model,
+            &soft_full,
             ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: soft_doc.slot_mon,
@@ -1176,7 +1207,7 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     );
     assert_close(
         obj_coef(
-            &soft_model,
+            &soft_full,
             ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: soft_doc.slot_mon,
@@ -1188,13 +1219,12 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
         "P2 Soft objective coefficient",
     );
 
-    let sol = solve_first_feasible(&soft_model)
+    let complete = solve_first_feasible(&soft_full)
         .expect("P1 Hard (free Tue slot) + P2 Soft (forced Mon slot) must be feasible");
-    let complete = sol.get_complete_data();
     let slot_tue = soft_doc.slot_tue_p1_only.expect("Tue slot present");
     assert_close(
         complete
-            .get(InternalVar::Extra(ExtraVarName::StudentAtInterrogation {
+            .get(IlpVar::Extra(ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: soft_doc.slot_mon,
                 week: GlobalWeek(0),
@@ -1205,7 +1235,7 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     );
     assert_close(
         complete
-            .get(InternalVar::Extra(ExtraVarName::StudentAtInterrogation {
+            .get(IlpVar::Extra(ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: slot_tue,
                 week: GlobalWeek(0),
@@ -1216,7 +1246,7 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     );
     assert_close(
         complete
-            .get(InternalVar::Extra(ExtraVarName::StudentAtInterrogation {
+            .get(IlpVar::Extra(ExtraVarName::StudentAtInterrogation {
                 student: soft_doc.student,
                 slot: soft_doc.slot_mon,
                 week: GlobalWeek(1),
@@ -1227,28 +1257,22 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
     );
 
     // P1 Hard, P2 NotEnforced: IncompatSaturated only on week 0, NO objective terms.
-    let solver = ColloCbcSolver::new();
     let ne_doc =
         build_two_period_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::NotEnforced), true);
-    let ne_model = build_model(&ne_doc.inner.params, &BTreeMap::new());
-    assert_eq!(incompat_saturated_weeks(&ne_model), BTreeSet::from([0]));
+    let ne_ir = common::build_specialized_ir(&ne_doc.inner.params, &BTreeMap::new());
+    let ne_full = lower_full(&ne_ir);
+    let ne_checker = lower_checker(&ne_ir);
+    assert_eq!(incompat_saturated_weeks(&ne_ir), BTreeSet::from([0]));
     assert_eq!(
-        ne_model
-            .problem()
-            .get_objective()
-            .get_function()
-            .coefficients()
-            .len(),
+        ne_full.get_objective().get_function().coefficients().len(),
         0,
         "P2 NotEnforced must emit no objective terms"
     );
-    let ne_sol = ne_model
-        .solve_checker(&solver)
-        .expect("P1 Hard + P2 NotEnforced must be feasible");
-    let ne_complete = ne_sol.get_complete_data();
+    let ne_complete =
+        solve_first_feasible(&ne_checker).expect("P1 Hard + P2 NotEnforced must be feasible");
     assert_close(
         ne_complete
-            .get(InternalVar::Extra(ExtraVarName::StudentAtInterrogation {
+            .get(IlpVar::Extra(ExtraVarName::StudentAtInterrogation {
                 student: ne_doc.student,
                 slot: ne_doc.slot_mon,
                 week: GlobalWeek(0),
@@ -1261,14 +1285,15 @@ fn per_period_override_saturated_p1_hard_vs_p2_soft_and_not_enforced() {
 
 #[test]
 fn per_period_tightening_override_soft_default_hard_on_p2_is_infeasible() {
-    let solver = ColloCbcSolver::new();
     // Default Soft, override (P2, student, incompat) -> Hard, with forced Mon conflict on P2.
     let doc = build_two_period_saturated_doc(IncompatLevel::Soft, Some(IncompatLevel::Hard), false);
-    let model = build_model(&doc.inner.params, &BTreeMap::new());
-    assert_eq!(incompat_saturated_weeks(&model), BTreeSet::from([1]));
+    let ir = common::build_specialized_ir(&doc.inner.params, &BTreeMap::new());
+    let full_pb = lower_full(&ir);
+    let checker_pb = lower_checker(&ir);
+    assert_eq!(incompat_saturated_weeks(&ir), BTreeSet::from([1]));
     assert_close(
         obj_coef(
-            &model,
+            &full_pb,
             ExtraVarName::StudentAtInterrogation {
                 student: doc.student,
                 slot: doc.slot_mon,
@@ -1281,7 +1306,7 @@ fn per_period_tightening_override_soft_default_hard_on_p2_is_infeasible() {
     );
     assert!(
         obj_coef(
-            &model,
+            &full_pb,
             ExtraVarName::StudentAtInterrogation {
                 student: doc.student,
                 slot: doc.slot_mon,
@@ -1292,7 +1317,7 @@ fn per_period_tightening_override_soft_default_hard_on_p2_is_infeasible() {
         "P2 (overridden Hard) must not have a soft objective term"
     );
     assert!(
-        model.solve_checker(&solver).is_none(),
+        solve_first_feasible(&checker_pb).is_none(),
         "tightening override to Hard on P2 with forced conflict must be infeasible"
     );
 }
@@ -1499,9 +1524,10 @@ fn build_two_period_non_saturated_doc(
 #[test]
 fn per_period_override_non_saturated_p1_hard_vs_p2_soft() {
     let doc = build_two_period_non_saturated_doc(IncompatLevel::Hard, Some(IncompatLevel::Soft));
-    let model = build_model(&doc.inner.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&doc.inner.params, &BTreeMap::new());
+    let full_pb = lower_full(&ir);
 
-    assert_eq!(incompat_non_saturated_weeks(&model), BTreeSet::from([0]));
+    assert_eq!(incompat_non_saturated_weeks(&ir), BTreeSet::from([0]));
 
     let p1_excess = ExtraVarName::IncompatExcess {
         student: doc.student,
@@ -1514,22 +1540,20 @@ fn per_period_override_non_saturated_p1_hard_vs_p2_soft() {
         week: GlobalWeek(1),
     };
     assert!(
-        !model
-            .problem()
+        !full_pb
             .get_variables()
-            .contains_key(&InternalVar::Extra(p1_excess.clone())),
+            .contains_key(&IlpVar::Extra(p1_excess.clone())),
         "P1 (Hard) must not declare IncompatExcess"
     );
     assert!(
-        model
-            .problem()
+        full_pb
             .get_variables()
-            .contains_key(&InternalVar::Extra(p2_excess.clone())),
+            .contains_key(&IlpVar::Extra(p2_excess.clone())),
         "P2 (Soft) must declare IncompatExcess"
     );
-    assert!(obj_coef(&model, p1_excess).is_none());
+    assert!(obj_coef(&full_pb, p1_excess).is_none());
     assert_close(
-        obj_coef(&model, p2_excess).expect("P2 IncompatExcess in objective"),
+        obj_coef(&full_pb, p2_excess).expect("P2 IncompatExcess in objective"),
         EXPECTED_WEIGHT,
         "P2 IncompatExcess objective coefficient",
     );
@@ -1540,13 +1564,17 @@ fn per_period_override_non_saturated_p1_hard_vs_p2_soft() {
 // ============================================================================
 
 fn assert_builds_base_and_configured(inner: &InnerData) {
-    let _base = build_model(&inner.params, &BTreeMap::new());
+    let base_ir = common::build_specialized_ir(&inner.params, &BTreeMap::new());
+    let _base_full = lower_full(&base_ir);
+    let _base_checker = lower_checker(&base_ir);
     let _complete = build_complete_config(&inner.params, &inner.colloscope, &BTreeSet::new())
         .expect("complete config builds");
     let config = SolveConfig::default().sanitize(&inner.params);
-    config
-        .build_model(inner, &mut |_| {})
-        .expect("SolveConfig::default().build_model should succeed");
+    let configured_ir = config
+        .build_ir(inner, &mut |_| {})
+        .expect("SolveConfig::default().build_ir should succeed");
+    let _configured_pb =
+        lower_to_ilp_problem(&configured_ir).expect("configured full ILP lowering should succeed");
 }
 
 #[test]
@@ -1589,22 +1617,24 @@ fn solve_config_keeps_recomputed_period_incompat_excess_and_drops_fixed_period()
         .insert(doc.group_list, GroupListSolveData { recompute: None });
     let cfg = cfg.sanitize(&doc.inner.params);
 
-    let configured = cfg
-        .build_model(&doc.inner, &mut |_| {})
-        .expect("SolveConfig::build_model should succeed with P1 fixed and P2 recomputed");
+    let configured_ir = cfg
+        .build_ir(&doc.inner, &mut |_| {})
+        .expect("SolveConfig::build_ir should succeed with P1 fixed and P2 recomputed");
+    let configured_pb =
+        lower_to_ilp_problem(&configured_ir).expect("configured ILP lowering should succeed");
 
-    let p1_excess = InternalVar::Extra(ConfiguredExtra::Inner(ExtraVarName::IncompatExcess {
+    let p1_excess = IlpVar::Extra(ConfiguredExtra::Inner(ExtraVarName::IncompatExcess {
         student: doc.student,
         incompat: doc.incompat,
         week: GlobalWeek(0),
     }));
-    let p2_excess = InternalVar::Extra(ConfiguredExtra::Inner(ExtraVarName::IncompatExcess {
+    let p2_excess = IlpVar::Extra(ConfiguredExtra::Inner(ExtraVarName::IncompatExcess {
         student: doc.student,
         incompat: doc.incompat,
         week: GlobalWeek(1),
     }));
 
-    let obj = configured.problem().get_objective().get_function();
+    let obj = configured_pb.get_objective().get_function();
     assert!(
         obj.get(p1_excess).is_none(),
         "fixed period P1's IncompatExcess must be dropped from the configured objective"

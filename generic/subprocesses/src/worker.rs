@@ -85,7 +85,7 @@ pub enum WorkerEvent<P: AppProtocol> {
 ///
 /// The worker talks on two channels at once and this type merges them into one
 /// stream of [`WorkerEvent`]s. Its standard streams carry whatever the program
-/// prints — the engine's own logs, a Python script's `print()`, CBC's C++ output
+/// prints — the engine's own logs, a Python script's `print()`, C library output
 /// — and each line of it becomes a [`WorkerEvent::LogLine`]. Its private RPC
 /// channel carries the protocol, and nothing else: the init message out, then
 /// commands in and answers out.
@@ -95,10 +95,9 @@ pub enum WorkerEvent<P: AppProtocol> {
 /// is strict request/response, so any command the worker expects an answer to is
 /// delivered before it can do anything else.
 ///
-/// `P` is the application half of the protocol this channel speaks; a channel
-/// that only runs an ILP or a strategy uses [`collomatique_rpc::NoApp`]. It is
-/// fixed at spawn time by the init message, so nothing but the marker itself
-/// needs to be stored.
+/// `P` is the application half of the protocol this channel speaks. It is fixed
+/// at spawn time by the init message, so nothing but the marker itself needs to
+/// be stored.
 pub struct Worker<P: AppProtocol> {
     process: Process,
     rpc_writer: RpcWriter,
@@ -154,9 +153,9 @@ impl<P: AppProtocol + 'static> Worker<P> {
             ("PYTHONUNBUFFERED", OsStr::new("1")),
         ];
 
-        // What the program prints — the engine's logs, a script's `print()`, CBC's
-        // C++ log — travels on the child's standard streams. What kind of streams
-        // those are is the one place the two platforms part ways.
+        // What the program prints — the engine's logs, a script's `print()`, C
+        // library output — travels on the child's standard streams. What kind of
+        // streams those are is the one place the two platforms part ways.
         //
         // On unix the pty earns its keep. Closing its master hangs the child up,
         // and that SIGHUP cascade is how a subtree dies with its parent (see the
@@ -217,13 +216,7 @@ impl<P: AppProtocol + 'static> Worker<P> {
 }
 
 /// Write one answer to the worker.
-///
-/// The slot is untyped, so nothing here ties `P` to the worker it belongs to;
-/// the two callers outside this module both hold a `NoApp` worker.
-pub(crate) fn send_via_rpc<P: AppProtocol>(
-    writer: &RpcWriter,
-    msg: ResultMsg<P>,
-) -> Result<(), SendError> {
+fn send_via_rpc<P: AppProtocol>(writer: &RpcWriter, msg: ResultMsg<P>) -> Result<(), SendError> {
     let mut guard = writer.lock().unwrap();
     let Some(writer) = guard.as_mut() else {
         return Err(SendError::Finished);

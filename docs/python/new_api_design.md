@@ -498,8 +498,9 @@ worker-killing `panic!`s:
   tracks how it was produced.
 - `ModelBuildError` for a colloscope model the constraint builder refuses to
   build (`doc.build_colloscope_model`, §10.2), carrying the builder's own
-  sentence. It is a build failure and not an export failure, which is what lets
-  `model.export_mps` raise `ExportError` over the file alone.
+  sentence. `doc.build_colloscope_model` constructs the configured IR model;
+  `model.export_mps` then lowers that IR directly to an ILP problem and writes
+  the file, raising `ExportError` if lowering or writing fails.
 - `NothingToUndo` for `doc.undo()` or `doc.redo()` with nothing left in that
   direction (§5). One class for both, because it is one question — the history has
   another step that way, or it has not — and a script that wants to ask rather than
@@ -767,15 +768,15 @@ The downsides, stated plainly:
   section. A `config` given to `export_xlsx` uses its dict for that call only.
 - MPS — the GUI's advanced-tools export, written through the model object of §10:
   `model = doc.build_colloscope_model(config)`, then `model.export_mps(path)`.
-  It writes the full problem, objective included; `checker=True` writes the
-  constraints-only checker problem the same build already carries (§10.2). The
-  GUI writes the *base* model, with no config at all; the Python export writes
-  the configured one, so the file matches the problem a solve would actually
-  attack. Failures raise `ExportError`, as for xlsx — and only file failures
-  reach it, since a model that cannot be built already failed at
-  `build_colloscope_model` with `ModelBuildError` (§6). There is no
-  `doc.export_mps` sugar: an export needs a config, a config produces a model,
-  and one door is enough.
+  Both the GUI and Python build the configured IR (`SolveConfig::build_ir`) and
+  lower it directly to an ILP problem (`lower_to_ilp_problem`) with full
+  polarity analysis (never invoking `ilp-modeler`). It writes the full problem,
+  objective included; `checker=True` strips objectives and objective-only extras
+  from the IR (`without_objectives()`) before lowering (§10.2). Failures during
+  ILP lowering or writing raise `ExportError`, as for xlsx — whereas a model
+  configuration that cannot be built already failed at `build_colloscope_model`
+  with `ModelBuildError` (§6). There is no `doc.export_mps` sugar: an export
+  needs a config, a config produces a model, and one door is enough.
 
 ### 9.5 Compaction and the id ceiling
 
@@ -982,27 +983,33 @@ violations = model.blame(colloscope)                     # §10.4
   a `None` here would read like `export_xlsx`'s `None`, which means something
   else entirely (the document's own stored export config, §9.4). A script that
   wants everything recomputed writes `ColloscopeSolveConfig()` and says so.
-- `ColloscopeModel` is **opaque**: no accessors, nothing to walk. Its `repr`
-  carries the two counts the GUI's advanced-tools panel shows
+- `ColloscopeModel` is **opaque** and **IR-backed**: it holds the configured IR
+  (`ConfiguredIrModel`) built by `SolveConfig::build_ir` (with no `ilp-modeler`
+  build at `build_colloscope_model` time), with no accessors and nothing to
+  walk. Its `repr` carries the IR variable count (`num_base_vars + num_extras`)
+  and constraint count (`num_constraints`)
   (`<ColloscopeModel: 12345 variables, 6789 constraints>`) and no names.
 - It is **detached**, like a value (§2): a snapshot taken at build time. Editing
   the document afterwards neither changes it nor invalidates it — there is no
   staleness question to ask. It is not a handle.
 - A model that cannot be built raises `ModelBuildError` (§6). That failure
-  belongs to the build, which leaves `export_mps` with nothing to fail over but
-  the file itself.
+  belongs to the IR build, while `export_mps` lowers directly to ILP and writes
+  the file (raising `ExportError` on lowering or I/O failure).
 - `on_log` is keyword-only, takes one `str` per line, and `None` discards: the
-  log the GUI's loading dialog shows while it builds. There is no `on_progress`
-  on a build — a build has lines, not a proportion; progress is the solver's
+  log lines emitted by `SolveConfig::build_ir`. There is no `on_progress` on a
+  build — a build has lines, not a proportion; progress is the solver's
   (below). A callback that raises does not tear the build in half: the build
   runs to its end, the callback is not called again, and the exception
   propagates once it returns, with no model produced.
-- **Checker or full is an export-time choice**, not a build-time one. One built
-  model already carries both problems: the real one, and the constraints-only
-  checker with a trivial objective (`ilp-modeler`'s `problem()` and
-  `checker_problem()`). There is no cheaper checker-only build to ask for, so
-  `checker=True` is a flag on the export rather than a second build or a
-  `model.checker()` object.
+- **Checker or full is an export-time choice**, not a build-time one.
+  `export_mps(path)` lowers the IR directly via `lower_to_ilp_problem` (with
+  full polarity analysis, zero `ilp-modeler`), and `export_mps(path,
+  checker=True)` strips objectives and objective-only extras via
+  `without_objectives()` before lowering. Likewise, `blame(colloscope)`
+  compiles `ConfiguredColloscopeEvaluator` lazily and directly from the IR
+  (`new`) with no `ilp-modeler` involvement. Only `solve(...)` lazily
+  lowers the IR to the transitional legacy `ilp-modeler` model (cached in a
+  `OnceLock` after `strategy` and `engine` validation).
 
 **The ILP problem is never introspectable.** `ColloscopeModel` is a token for a
 built problem, not a view of one: no variables, no constraints, no accessors.
@@ -1119,13 +1126,12 @@ for violation in model.blame(doc.colloscope.to_data()):
   `outcome.colloscope`. The model is detached (§10.2), so there is no document
   to resolve a handle against: the keys are **ids alone**, which is what
   `to_data()` hands back, and a handle is a `TypeError` saying so.
-- **It blocks**, unlike `solve()`. Filling in what a colloscope does not say —
-  the helper variables the constraints are really written against — takes a
-  solver, so an engine runs in its own process here too; it is a quick
-  feasibility problem with nothing to optimize, and there is no progress to
-  report, so a run handle would be an empty ceremony. `engine=` and `on_log=`
-  mean what they mean for `solve()`. Ctrl-C interrupts the wait and kills the
-  engine with it.
+- **It runs in memory, synchronously**, with no external solver engine and no
+  subprocess: `ConfiguredColloscopeEvaluator` is compiled lazily on the first
+  call and cached on the model, then evaluates the active constraints, pinned
+  variables and group-list rules directly against the compiled IR. There are no
+  `engine=` or `on_log=` parameters, no `NoEngine` or `SolveError`, and no run
+  handle.
 - **A violation is a severity and a sentence**, and nothing else:
   `ConstraintViolation` carries a `SeverityLevel` and the French text
   `ConstraintDesc::user_readable` writes, which is what `str()` gives. A
@@ -1146,13 +1152,14 @@ for violation in model.blame(doc.colloscope.to_data()):
   hard, so a `PREFERENCE` violation is a real violation — the tiers say what a
   relaxation would give up first, not what the colloscope is allowed to break.
   An empty list is a colloscope the model has nothing against.
-- **Refusal order, as `solve()`'s** (§5): the value is read, then judged against
-  the model's parameters, and only then is an engine looked for. A colloscope
-  this model cannot read — an unknown slot or week, a group number past the
-  list's last group, a student it does not place — is a `ValueError` raised
-  before any machine is asked for; an engine that cannot verify it is a
-  `SolveError`. Nothing is written to the document, which the model is not
-  attached to anyway.
+- **Refusal order** (§5): the value is read at the boundary first (ids alone,
+  `TypeError` otherwise), then validated by
+  `ConfiguredColloscopeEvaluator::validate_compatible` against the model's
+  parameters and pinned group lists. A colloscope this model cannot read — an
+  unknown slot or week, an impossible cell, a group number past the list's last
+  group, or a disagreement with a fixed group list — raises `ValueError`.
+  Nothing is written to the document, which the model is not attached to
+  anyway.
 
 ## 11. Rust-side prerequisites
 

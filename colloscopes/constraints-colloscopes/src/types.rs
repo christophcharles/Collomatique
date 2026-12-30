@@ -22,13 +22,6 @@ pub enum ExtraVarName {
         subject: SubjectId,
         period: PeriodId,
     },
-    StudentAtInterrogationInGroup {
-        student: StudentId,
-        slot: SlotId,
-        week: GlobalWeek,
-        group_list: GroupListId,
-        group: GroupNum,
-    },
     StudentAtInterrogation {
         student: StudentId,
         slot: SlotId,

@@ -35,7 +35,7 @@ jobs:
         run: flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 
       # flatpak-builder's downloads and per-module build cache. Restoring it is
-      # what spares rebuilding the CBC stack, tcl/tk and CPython on every run;
+      # what spares rebuilding tcl/tk and CPython on every run;
       # restore-keys accepts a stale cache, since flatpak-builder checks module
       # checksums itself and rebuilds only what changed.
       - name: Restore flatpak-builder state
@@ -45,10 +45,10 @@ jobs:
           key: flatpak-state-${{ hashFiles('pkgs/flatpak/fr.collomatique.Collomatique.yml', 'pkgs/flatpak/cargo-sources.json') }}
           restore-keys: flatpak-state-
 
-      # The manifest names the runtime, SDK and rust extension it needs, so let
+      # The manifest names the runtime, SDK and extensions it needs, so let
       # flatpak-builder read it rather than repeat versions here. A separate
       # build directory keeps build.sh's own check on $out/build untouched.
-      - name: Install the GNOME SDK and rust extension
+      - name: Install the GNOME SDK and extensions
         run: |
           flatpak-builder --user --install-deps-from=flathub --install-deps-only \
             --state-dir="$COLLOMATIQUE_FLATPAK_OUT/state" \

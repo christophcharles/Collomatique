@@ -87,13 +87,6 @@ create_exception!(
 
 create_exception!(
     collomatique,
-    NoEngine,
-    SolveError,
-    "No collomatique engine was found to run a solve."
-);
-
-create_exception!(
-    collomatique,
     NothingToUndo,
     Error,
     "undo() or redo() was called with nothing left in that direction."
@@ -319,7 +312,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<GroupListsGenerationError>(),
     )?;
     m.add("SolveError", py.get_type::<SolveError>())?;
-    m.add("NoEngine", py.get_type::<NoEngine>())?;
     m.add("NothingToUndo", py.get_type::<NothingToUndo>())?;
     m.add("StaleHandleError", py.get_type::<StaleHandleError>())?;
     m.add("NotHosted", py.get_type::<NotHosted>())?;

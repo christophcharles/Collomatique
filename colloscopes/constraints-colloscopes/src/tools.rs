@@ -30,18 +30,6 @@ pub fn week_to_period_id(params: &Parameters, week: usize) -> Option<(PeriodId, 
     None
 }
 
-pub(crate) fn enumerate_weeks_for_slot_id(params: &Parameters, slot: SlotId) -> Vec<usize> {
-    let Some((subject_id, slot_desc)) = params.slots.find_slot_with_subject(slot) else {
-        return vec![];
-    };
-    let subject_desc = params
-        .subjects
-        .find_subject(subject_id)
-        .expect("Subject ID should be valid");
-
-    enumerate_weeks_for_slot(params, slot_desc, subject_desc)
-}
-
 /// The weeks a slot can carry an interrogation on, as global week indices.
 ///
 /// A week survives only if it is active for the subject's own pattern *and* for

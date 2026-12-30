@@ -1,14 +1,12 @@
-//! Shared building blocks for turning the current document into an ILP model: the dialog that
-//! configures what gets rebuilt ([`config_dialog`]) and the dialog that runs the build off-thread
-//! ([`loading_dialog`]).
+//! Shared building block for configuring how the current document is turned into an optimization
+//! model: the modal dialog [`config_dialog`].
 //!
 //! The configuration dialog is generic over a [`ConfigExtension`]: a component filling the slot
 //! next to the "Paramètres avancés" button with whatever the consumer needs on top of the model
-//! configuration proper (the solver strategy for the colloscope resolution, the choice of the
-//! exported problem for the MPS export).
+//! configuration proper (the cooperative IR + HiGHS solver options for colloscope resolution, or
+//! the choice of exported problem for MPS export).
 
 pub mod config_dialog;
-pub mod loading_dialog;
 
 use relm4::gtk;
 

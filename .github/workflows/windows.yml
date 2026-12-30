@@ -22,9 +22,10 @@ jobs:
 
       # The same two scripts as the VM, in the same order, with no arguments.
       # The image already has most of the tool list (git, vcpkg at C:\vcpkg,
-      # MSYS2, rustup, Python, and Visual Studio 2026 satisfying the Build Tools
-      # check), so bootstrap skips those and installs what is missing: uv,
-      # gvsbuild, Inno Setup 7. winget ships in the box with Windows Server 2025.
+      # MSYS2, rustup, Python, CMake, LLVM, and Visual Studio 2026 satisfying
+      # the Build Tools check), so bootstrap skips those and installs what is
+      # missing: uv, gvsbuild, Inno Setup 7. winget ships in the box with
+      # Windows Server 2025.
       - name: Bootstrap
         run: .\pkgs\windows\bootstrap.ps1
 

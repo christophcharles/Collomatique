@@ -5,7 +5,7 @@
 //! the state property tests) to reach many arbitrary-but-valid documents, and
 //! at each probe point builds the constraint model. The crate is riddled with
 //! `panic`/`expect` invariant assertions ("valid state ⇒ never fires") and the
-//! `Err` paths of [`SolveConfig::build_model`] are the same family of internal
+//! `Err` paths of [`SolveConfig::build_ir`] are the same family of internal
 //! modeler-inconsistency conditions propagated as `Result`; both count as
 //! failures. So the assertion is simply: **building never panics and never
 //! returns `Err` on a reachable valid state.**
@@ -23,8 +23,8 @@ use collomatique_state_colloscopes::InnerData;
 use collomatique_state_colloscopes::colloscope_params::Parameters;
 
 use collomatique_constraints_colloscopes::{
-    GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig, build_incremental_epochs,
-    check_group_lists,
+    ConfiguredColloscopeEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData,
+    SolveConfig, build_ir_epoch_plan, check_group_lists, lower_to_ilp_problem,
 };
 
 use harness::RunConfig;
@@ -101,12 +101,24 @@ fn build_and_check(rng: &mut ChaCha8Rng, inner: &InnerData) {
         config = config.sanitize(&inner.params);
     }
 
-    let model = config
-        .build_model(inner, &mut |_: &str| {})
-        .expect("configured model build must succeed on a valid state");
+    let ir = config
+        .build_ir(inner, &mut |_: &str| {})
+        .expect("configured IR build must succeed on a valid state");
 
-    // Cheap generic no-panic passes over the built model and group-list checker.
-    let _epochs = build_incremental_epochs(&model);
+    let _full_pb =
+        lower_to_ilp_problem(&ir).expect("direct full ILP lowering must succeed on a valid state");
+    let _checker_pb = lower_to_ilp_problem(&ir.without_objectives())
+        .expect("direct checker ILP lowering must succeed on a valid state");
+
+    let fixed = config.fixed_group_lists(&inner.params, &inner.colloscope);
+    let evaluator = ConfiguredColloscopeEvaluator::new(&inner.params, &ir, &fixed);
+    evaluator
+        .validate_compatible(&inner.params, &inner.colloscope, &fixed)
+        .expect("valid state colloscope must be compatible with configured evaluator");
+    let _blame = evaluator.check(&inner.colloscope);
+
+    // Cheap generic no-panic passes over the built IR and group-list checker.
+    let _epochs = build_ir_epoch_plan(&inner.params, &ir);
     let _violations = check_group_lists(&inner.params, &inner.colloscope);
 }
 

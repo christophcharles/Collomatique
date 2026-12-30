@@ -18,6 +18,7 @@ collomatique-state = { path = "../../generic/state" }
 collomatique-state-colloscopes = { path = "../../colloscopes/state-colloscopes" }
 collomatique-ops = { path = "../../colloscopes/ops" }
 collomatique-constraints-colloscopes = { path = "../../colloscopes/constraints-colloscopes" }
+collomatique-ilp = { path = "../../generic/ilp" }
 collomatique-greedy-groups = { path = "../../colloscopes/greedy-groups" }
 collomatique-time = { path = "../../generic/time" }
 # `fixture_starts` reads and writes the walk-start documents.
@@ -73,4 +74,9 @@ required-features = ["fuzz"]
 [[test]]
 name = "property_update_ops"
 path = "tests/property_update_ops.rs"
+required-features = ["fuzz"]
+
+[[test]]
+name = "property_ir_equivalence"
+path = "tests/property_ir_equivalence.rs"
 required-features = ["fuzz"]

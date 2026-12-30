@@ -6,25 +6,26 @@
 # so that VCPKG_ROOT is in the environment.
 #
 # What it does is the dependencies, then Collomatique, then the installer. The
-# dependencies come from three places, and each one is the place its own upstream
-# blesses: CBC from COIN-OR's own release binaries, GTK and libadwaita built by
-# gvsbuild, and the Python the application embeds built by vcpkg from the
-# manifest next to this file. It reports what landed, builds the application
-# against all three, stages a directory that runs on a machine with no build
-# tools on it, and compiles that directory into a setup.exe with Inno Setup.
+# external dependencies come from two places, and each one is the place its own
+# upstream blesses: GTK and libadwaita built by gvsbuild, and the Python the
+# application embeds (plus pkgconf) built by vcpkg from the manifest next to
+# this file. The HiGHS MIP solver is compiled statically from its bundled C++
+# sources by `highs-sys` during `cargo build` (using CMake and LLVM's libclang),
+# with zero runtime DLLs to ship. The script reports what landed, builds the
+# application against both prefixes, stages a directory that runs on a machine
+# with no build tools on it, and compiles that directory into a setup.exe with
+# Inno Setup.
 #
-# It is three rather than one because vcpkg cannot serve either of the first two.
-# For GTK: libadwaita needs appstream, appstream needs libxmlb, and vcpkg's
-# libxmlb port declares "supports": "!windows | mingw", so vcpkg refuses it for
-# MSVC before compiling anything -- and gtk.org names MSYS2 and gvsbuild for
-# Windows, never vcpkg. For CBC: vcpkg's coin-or-* ports pin raw master commits
-# instead of releases, which is explained where CBC is fetched below. Python and
-# pkgconf are what vcpkg is left doing, and it does them well.
+# It is two rather than one because vcpkg cannot serve GTK: libadwaita needs
+# appstream, appstream needs libxmlb, and vcpkg's libxmlb port declares
+# "supports": "!windows | mingw", so vcpkg refuses it for MSVC before compiling
+# anything -- and gtk.org names MSYS2 and gvsbuild for Windows, never vcpkg.
+# Python and pkgconf are what vcpkg is left doing, and it does them well.
 #
-# Expect most of a day on a first run, and a lot of downloading: two of the three
+# Expect most of a day on a first run, and a lot of downloading: both prefixes
 # build everything from source. Interrupting is safe and re-running resumes --
-# vcpkg keeps every package it has already built, gvsbuild is asked to skip
-# projects it has already built, and CBC is skipped once it is unpacked.
+# vcpkg keeps every package it has already built, and gvsbuild is asked to skip
+# projects it has already built.
 #
 # Nothing is written inside the repository. Everything goes under -OutRoot, which
 # is also where the staged application and the installer will be put later.
@@ -90,17 +91,9 @@ $GtkPrefix    = Join-Path $GtkBuildRoot 'gtk\x64\release'
 # not have -- so it is checked for here rather than produced.
 $IconFile = Join-Path $RepoRoot 'resources\icons\collomatique.ico'
 
-# CBC is downloaded rather than built, so its version is a pin like any other and
-# lives here with the paths. See the section that fetches it for why it does not
-# come from vcpkg.
-$CbcVersion = '2.10.13'
-$CbcUrl     = "https://github.com/coin-or/Cbc/releases/download/releases/$CbcVersion/Cbc-releases.$CbcVersion-w64-msvc17-md.zip"
-$CbcSha256  = 'b9702ad7501b4249a9721984ce3c6dc8fb9b6cfb995f42d493a5bd54b8f42a74'
-$CbcPrefix  = Join-Path $OutRoot "cbc-$CbcVersion"
-
 # XlsxWriter, which the example export scripts import. Downloaded rather than
-# pip-installed, so it is a pin like CBC's and lives here with it. Pure Python:
-# the wheel is a zip of the finished package, and unpacking it into the stage is
+# pip-installed, so its version and checksum are pinned here. Pure Python: the
+# wheel is a zip of the finished package, and unpacking it into the stage is
 # the whole install.
 #
 # The URL is the file's own address on PyPI rather than the /simple/ page,
@@ -117,7 +110,6 @@ Write-Note "manifest: $ManifestDir"
 Write-Note "triplet:  $Triplet"
 Write-Note "output:   $OutRoot"
 Write-Note "gtk:      $GtkBuildRoot"
-Write-Note "cbc:      $CbcPrefix"
 Write-Host
 
 # bootstrap.ps1 sets VCPKG_ROOT for the user account, so a terminal opened
@@ -162,113 +154,12 @@ if (-not (Test-Path $IconFile)) {
 }
 
 # ---------------------------------------------------------------------------
-# CBC, from COIN-OR's own release
-# ---------------------------------------------------------------------------
-
-# This used to come from vcpkg and no longer does. vcpkg's COIN-OR ports pin raw
-# master commits rather than releases: coin-or-cbc is REF ca088df3 with
-# version-date 2024-06-04, coin-or-clp is dated 2023-02-01, coin-or-osi
-# 2024-04-16 -- no tags, and not even contemporaries of each other. Cbc's master
-# says AC_INIT([Cbc],[devel],...), so the cbc.pc vcpkg installs reports
-# "Version: devel", and generic/collo-cbc/build.rs asks pkg-config for CBC >= 2.10, which
-# no version comparison can ever satisfy against the word "devel".
-#
-# COIN-OR publishes MSVC binaries with each release. This is not the same bargain
-# as the gvsbuild zip we turned down: those were raw CI output the project says
-# it cannot promise to update even for security issues, while these are the
-# project's own release artifacts, tagged and versioned.
-#
-# The "md" in the name is the /MD compiler flag -- the dynamic C runtime, which
-# is what rustc links with and what our vcpkg triplet is set to. The alternative
-# asset is "dbg", a debug build. Everything inside is a static .lib and there is
-# no DLL at all, which is what we need anyway: collo_cbc.cpp imports the data
-# symbol cbcPreProcessPointer, and MSVC will not auto-import data from a DLL.
-#
-# One oddity, checked in the VM before adopting this. The .pc files carry the
-# absolute path of the GitHub Actions runner that built them,
-# prefix=/d/a/Cbc/Cbc/dist. pkgconf recomputes that prefix from wherever it finds
-# the file, so what comes out is a real path under the directory below.
-
-$CbcPc = Join-Path $CbcPrefix 'lib\pkgconfig\cbc.pc'
-if (Test-Path $CbcPc) {
-    Write-Step "CBC $CbcVersion is already unpacked"
-    Write-Note "at: $CbcPrefix"
-} else {
-    $CbcZip = Join-Path $OutRoot "Cbc-$CbcVersion-w64-msvc17-md.zip"
-
-    if (-not (Test-Path $CbcZip)) {
-        Write-Step "downloading CBC $CbcVersion (about 18 MB)"
-        Write-Note $CbcUrl
-
-        # curl.exe, spelled with the extension because plain "curl" is a
-        # PowerShell alias for Invoke-WebRequest. --fail matters: without it an
-        # HTTP error page is written to the file and curl still exits 0, and we
-        # would go on to unpack HTML as if it were a zip.
-        & curl.exe --fail --location --output $CbcZip $CbcUrl
-
-        if ($LASTEXITCODE -ne 0) {
-            # Delete what landed. Otherwise the next run finds a file at that
-            # path, skips the download, and fails on the checksum instead --
-            # which is a confusing way to report a network problem.
-            Remove-Item $CbcZip -Force -ErrorAction SilentlyContinue
-            Write-Fail "could not download CBC (curl exit code $LASTEXITCODE)."
-            Write-Note "the URL above is the pinned release asset; check it is reachable."
-            exit 1
-        }
-    }
-
-    # Get-FileHash returns uppercase hex and the pin above is lowercase, which is
-    # fine: -ne on strings is case-insensitive in PowerShell. The pin is kept in
-    # the case that sha256sum and GitHub print, so it can be pasted either way.
-    $CbcActualSha = (Get-FileHash -Path $CbcZip -Algorithm SHA256).Hash
-    if ($CbcActualSha -ne $CbcSha256) {
-        Write-Fail "the CBC download does not match its expected checksum."
-        Write-Note "expected: $CbcSha256"
-        Write-Note "got:      $CbcActualSha"
-        Write-Note "delete $CbcZip and run again."
-        exit 1
-    }
-
-    Write-Step "unpacking CBC $CbcVersion"
-    Expand-Archive -Path $CbcZip -DestinationPath $CbcPrefix -Force
-    Write-Note "into: $CbcPrefix"
-}
-
-# The archives are named the autotools way -- libCbc.lib, libCbcSolver.lib -- but
-# cbc.pc asks for -lCbc, and rustc on MSVC turns that straight into the filename
-# Cbc.lib. Nothing in between translates: the first attempt died on
-# "LNK1181: cannot open input file 'CbcSolver.lib'" with the right /LIBPATH
-# already on the command line. So each archive is copied to its MSVC spelling.
-#
-# This is what vcpkg does to the same sources, which is why its tree carries
-# Cbc.lib and even z.lib instead of zlib.lib. coinbrew would not have avoided it
-# either -- it builds through the same libtool and produces the same names.
-#
-# Copies rather than renames, so the tree still matches what was unpacked. It
-# sits outside the unpack branch above on purpose: a tree unpacked by an earlier
-# run is fixed by the next run rather than needing to be deleted by hand.
-$CbcLibDir = Join-Path $CbcPrefix 'lib'
-if (-not (Test-Path (Join-Path $CbcLibDir 'Cbc.lib'))) {
-    Write-Step "copying the CBC libraries to their MSVC names"
-    $CbcCopied = 0
-    foreach ($lib in Get-ChildItem -Path $CbcLibDir -Filter 'lib*.lib') {
-        $MsvcName = $lib.Name.Substring(3)
-        Copy-Item -Path $lib.FullName -Destination (Join-Path $CbcLibDir $MsvcName) -Force
-        $CbcCopied++
-    }
-    Write-Note "$CbcCopied libraries, libFoo.lib -> Foo.lib"
-}
-
-Write-Host
-
-# ---------------------------------------------------------------------------
 # The XlsxWriter wheel
 # ---------------------------------------------------------------------------
 
 # Fetched here, unpacked into the stage much further down. Downloading early is
-# the point: this is the only other thing on the network besides CBC, and
-# finding out that it is unreachable after a day of compiling would be a poor
-# way to learn it.
+# the point: finding out that PyPI is unreachable after hours of compiling would
+# be a poor way to learn it.
 
 if (Test-Path $XlsxwriterPath) {
     Write-Step "XlsxWriter $XlsxwriterVersion is already downloaded"
@@ -277,9 +168,9 @@ if (Test-Path $XlsxwriterPath) {
     Write-Step "downloading XlsxWriter $XlsxwriterVersion"
     Write-Note $XlsxwriterUrl
 
-    # curl.exe with the extension, and --fail, for the reasons given at CBC's
-    # download above: plain "curl" is an alias for Invoke-WebRequest, and
-    # without --fail an HTTP error page is written to the file with exit code 0.
+    # curl.exe, spelled with the extension because plain "curl" is a PowerShell
+    # alias for Invoke-WebRequest. --fail matters: without it an HTTP error page
+    # is written to the file and curl still exits 0.
     & curl.exe --fail --location --output $XlsxwriterPath $XlsxwriterUrl
 
     if ($LASTEXITCODE -ne 0) {
@@ -435,24 +326,21 @@ Write-Host
 # names the files the next steps depend on, so a failure is seen here rather
 # than an hour into the cargo build.
 
-Write-Step "the three prefixes"
+Write-Step "the two prefixes"
 Write-Note "vcpkg:    $Prefix"
 Write-Note "gvsbuild: $GtkPrefix"
-Write-Note "cbc:      $CbcPrefix"
 Write-Host
 
 # Reporting only. A tool that writes a warning to stderr while printing its
 # version must not abort the script the way 'Stop' would make it.
 $ErrorActionPreference = 'Continue'
 
-# cbc.pc is what generic/collo-cbc/build.rs probes for; gtk4.pc and libadwaita-1.pc are
-# what the gtk4 and libadwaita crates probe for. Each lives in its own prefix,
-# which is why all three directories go on PKG_CONFIG_PATH further down.
+# gtk4.pc and libadwaita-1.pc are what the gtk4 and libadwaita crates probe for.
+# HiGHS is compiled statically by highs-sys from bundled sources (no .pc file).
 #
 # python3 is not looked for: pyo3 finds Python through an interpreter rather than
 # pkg-config, so whether the port ships a .pc file says nothing either way.
 foreach ($group in @(
-    @{ Dir = (Join-Path $CbcPrefix 'lib\pkgconfig'); Files = @('cbc.pc') }
     @{ Dir = (Join-Path $GtkPrefix 'lib\pkgconfig'); Files = @('gtk4.pc', 'libadwaita-1.pc') }
 )) {
     foreach ($pc in $group.Files) {
@@ -525,11 +413,12 @@ Write-Host
 # $LASTEXITCODE below, which is what cargo actually promises.
 
 # One binary: collomatique-gtk4 is a multiplexed exe. The GUI re-executes itself
-# with --rpc-engine for the solver and Python workers, so this single build
-# already contains everything -- there is no second binary to produce.
+# with --rpc-engine for hosted Python workers (while the HiGHS solver runs
+# in-process), so this single build already contains everything -- there is no
+# second binary to produce.
 $CargoPackage = 'collomatique-gtk4'
 
-# Four environment variables are what connect the workspace to the three prefixes
+# Four environment variables are what connect the workspace to the two prefixes
 # above. They are set here rather than expected from the machine, so that a build
 # depends on this script and not on how a terminal happens to be configured, and
 # they are set on this process only -- nothing is written back to the machine.
@@ -539,19 +428,14 @@ $CargoPackage = 'collomatique-gtk4'
 # built rather than requiring one on PATH.
 $env:PKG_CONFIG = Join-Path $Prefix 'tools\pkgconf\pkgconf.exe'
 
-# Three directories, one per prefix. The separator is a semicolon -- this is a
+# Two directories, one per prefix. The separator is a semicolon -- this is a
 # native Windows pkgconf, and it splits the variable the way Windows splits PATH,
 # not the way Unix does.
 #
 # vcpkg's is still listed even though nothing in the workspace asks pkg-config for
 # Python: pkgconf resolves Requires: chains through this same path, so a future
 # port that others depend on is found without editing this line.
-#
-# CBC's comes first on purpose. An install root built before coin-or-cbc was
-# dropped from vcpkg.json may still hold the old "Version: devel" cbc.pc, and
-# pkgconf takes the first match in the path.
 $env:PKG_CONFIG_PATH = @(
-    (Join-Path $CbcPrefix 'lib\pkgconfig')
     (Join-Path $GtkPrefix 'lib\pkgconfig')
     (Join-Path $Prefix    'lib\pkgconfig')
 ) -join ';'
@@ -573,9 +457,120 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
+# highs-sys compiles the bundled HiGHS C++ solver via CMake during cargo build.
+# CMake >= 4.2 is required for the "Visual Studio 18 2026" generator that
+# cmake-rs picks when VS 2026 is installed. Check Kitware's standard install
+# under Program Files first so an older cmake bundled by another tool on PATH
+# cannot shadow it, and export CMAKE so cmake-rs invokes this exact binary.
+$CmakeMinVersion  = [version]'4.2'
+$CmakeDefaultPath = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+$CmakeCandidates  = @()
+if (Test-Path $CmakeDefaultPath -PathType Leaf) {
+    $CmakeCandidates += $CmakeDefaultPath
+}
+foreach ($cmd in @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue)) {
+    if ($cmd.Source -and ($CmakeCandidates -notcontains $cmd.Source)) {
+        $CmakeCandidates += $cmd.Source
+    }
+}
+$CmakePath    = $null
+$CmakeVersion = $null
+$CmakeSeen    = @()
+foreach ($exe in $CmakeCandidates) {
+    $line = (& $exe --version 2>$null | Select-Object -First 1)
+    $CmakeSeen += "$exe ($line)"
+    if ("$line" -match 'cmake version (\d+\.\d+(?:\.\d+)?)') {
+        $ver = [version]$Matches[1]
+        if ($ver -ge $CmakeMinVersion) {
+            $CmakePath    = $exe
+            $CmakeVersion = $ver
+            break
+        }
+    }
+}
+if (-not $CmakePath) {
+    Write-Fail "cmake >= $CmakeMinVersion is required (for the Visual Studio 18 2026 generator)."
+    if ($CmakeSeen.Count -gt 0) {
+        Write-Note "found only older cmake installation(s):"
+        foreach ($item in $CmakeSeen) { Write-Note "  $item" }
+    } else {
+        Write-Note "no cmake.exe found in $CmakeDefaultPath or PATH."
+    }
+    Write-Note "run pkgs\windows\bootstrap.ps1 to install/upgrade Kitware.CMake,"
+    Write-Note "or open a new terminal if it has already run."
+    exit 1
+}
+$CmakeDir = Split-Path -Parent $CmakePath
+$env:PATH  = $CmakeDir + ';' + $env:PATH
+$env:CMAKE = $CmakePath
+
+# highs-sys also runs bindgen, which loads libclang.dll. Honor LIBCLANG_PATH if
+# already set; otherwise fall back to the default LLVM install or beside clang.
+$LibClangDir = $null
+$LibClangEnv = [Environment]::GetEnvironmentVariable('LIBCLANG_PATH')
+if ($LibClangEnv) {
+    if (Test-Path $LibClangEnv -PathType Leaf) {
+        $LibClangDir = Split-Path -Parent $LibClangEnv
+    } elseif (Test-Path (Join-Path $LibClangEnv 'libclang.dll')) {
+        $LibClangDir = $LibClangEnv
+    }
+}
+if (-not $LibClangDir) {
+    $LlvmDefaultDir = Join-Path $env:ProgramFiles 'LLVM\bin'
+    if (Test-Path (Join-Path $LlvmDefaultDir 'libclang.dll')) {
+        $LibClangDir = $LlvmDefaultDir
+    } else {
+        $ClangCmd = Get-Command clang -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($ClangCmd) {
+            $ClangDir = Split-Path -Parent $ClangCmd.Source
+            if (Test-Path (Join-Path $ClangDir 'libclang.dll')) {
+                $LibClangDir = $ClangDir
+            }
+        }
+    }
+}
+if (-not $LibClangDir) {
+    Write-Fail "libclang.dll was not found (checked LIBCLANG_PATH, $(Join-Path $env:ProgramFiles 'LLVM\bin'), and PATH)."
+    Write-Note "highs-sys runs bindgen, which needs LLVM's libclang. Run pkgs\windows\bootstrap.ps1,"
+    Write-Note "or set LIBCLANG_PATH to the directory containing libclang.dll."
+    exit 1
+}
+$env:LIBCLANG_PATH = $LibClangDir
+
+# bindgen parses highs_c_api.h with libclang; if INCLUDE is unset outside
+# vcvars64.bat, older LLVM builds may not auto-detect VS 2026's MSVC/SDK header
+# paths. Populate INCLUDE only from VS 18's vcvars64.bat when unset.
+if (-not [Environment]::GetEnvironmentVariable('INCLUDE')) {
+    $VsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $VsWhere -PathType Leaf) {
+        $VsPath = & $VsWhere -products '*' -version '[18.0,19.0)' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath -latest 2>$null | Select-Object -First 1
+        if ($VsPath) {
+            $VcVars = Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat'
+            if (Test-Path $VcVars -PathType Leaf) {
+                $env:_COLLO_VCVARS = $VcVars
+                try {
+                    $incLine = & cmd.exe /d /c 'call "%_COLLO_VCVARS%" >nul 2>&1 && set INCLUDE' 2>$null |
+                        Where-Object { $_ -like 'INCLUDE=*' } |
+                        Select-Object -First 1
+                    if ($incLine) {
+                        $env:INCLUDE = $incLine.Substring('INCLUDE='.Length)
+                    }
+                } finally {
+                    Remove-Item Env:_COLLO_VCVARS -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+}
+
 Write-Step "building $CargoPackage (release)"
 Write-Note "PKG_CONFIG_PATH: $env:PKG_CONFIG_PATH"
 Write-Note "PYO3_PYTHON:     $env:PYO3_PYTHON"
+Write-Note "cmake:           $CmakePath ($CmakeVersion)"
+Write-Note "LIBCLANG_PATH:   $env:LIBCLANG_PATH"
 Write-Note "target dir:      $CargoTarget"
 Write-Host
 

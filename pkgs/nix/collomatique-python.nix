@@ -9,7 +9,7 @@
     lib,
     rustPlatform,
     buildPythonPackage,
-    cbc,
+    cmake,
     wayland,
     pkg-config,
     collomatique,
@@ -46,11 +46,16 @@ buildPythonPackage {
     # Where the maturin manifest is.
     buildAndTestSubdir = "colloscopes/python";
 
+    # `cmake` is only needed by Cargo build scripts (`highs-sys`), not as a
+    # top-level CMake configure phase for the Python package.
+    dontUseCmakeConfigure = true;
+
     nativeBuildInputs = [
         rustPlatform.cargoSetupHook
         rustPlatform.maturinBuildHook
-        # `collo-cbc` is in this crate's dependency graph, through the solver.
+        # `highs-sys` (via `collo-highs`) uses `cmake` and `bindgen` to build HiGHS from source.
         rustPlatform.bindgenHook
+        cmake
         pkg-config
     ];
 
@@ -59,15 +64,8 @@ buildPythonPackage {
     # native file dialogs of the `dialogs` submodule, which ask the desktop's
     # portal for a window rather than opening one.
     buildInputs = [
-        cbc
         wayland
     ];
-
-    # The last rung of `colloscopes/python/src/engine.rs`, baked in at compile time: a
-    # solve run from this module re-executes exactly the collomatique it was
-    # built against, with nobody having to name a binary. The store path ends
-    # up inside the compiled module, so it is a real dependency and stays.
-    env.COLLOMATIQUE_DEFAULT_ENGINE = "${collomatique}/bin/collomatique";
 
     # The test suite is run from the dev shell, not from the package build.
     doCheck = false;

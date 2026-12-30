@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use collomatique_ilp::linexpr::LinExpr;
-use collomatique_ilp::solvers::{Solver, SolverModel, collo_cbc::ColloCbcSolver};
+use collomatique_ilp::solvers::{Solver, SolverModel, collo_highs::ColloHighsSolver};
 use collomatique_ilp::{BuildError as IlpBuildError, Objective, ObjectiveSense, Variable};
 
 use collomatique_ilp_modeler::{ConstraintSource, ExtraVar, InternalVar, Modeler, Var};
@@ -354,7 +354,7 @@ fn filter_roundtrip_drops_dead_extras() {
     assert!(!extras.contains(&"t".to_string()), "t should be dropped");
 
     // The minimal sub-problem still solves.
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(rebuilt.problem())
         .solve()
         .expect("solvable");

@@ -71,6 +71,28 @@ assert checker_text.rstrip().endswith("ENDATA")
 assert checker_text != anchored_text
 assert len(checker_text) < len(anchored_text)
 
+
+def column_obj_entries(mps_text):
+    in_columns = False
+    entries = []
+    for line in mps_text.splitlines():
+        if line == "COLUMNS":
+            in_columns = True
+            continue
+        if in_columns:
+            if not line.startswith(" "):
+                break
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == "obj":
+                entries.append(parts)
+    return entries
+
+
+# The anchored export writes objective coefficients in COLUMNS, while the
+# checker export strips all objective terms and writes none.
+assert len(column_obj_entries(anchored_text)) > 0
+assert len(column_obj_entries(checker_text)) == 0
+
 # ------------------------------------------------------ what the config is for
 
 # A group list that keeps the groups it has leaves the solver less to work out,

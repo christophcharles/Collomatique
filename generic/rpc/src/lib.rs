@@ -1,12 +1,11 @@
 //! rpc module
 //!
 //! This module contains the code to run an rpc server
-//! as well as the necessary RCP messages
+//! as well as the necessary RPC messages.
 //!
-//! What lives here is the half of the protocol that knows nothing about any
-//! particular problem: the transport, the ILP and strategy jobs, and the
-//! envelopes that carry them. An application plugs its own messages in through
-//! [`AppProtocol`].
+//! What lives here is the generic half of the protocol that knows nothing about
+//! any particular application: the transport and the envelopes that carry
+//! messages. An application plugs its own messages in through [`AppProtocol`].
 
 use std::fmt::Debug;
 use std::sync::{Mutex, OnceLock};
@@ -15,18 +14,6 @@ use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub mod channel;
-
-pub mod solver_msg;
-pub use solver_msg::{
-    IlpSolveRequest, SerializedIlpProblem, SolverIncumbentInfo, SolverMsg, SolverProgressData,
-    SolverResultData, SolverStatus,
-};
-
-pub mod strategy_msg;
-pub use strategy_msg::{
-    SerializedStrategyProgress, SerializedStrategyRequest, StrategyMsg, StrategyProgressRaw,
-    StrategyResultData, StrategyStatus,
-};
 
 /// Failure to decode an RPC message from its wire form.
 ///
@@ -51,16 +38,14 @@ impl RpcDecodeError {
 
 /// The application half of the protocol, plugged into the generic envelopes.
 ///
-/// A channel carries exactly one job from start to finish, so this parameter also
-/// records what kind of job it is. A channel that runs an ILP or a strategy and
-/// nothing else uses [`NoApp`], whose message type is uninhabited.
+/// A channel carries exactly one job from start to finish, so this parameter
+/// records the message types of that application protocol. Protocol-agnostic
+/// control frames — such as [`CompleteCmdMsg::GracefulExit`] sent by
+/// [`send_graceful_exit`] — use [`NoApp`], whose message type is uninhabited.
 ///
-/// The two ends of a channel need not agree on `P`, and in practice they do not:
-/// the GUI spawns an ILP worker as `NoApp` while the engine binary reads its init
-/// as the application's protocol, because the same binary also hosts Python
-/// scripts. That works because serde's external tagging makes the non-`App`
-/// variants serialize identically for every `P` — their payload types never
-/// mention it.
+/// Because serde's external tagging makes non-`App` variants serialize
+/// identically for every `P`, a worker can send `GracefulExit` via [`NoApp`]
+/// and any host decoding `CompleteCmdMsg<P>` will accept it seamlessly.
 ///
 /// The associated types are `Send + 'static` because an init message is handed to
 /// the host's channel thread, and answers are built from reader threads.
@@ -112,16 +97,12 @@ impl<'de> Deserialize<'de> for NoAppMsg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub enum InitMsg<P: AppProtocol> {
-    SolveIlp(SerializedIlpProblem),
-    RunStrategy(SerializedStrategyRequest),
     App(P::Init),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(bound = "")]
 pub enum CmdMsg<P: AppProtocol> {
-    Solver(SolverMsg),
-    Strategy(StrategyMsg),
     App(P::Cmd),
 }
 
@@ -131,8 +112,6 @@ pub enum ResultMsg<P: AppProtocol> {
     InvalidMsg,
     Ack,
     GlobalError(String),
-    SolverControl(bool),
-    StrategyControl(bool),
     App(P::Answer),
 }
 
@@ -260,4 +239,79 @@ pub fn send_graceful_exit() -> Result<(), RpcError> {
             .send(&CompleteCmdMsg::<NoApp>::GracefulExit.to_text_msg())?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestApp;
+
+    impl AppProtocol for TestApp {
+        type Init = String;
+        type Cmd = u32;
+        type Answer = Vec<String>;
+    }
+
+    #[test]
+    fn generic_envelopes_round_trip_and_graceful_exit_is_protocol_agnostic() {
+        // `send_graceful_exit` encodes with `NoApp`; any host protocol must decode it.
+        let exit_wire = CompleteCmdMsg::<NoApp>::GracefulExit.to_text_msg();
+        assert_eq!(
+            CompleteCmdMsg::<NoApp>::from_text_msg(&exit_wire).unwrap(),
+            CompleteCmdMsg::GracefulExit
+        );
+        assert_eq!(
+            CompleteCmdMsg::<TestApp>::from_text_msg(&exit_wire).unwrap(),
+            CompleteCmdMsg::GracefulExit
+        );
+
+        for generic in [
+            ResultMsg::<NoApp>::Ack,
+            ResultMsg::<NoApp>::InvalidMsg,
+            ResultMsg::<NoApp>::GlobalError("erreur test".to_string()),
+        ] {
+            let encoded = generic.to_text_msg();
+            assert_eq!(
+                ResultMsg::<NoApp>::from_text_msg(&encoded).unwrap(),
+                generic
+            );
+        }
+
+        let init = InitMsg::<TestApp>::App("hello".to_string());
+        assert_eq!(
+            InitMsg::<TestApp>::from_text_msg(&init.to_text_msg()).unwrap(),
+            init
+        );
+
+        let cmd = CompleteCmdMsg::<TestApp>::CmdMsg(CmdMsg::App(42));
+        assert_eq!(
+            CompleteCmdMsg::<TestApp>::from_text_msg(&cmd.to_text_msg()).unwrap(),
+            cmd
+        );
+
+        let answer = ResultMsg::<TestApp>::App(vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            ResultMsg::<TestApp>::from_text_msg(&answer.to_text_msg()).unwrap(),
+            answer
+        );
+
+        let err = ResultMsg::<TestApp>::from_text_msg("not json").unwrap_err();
+        assert_eq!(err, RpcDecodeError::InvalidJson("not json".to_string()));
+        assert_eq!(err.payload(), "not json");
+    }
+
+    #[test]
+    fn no_app_rejects_app_frames_on_deserialization() {
+        assert!(InitMsg::<NoApp>::from_text_msg(r#"{"App":null}"#).is_err());
+        assert!(CompleteCmdMsg::<NoApp>::from_text_msg(r#"{"CmdMsg":{"App":null}}"#).is_err());
+        assert!(ResultMsg::<NoApp>::from_text_msg(r#"{"App":null}"#).is_err());
+
+        let err = serde_json::from_str::<NoAppMsg>("null").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("this channel carries no application messages")
+        );
+    }
 }

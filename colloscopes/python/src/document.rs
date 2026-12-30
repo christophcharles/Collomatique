@@ -1277,10 +1277,10 @@ impl Document {
 
         let fixed_group_lists = config.fixed_group_lists(&inner.params, &inner.colloscope);
 
-        // Released for the duration: building the model of a whole colloscope
-        // is the longest thing this module does, and a script that watches it
-        // through `on_log` is watching a build that is really running.
-        let built = py.detach(|| config.build_model(&inner, &mut log));
+        // Released for the duration: building the configured IR of a whole
+        // colloscope runs off the GIL, and a script that watches it through
+        // `on_log` is watching a build that is really running.
+        let built = py.detach(|| config.build_ir(&inner, &mut log));
 
         // The callback's exception wins over whatever the build made of it:
         // the script asked for the lines and one of them was refused, so no
@@ -1293,7 +1293,7 @@ impl Document {
         // a solution is read against, and `inner` is this call's own copy — the
         // borrow that made it ended long ago, so moving them out is free.
         built
-            .map(|model| ColloscopeModel::new(model, inner.params, fixed_group_lists))
+            .map(|ir| ColloscopeModel::new(ir, inner.params, fixed_group_lists))
             .map_err(ModelBuildError::new_err)
     }
 

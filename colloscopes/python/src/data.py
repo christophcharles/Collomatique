@@ -33,7 +33,6 @@ if TYPE_CHECKING:
 
     from collomatique import (
         Color,
-        ConductorWarning,
         Enforcement,
         GroupList,
         GroupListId,
@@ -49,6 +48,7 @@ if TYPE_CHECKING:
         Slot,
         SlotId,
         SlotPairingRuleId,
+        SolverWarning,
         Student,
         StudentId,
         StudentNameFormat,
@@ -94,11 +94,7 @@ __all__ = [
     "PeriodSolveConfig",
     "GroupListSolveConfig",
     "ColloscopeSolveConfig",
-    "DefaultConfig",
-    "WarmStartConfig",
-    "IncrementalConfig",
-    "FuzzyConfig",
-    "ConductorStrategy",
+    "SolverOptions",
     "GroupListsGenerationRequest",
 ]
 
@@ -1253,174 +1249,59 @@ class ColloscopeSolveConfig:
 
 
 @dataclass
-class DefaultConfig:
-    """How the complete solve is run.
+class SolverOptions:
+    """How a solve is run: thread allocation, stopping mode, time limit, and seed.
 
-    The full branch-and-bound: it looks for the best colloscope it can find,
-    and it is the only substrategy that can prove there is no better one.
-    `ConductorStrategy(default_config=DefaultConfig())` is what enables it.
+    `model.solve(options)` takes one of these (defaulting to
+    `SolverOptions.optimize()` when omitted):
 
-    Both limits are counted in whole seconds. `time_limit` bounds the solve as
-    a whole; `incumbent_time_limit` bounds it from the moment it first holds a
-    colloscope, so a solve that finds one quickly and then grinds gives up
-    early. They are independent, and the solve ends at whichever deadline
-    comes first.
-
-    `None` is how "no limit" is said. `0` is not: it is refused when the
-    strategy is used, so that a limit and the absence of one never look alike.
-    """
-
-    time_limit: int | None = None
-    incumbent_time_limit: int | None = None
-
-
-@dataclass
-class WarmStartConfig:
-    """How the warm-start solve is run.
-
-    A first, cheap solve that looks only for *a* colloscope and not for a good
-    one; what it finds is handed to the solves that do optimise, as a place to
-    start. This is the one substrategy `ConductorStrategy()` enables on its
-    own.
-
-    `time_limit` bounds that search, in whole seconds, `None` for no limit and
-    `0` refused.
-    """
-
-    time_limit: int | None = None
-
-
-@dataclass
-class IncrementalConfig:
-    """How the incremental solve is run.
-
-    The other way to a first colloscope: the problem is solved in epochs, each
-    one anchored to what the epoch before it decided, which usually reaches a
-    better starting point than a warm start does. The two fill the same role,
-    so enabling both is redundant — `ConductorStrategy.optimize()` uses this
-    one alone.
-
-    `l1_weight` is what one step away from the previous epoch's decisions
-    costs: the larger it is, the stickier those decisions.
-    `distance_tolerance` is how close to the best an epoch has to get before
-    it may stop; `0.0` asks every epoch to be solved to proven optimality.
-    Both refuse a negative or non-finite number when the strategy is used.
-
-    `epoch_time_limit` and `epoch_incumbent_time_limit` bound each epoch, in
-    whole seconds, and the clock starts again at every epoch. `None` is no
-    limit, `0` is refused.
-    """
-
-    l1_weight: float = 1000.0
-    distance_tolerance: float = 10.0
-    epoch_time_limit: int | None = None
-    epoch_incumbent_time_limit: int | None = 60
-
-
-@dataclass
-class FuzzyConfig:
-    """How the fuzzy exploration is run.
-
-    What fills the worker slots the complete solve leaves idle: it perturbs
-    the colloscope in hand at random, repairs what the perturbation broke, and
-    keeps the result if it is better. It needs a colloscope to start from, so
-    it only means something next to a substrategy that produces one.
-
-    `fuzzy_sigma` is how hard each perturbation pushes — the default nudges
-    about one binary variable in eighty. `find_closest_tolerance` is how close
-    to the perturbed point the repair has to land before it may stop. Both
-    refuse a negative or non-finite number when the strategy is used.
-
-    `time_limit` and `incumbent_time_limit` bound each repair, in whole
-    seconds, `None` for no limit and `0` refused.
-    """
-
-    fuzzy_sigma: float = 0.2
-    find_closest_tolerance: float = 10.0
-    time_limit: int | None = None
-    incumbent_time_limit: int | None = None
-
-
-@dataclass
-class ConductorStrategy:
-    """How a solve is run: which substrategies, on how many worker slots.
-
-    `model.solve(strategy)` takes one of these:
-
-        strategy = clm.ConductorStrategy.optimize()
-        run = model.solve(strategy)
+        options = clm.SolverOptions.optimize()
+        run = model.solve(options)
         outcome = run.wait()
 
-    Each `*_config` field both enables its substrategy and tunes it: `None`
-    disables it, an object enables it. `worker_count` is how many of them may
-    run at once; it counts from 1, and `0` is refused when the strategy is
-    used.
+    `heuristic_threads` and `highs_threads` control the number of threads given
+    to the IR heuristic portfolio and to the in-process HiGHS exact solver:
+    `None` leaves the allocation automatic, `0` disables that engine, and a
+    positive integer requests that exact thread count. Setting both to `0` is
+    refused when the options are used.
 
-    `ConductorStrategy()` is the application's « Recherche simple » — one
-    worker, warm-start only, which finds a colloscope and stops there. The two
-    classmethods below are the application's own presets.
+    `stop_on_first_solution` stops the IR heuristic as soon as the first valid
+    colloscope is found. With automatic thread allocation (`heuristic_threads`
+    and `highs_threads` both `None`), enabling it selects 1 heuristic thread and
+    disables HiGHS, matching the application's configuration dialog.
 
-    `warm_start_incumbent` says what the run does with a ready-made solution
-    handed to it as a warm start: `True` evaluates it against the model and
-    adopts it as the initial incumbent if it holds up, `False` leaves it its
-    weaker role of a hint each worker starts from. A solve run from here hands
-    no warm start over, so the field changes nothing today; it is here because
-    a strategy built in a script is the application's structure, whole.
-
-    A strategy is not stored on the model. It is an argument, and every solve
-    takes its own.
+    `time_limit` bounds the solve in whole seconds (`None` for no limit, `0`
+    refused). `seed` fixes the PRNG seed of the IR heuristic (`None` picks a
+    fresh seed per run).
     """
 
-    worker_count: int = 1
-    default_config: DefaultConfig | None = None
-    warm_start_config: WarmStartConfig | None = field(default_factory=WarmStartConfig)
-    incremental_config: IncrementalConfig | None = None
-    fuzzy_config: FuzzyConfig | None = None
-    warm_start_incumbent: bool = True
+    heuristic_threads: int | None = None
+    highs_threads: int | None = None
+    stop_on_first_solution: bool = False
+    time_limit: int | None = None
+    seed: int | None = None
 
     @classmethod
-    def search(cls) -> ConductorStrategy:
-        """The « Recherche simple » preset: find a colloscope, fast.
-
-        Built on the rust side, out of the structure the application itself
-        opens its dialog with, and handed back as a plain `ConductorStrategy`
-        a script may then edit. So this cannot drift from the application: it
-        *is* the application's preset.
-        """
-        import collomatique
-
-        return collomatique._conductor_search()
+    def optimize(cls) -> SolverOptions:
+        """Préréglage « Optimisation complète » : hybride auto IR + HiGHS multicoeur, sans limite de temps."""
+        return cls()
 
     @classmethod
-    def optimize(cls) -> ConductorStrategy:
-        """The « Optimisation complète » preset, sized to this machine.
+    def search(cls) -> SolverOptions:
+        """Préréglage « Recherche simple » : 1 fil heuristique IR, arrêt à la 1re solution, sans HiGHS."""
+        return cls(heuristic_threads=1, highs_threads=0, stop_on_first_solution=True)
 
-        The application's other preset, built the same way — everything on
-        except the warm start, which the incremental solve replaces. Its
-        worker count follows the number of cores this machine reports, so it
-        is not the same number everywhere.
+    def warnings(self) -> tuple[SolverWarning, ...]:
+        """What is worth flagging about these options, seen before anything runs.
+
+        A tuple of `SolverWarning` members, empty when there is nothing to say,
+        in a fixed order. These are the same non-blocking diagnostics the
+        application's configuration dialog shows, and `str()` of one is the
+        French sentence it shows.
         """
         import collomatique
 
-        return collomatique._conductor_optimize()
-
-    def warnings(self) -> tuple[ConductorWarning, ...]:
-        """What is wrong with this strategy, seen before anything runs.
-
-        A tuple of `ConductorWarning` members, empty when there is nothing to
-        say, in a fixed order. These are the very remarks the application's
-        solve dialog shows, and `str()` of one is the sentence it shows:
-
-            for w in strategy.warnings():
-                print(w)
-
-        None of them stops a solve. A strategy that warns still runs — a
-        warning says the setup wastes work or never proves it is done, and
-        what to do about that is the script's call.
-        """
-        import collomatique
-
-        return collomatique._conductor_warnings(self)
+        return collomatique._solver_warnings(self)
 
 
 @dataclass

@@ -1,6 +1,6 @@
 use super::*;
 
-use collomatique_ilp_modeler::MinimalBlame;
+use collomatique_model_ir::MinimalBlame;
 use collomatique_state_colloscopes::ids::{Id, StudentId, SubjectId};
 
 use crate::ids::GroupNum;

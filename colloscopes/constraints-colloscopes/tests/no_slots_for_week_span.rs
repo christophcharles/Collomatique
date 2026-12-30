@@ -17,12 +17,13 @@
 //! * a subject whose slot is excluded on *every* week of the year, so the
 //!   whole-year row is a `geq(count_min)`.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_constraints_colloscopes::{
-    ColloscopeModel, ConstraintDesc, ConstraintSource, InfeasibleConstraint, ProgressiveConstraint,
-    build_model,
+    ColloscopeIrModel, ConstraintDesc, InfeasibleConstraint, ProgressiveConstraint,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
@@ -265,21 +266,17 @@ fn build_document() -> Built {
 
 /// Every `NoSlotsForWeekSpan` row `subject` carries, as
 /// `(first_week, last_week, required_count)`.
-fn no_slots_rows(model: &ColloscopeModel, subject: SubjectId) -> Vec<(usize, usize, u32)> {
-    model
-        .problem()
-        .get_constraints()
+fn no_slots_rows(ir: &ColloscopeIrModel, subject: SubjectId) -> Vec<(usize, usize, u32)> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level0(
-                InfeasibleConstraint::NoSlotsForWeekSpan {
-                    subject: s,
-                    first_week,
-                    last_week,
-                    required_count,
-                    ..
-                },
-            )) if *s == subject => Some((first_week.0, last_week.0, *required_count)),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level0(InfeasibleConstraint::NoSlotsForWeekSpan {
+                subject: s,
+                first_week,
+                last_week,
+                required_count,
+                ..
+            }) if *s == subject => Some((first_week.0, last_week.0, *required_count)),
             _ => None,
         })
         .collect()
@@ -287,20 +284,16 @@ fn no_slots_rows(model: &ColloscopeModel, subject: SubjectId) -> Vec<(usize, usi
 
 /// Every `(first_week, last_week)` a `PeriodicityInterrogationCountExact` row
 /// covers for `subject`.
-fn exact_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
-    model
-        .problem()
-        .get_constraints()
+fn exact_count_windows(ir: &ColloscopeIrModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level3(
-                ProgressiveConstraint::PeriodicityInterrogationCountExact {
-                    subject: s,
-                    first_week,
-                    last_week,
-                    ..
-                },
-            )) if *s == subject => Some((first_week.0, last_week.0)),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level3(ProgressiveConstraint::PeriodicityInterrogationCountExact {
+                subject: s,
+                first_week,
+                last_week,
+                ..
+            }) if *s == subject => Some((first_week.0, last_week.0)),
             _ => None,
         })
         .collect()
@@ -308,20 +301,16 @@ fn exact_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<
 
 /// Every `(first_week, last_week)` a `PeriodicityInterrogationCountMin` row
 /// covers for `subject`.
-fn min_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
-    model
-        .problem()
-        .get_constraints()
+fn min_count_windows(ir: &ColloscopeIrModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level3(
-                ProgressiveConstraint::PeriodicityInterrogationCountMin {
-                    subject: s,
-                    first_week,
-                    last_week,
-                    ..
-                },
-            )) if *s == subject => Some((first_week.0, last_week.0)),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level3(ProgressiveConstraint::PeriodicityInterrogationCountMin {
+                subject: s,
+                first_week,
+                last_week,
+                ..
+            }) if *s == subject => Some((first_week.0, last_week.0)),
             _ => None,
         })
         .collect()
@@ -330,48 +319,48 @@ fn min_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(u
 #[test]
 fn empty_block_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
     assert_eq!(
-        no_slots_rows(&model, built.info),
+        no_slots_rows(&ir, built.info),
         vec![(2, 3, 1); STUDENT_COUNT],
         "the second block holds no slot-week, so every enrolled student should get \
          a marker naming that span",
     );
     assert!(
-        !exact_count_windows(&model, built.info).contains(&(2, 3)),
+        !exact_count_windows(&ir, built.info).contains(&(2, 3)),
         "the marker replaces the count row it stands for, and that row would be an \
          empty sum forced to one: {:?}",
-        exact_count_windows(&model, built.info),
+        exact_count_windows(&ir, built.info),
     );
 }
 
 #[test]
 fn slotless_year_gets_a_no_slots_row() {
     let built = build_document();
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
     assert_eq!(
-        no_slots_rows(&model, built.year),
+        no_slots_rows(&ir, built.year),
         vec![(0, WEEK_COUNT - 1, 1); STUDENT_COUNT],
         "the subject's only slot is switched off on every week, so the whole-year \
          minimum should be reported as an empty span",
     );
     assert!(
-        min_count_windows(&model, built.year).is_empty(),
+        min_count_windows(&ir, built.year).is_empty(),
         "the marker replaces the minimum row it stands for: {:?}",
-        min_count_windows(&model, built.year),
+        min_count_windows(&ir, built.year),
     );
 }
 
 #[test]
 fn healthy_block_keeps_its_count_row() {
     let built = build_document();
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
     assert!(
-        exact_count_windows(&model, built.info).contains(&(0, 1)),
+        exact_count_windows(&ir, built.info).contains(&(0, 1)),
         "the first block does hold slot-weeks, so it should keep its count row: {:?}",
-        exact_count_windows(&model, built.info),
+        exact_count_windows(&ir, built.info),
     );
 }

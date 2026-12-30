@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use collomatique_ilp::linexpr::LinExpr;
-use collomatique_ilp::solvers::{Solver, SolverModel, collo_cbc::ColloCbcSolver};
+use collomatique_ilp::solvers::{Solver, SolverModel, collo_highs::ColloHighsSolver};
 use collomatique_ilp::{Objective, ObjectiveSense, Variable};
 
 use collomatique_ilp_modeler::{
@@ -42,7 +42,7 @@ fn trivial_problem() {
     m.add_constraint((&a + &b).leq(&LinExpr::constant(1.0)), "a+b<=1".into());
     m.add_objective(1.0, Objective::new(a + b, ObjectiveSense::Maximize));
     let model = m.build(&()).unwrap();
-    let solver = ColloCbcSolver::new();
+    let solver = ColloHighsSolver::new();
     let cfg = solver
         .build_model(model.problem())
         .solve()
@@ -80,7 +80,7 @@ fn referenced_extra_runs() {
     );
     let model = m.build(&()).unwrap();
     assert!(*ran.lock().unwrap());
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -142,7 +142,7 @@ fn extra_chain() {
         "ax=1".into(),
     );
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -361,7 +361,7 @@ fn fix_undeclared_variable() {
         },
     );
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -391,7 +391,7 @@ fn fixer_chain_first_wins() {
         },
     );
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -428,7 +428,7 @@ fn fix_in_extra_closure() {
         },
     );
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -465,7 +465,7 @@ fn reconstruction_basic() {
     let model = m.build(&()).unwrap();
 
     // Solve the main problem.
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -475,7 +475,7 @@ fn reconstruction_basic() {
     // Reconstruct from base values.
     let base_values = HashMap::from([("a".to_string(), av), ("b".to_string(), bv)]);
     let recon_pb = model.reconstruction_problem(&base_values).unwrap();
-    let recon_cfg = ColloCbcSolver::new()
+    let recon_cfg = ColloHighsSolver::new()
         .build_model(&recon_pb)
         .solve()
         .expect("solvable");
@@ -534,7 +534,7 @@ fn reconstruction_with_fixed_vars() {
     // Reconstruct with a=1 only (c was fixed, not a base var).
     let base_values = HashMap::from([("a".to_string(), 1.0)]);
     let recon_pb = model.reconstruction_problem(&base_values).unwrap();
-    let recon_cfg = ColloCbcSolver::new()
+    let recon_cfg = ColloHighsSolver::new()
         .build_model(&recon_pb)
         .solve()
         .expect("solvable");
@@ -663,7 +663,7 @@ fn from_described_creates_modeler_testvar() {
     m.add_constraint((&x + &y).leq(&LinExpr::constant(1.0)), "x+y<=1".into());
     m.add_objective(1.0, Objective::new(x + y, ObjectiveSense::Maximize));
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -683,7 +683,7 @@ fn from_described_auto_fixes_via_check_fix() {
     m.add_constraint((&x + &z).leq(&LinExpr::constant(1.0)), "x+z<=1".into());
     m.add_objective(1.0, Objective::new(x, ObjectiveSense::Maximize));
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -705,7 +705,7 @@ fn from_described_additional_fixer_composes() {
     // Shouldn't break anything — the check_fix fixer handles Z.
     m.add_fixer(|_b: &TestVar, _env: &()| None);
     let model = m.build(&()).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -754,7 +754,7 @@ fn from_described_creates_modeler() {
     m.add_constraint((&a + &b).leq(&LinExpr::constant(1.0)), "a+b<=1".into());
     m.add_objective(1.0, Objective::new(a + b, ObjectiveSense::Maximize));
     let model = m.build(&env).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -774,7 +774,7 @@ fn from_described_fixes_via_env() {
     m.add_constraint((&a + &c).leq(&LinExpr::constant(1.0)), "a+c<=1".into());
     m.add_objective(1.0, Objective::new(a, ObjectiveSense::Maximize));
     let model = m.build(&env).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -792,7 +792,7 @@ fn describe_var_via_from_described() {
     m.add_constraint((&a + &c).leq(&LinExpr::constant(1.0)), "a+c<=1".into());
     m.add_objective(1.0, Objective::new(a, ObjectiveSense::Maximize));
     let model = m.build(&env).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -917,7 +917,7 @@ fn derive_integration_from_described() {
     m.add_constraint((&s0 + &s1).leq(&LinExpr::constant(1.0)), "s0+s1<=1".into());
     m.add_objective(1.0, Objective::new(s0 + s1, ObjectiveSense::Maximize));
     let model = m.build(&env).unwrap();
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -1090,7 +1090,7 @@ fn checker_reconstruction_basic() {
 
     let base_values = HashMap::from([("a".to_string(), 0.0), ("b".to_string(), 1.0)]);
     let checker_recon = model.checker_reconstruction_problem(&base_values).unwrap();
-    let recon_cfg = ColloCbcSolver::new()
+    let recon_cfg = ColloHighsSolver::new()
         .build_model(&checker_recon)
         .solve()
         .expect("solvable");
@@ -1155,7 +1155,7 @@ fn model_desc_round_trip_preserves_solution() {
     let model = m.build(&()).unwrap();
 
     // Solve the original model.
-    let original_cfg = ColloCbcSolver::new()
+    let original_cfg = ColloHighsSolver::new()
         .build_model(model.problem())
         .solve()
         .expect("solvable");
@@ -1168,7 +1168,7 @@ fn model_desc_round_trip_preserves_solution() {
     let (rebuilt_model, subprocess_var_order) = model_desc.to_model();
 
     // Subprocess solves and encodes solution as Vec<f64> using var_order.
-    let rebuilt_cfg = ColloCbcSolver::new()
+    let rebuilt_cfg = ColloHighsSolver::new()
         .build_model(rebuilt_model.problem())
         .solve()
         .expect("solvable");
@@ -1221,7 +1221,7 @@ fn from_model_problem_basic_round_trip() {
     );
 
     // Same optimum.
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model2.problem())
         .solve()
         .expect("solvable");
@@ -1283,7 +1283,7 @@ fn from_model_problem_with_extra_and_helper() {
     assert_eq!(count_roles(&model2), (2, 1, 1));
 
     // Same optimum, and s is still tied to a + b.
-    let cfg = ColloCbcSolver::new()
+    let cfg = ColloHighsSolver::new()
         .build_model(model2.problem())
         .solve()
         .expect("solvable");
@@ -1319,7 +1319,9 @@ fn from_model_problem_checker_round_trip() {
         model.checker_problem().get_variables().len(),
         model2.problem().get_variables().len()
     );
-    let cfg = ColloCbcSolver::new().build_model(model2.problem()).solve();
+    let cfg = ColloHighsSolver::new()
+        .build_model(model2.problem())
+        .solve();
     assert!(cfg.is_some(), "rebuilt checker problem should be feasible");
 }
 

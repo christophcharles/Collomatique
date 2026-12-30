@@ -15457,12 +15457,11 @@ fn the_solve_config_crosses_the_boundary() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// One strategy a script built, extracted the way a solve will extract it
-///
-/// Not [extracted]: the strategy family is not a [collomatique_python::data::Value]
-/// — it names no entity, so it needs no document — and its door is an inherent
-/// method rather than a trait one.
-fn strategy(globals: &Py<PyDict>, name: &str) -> collomatique_strategies::ConductorStrategy {
+/// One `SolverOptions` a script built, extracted the way `model.solve` will extract it
+fn solver_options(
+    globals: &Py<PyDict>,
+    name: &str,
+) -> collomatique_python::data::ParsedSolverOptions {
     Python::attach(|py| {
         let value = globals
             .bind(py)
@@ -15470,19 +15469,15 @@ fn strategy(globals: &Py<PyDict>, name: &str) -> collomatique_strategies::Conduc
             .expect("looking up a global should not fail")
             .unwrap_or_else(|| panic!("the script sets `{name}`"));
 
-        collomatique_python::data::ConductorStrategy::from_py(&value).unwrap_or_else(|e| {
+        collomatique_python::data::SolverOptions::from_py(&value).unwrap_or_else(|e| {
             e.print(py);
             panic!("`{name}` should extract")
         })
     })
 }
 
-/// How extracting one strategy the script built was refused
-///
-/// The mirror of [refused], for the same reason [strategy] is the mirror of
-/// [extracted]: the class name and the message both, since a test that only
-/// checked the class would not notice a message naming the wrong field.
-fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
+/// How extracting one `SolverOptions` the script built was refused
+fn refused_solver_options(globals: &Py<PyDict>, name: &str) -> (String, String) {
     Python::attach(|py| {
         let value = globals
             .bind(py)
@@ -15490,8 +15485,8 @@ fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
             .expect("looking up a global should not fail")
             .unwrap_or_else(|| panic!("the script sets `{name}`"));
 
-        let error = collomatique_python::data::ConductorStrategy::from_py(&value)
-            .expect_err("this strategy is one the boundary must refuse");
+        let error = collomatique_python::data::SolverOptions::from_py(&value)
+            .expect_err("these options must be refused at the boundary");
 
         (
             error
@@ -15504,251 +15499,205 @@ fn refused_strategy(globals: &Py<PyDict>, name: &str) -> (String, String) {
     })
 }
 
-/// The conductor strategy crosses the boundary whole, and refuses what means
-/// nothing
-///
-/// The whole vocabulary, extracted the way `model.solve` will extract it. No
-/// document is opened: a strategy says how a solve is run and names no entity,
-/// which is exactly why this family is the one that is not a `Value`.
+/// `SolverOptions` crosses the boundary whole, and refuses invalid values
 #[test]
-fn the_conductor_strategy_crosses_the_boundary() {
-    use collomatique_strategies::{
-        ConductorStrategy as RawConductorStrategy, DefaultConfig, FuzzyConfig, IncrementalConfig,
-        WarmStartConfig,
-    };
-    use collomatique_time::TimeLimit;
+fn the_solver_options_cross_the_boundary() {
+    use collomatique_python::data::ParsedSolverOptions;
 
-    let globals = run(include_str!("scripts/strategy.py"), |_| Ok(()));
+    let globals = run(include_str!("scripts/solver_options.py"), |_| Ok(()));
 
-    let count = |value: u32| NonZeroU32::new(value).expect("the test writes non-zero counts");
-    let seconds = |value: u32| TimeLimit::seconds(count(value));
-
-    // The default pin: `clm.ConductorStrategy()` is the application's own
-    // « Recherche simple » — one worker, warm-start only.
-    assert_eq!(strategy(&globals, "bare"), RawConductorStrategy::default());
-
-    // And each bare sub-config is its own model default, which is what pins
-    // the numbers written out in `data.py` — `epoch_incumbent_time_limit=60`
-    // and the rest of them.
     assert_eq!(
-        strategy(&globals, "all_bare"),
-        RawConductorStrategy {
-            worker_count: count(1),
-            default_config: Some(DefaultConfig::default()),
-            warm_start_config: Some(WarmStartConfig::default()),
-            incremental_config: Some(IncrementalConfig::default()),
-            fuzzy_config: Some(FuzzyConfig::default()),
-            warm_start_incumbent: true,
+        solver_options(&globals, "bare"),
+        ParsedSolverOptions::optimize()
+    );
+    assert_eq!(
+        solver_options(&globals, "optimize"),
+        ParsedSolverOptions::optimize()
+    );
+    assert_eq!(
+        solver_options(&globals, "search"),
+        ParsedSolverOptions::search()
+    );
+
+    let spelled_out = ParsedSolverOptions {
+        heuristic_threads: Some(2),
+        highs_threads: Some(4),
+        stop_on_first_solution: true,
+        time_limit_secs: Some(60),
+        seed: Some(42),
+    };
+    assert_eq!(solver_options(&globals, "spelled_out"), spelled_out);
+    assert_eq!(
+        solver_options(&globals, "exact_only"),
+        ParsedSolverOptions {
+            heuristic_threads: Some(0),
+            highs_threads: Some(2),
+            stop_on_first_solution: false,
+            time_limit_secs: Some(1),
+            seed: Some(0),
+        }
+    );
+    assert_eq!(
+        solver_options(&globals, "max_seed"),
+        ParsedSolverOptions {
+            heuristic_threads: Some(2),
+            highs_threads: Some(0),
+            stop_on_first_solution: false,
+            time_limit_secs: None,
+            seed: Some(u64::MAX),
         }
     );
 
-    // The presets are the application's own structures, converted. `optimize`
-    // asks this machine how many cores it has — and so does the rust side of
-    // this comparison, in the same process, so the two agree by construction
-    // rather than by luck.
-    assert_eq!(
-        strategy(&globals, "search"),
-        RawConductorStrategy::default()
-    );
-    assert_eq!(
-        strategy(&globals, "optimize"),
-        RawConductorStrategy::with_parallelism_defaults()
-    );
-
-    // A strategy that says something about everything it can, out and back.
-    let spelled_out = RawConductorStrategy {
-        worker_count: count(3),
-        default_config: Some(DefaultConfig {
-            time_limit: seconds(600),
-            incumbent_time_limit: seconds(120),
-        }),
-        warm_start_config: Some(WarmStartConfig {
-            time_limit: seconds(30),
-        }),
-        incremental_config: Some(IncrementalConfig {
-            l1_weight: 0.0,
-            distance_tolerance: 0.0,
-            epoch_time_limit: seconds(45),
-            epoch_incumbent_time_limit: TimeLimit::none(),
-        }),
-        fuzzy_config: Some(FuzzyConfig {
-            fuzzy_sigma: 0.0,
-            find_closest_tolerance: 2.5,
-            time_limit: TimeLimit::none(),
-            incumbent_time_limit: seconds(7),
-        }),
-        // The one field the presets never exercise the other way round, so the
-        // spelled-out strategy is where the non-default value is read.
-        warm_start_incumbent: false,
-    };
-    assert_eq!(strategy(&globals, "spelled_out"), spelled_out);
-
-    // And the other direction, which the presets exercise only for what they
-    // happen to hold: the value the boundary writes is one it reads back
-    // unchanged, the limits written as whole seconds included.
+    // Round-trip Rust -> Python -> Rust.
     Python::attach(|py| {
-        let value = collomatique_python::data::ConductorStrategy::to_py(py, &spelled_out)
-            .expect("a strategy should convert to python");
+        let value = collomatique_python::data::SolverOptions::to_py(py, &spelled_out)
+            .expect("SolverOptions should convert to python");
         assert_eq!(
-            collomatique_python::data::ConductorStrategy::from_py(&value)
-                .expect("and back out again"),
+            collomatique_python::data::SolverOptions::from_py(&value).expect("and back out again"),
             spelled_out
         );
     });
 
-    // The refusals, each with the sentence it raises. A solve runs on at least
-    // one worker, and a worker count is a count.
+    // `0 + 0` is refused with ValueError.
     assert_eq!(
-        refused_strategy(&globals, "no_worker"),
+        refused_solver_options(&globals, "both_zero"),
         (
             "ValueError".to_owned(),
-            "a ConductorStrategy's worker_count is at least 1, and 0 was given".to_owned(),
-        )
-    );
-    assert_eq!(
-        refused_strategy(&globals, "not_a_count"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy's worker_count is a number of slots, and 'x' is not one"
+            "a SolverOptions needs at least one active thread \
+             (heuristic_threads and highs_threads cannot both be 0)"
                 .to_owned(),
         )
     );
 
-    // The time limits: zero is refused rather than read as no limit, and the
-    // sentence says where no limit is said instead. The path names the field
-    // the script wrote, not the sub-config's own class.
-    assert_eq!(
-        refused_strategy(&globals, "zero_limit"),
-        (
-            "ValueError".to_owned(),
-            "a ConductorStrategy's warm_start_config.time_limit is at least one second, and None \
-             is how no limit is said"
-                .to_owned(),
-        )
-    );
-    for name in ["negative_limit", "not_a_limit"] {
-        let (kind, message) = refused_strategy(&globals, name);
-        assert_eq!(kind, "TypeError");
+    // Negative thread counts are ValueError; booleans/non-ints are TypeError.
+    for (name, field) in [
+        ("negative_heuristic", "heuristic_threads"),
+        ("negative_highs", "highs_threads"),
+    ] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "ValueError", "{name}: {message}");
         assert!(
-            message.starts_with(
-                "a ConductorStrategy's warm_start_config.time_limit is a number of seconds or \
-                 None, and "
-            ),
-            "{message}"
+            message.contains(field),
+            "{name} should name {field}: {message}"
+        );
+    }
+    for (name, field) in [
+        ("bool_heuristic", "heuristic_threads"),
+        ("bool_highs", "highs_threads"),
+        ("str_heuristic", "heuristic_threads"),
+        ("float_highs", "highs_threads"),
+        ("bad_stop", "stop_on_first_solution"),
+    ] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(
+            message.contains(field),
+            "{name} should name {field}: {message}"
         );
     }
 
-    // A price the solver pays cannot be negative, and a measurement cannot be
-    // infinite.
+    // Time limit: 0 is ValueError; negative/bool/str are TypeError.
     assert_eq!(
-        refused_strategy(&globals, "negative_weight"),
+        refused_solver_options(&globals, "zero_limit"),
         (
             "ValueError".to_owned(),
-            "a ConductorStrategy's incremental_config.l1_weight is zero or more, and -1 is \
-             negative"
+            "a SolverOptions's time_limit is at least one second, and None is how no limit is said"
                 .to_owned(),
         )
     );
-    assert_eq!(
-        refused_strategy(&globals, "infinite_sigma"),
-        (
-            "ValueError".to_owned(),
-            "a ConductorStrategy's fuzzy_config.fuzzy_sigma is a finite number, and inf is not one"
-                .to_owned(),
-        )
-    );
+    for name in ["negative_limit", "bool_limit", "str_limit"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(
+            message
+                .starts_with("a SolverOptions's time_limit is a number of seconds or None, and "),
+            "{name}: {message}"
+        );
+    }
 
-    // And the ordinary shapes of wrong: a sub-config is read by its fields, so
-    // what is refused is an object without them — an object that is nothing of
-    // the sort, and one carrying half of them.
-    assert_eq!(
-        refused_strategy(&globals, "not_a_config"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy is expected here, and 3 has no default_config.time_limit"
-                .to_owned(),
-        )
-    );
-    assert_eq!(
-        refused_strategy(&globals, "half_a_config"),
-        (
-            "TypeError".to_owned(),
-            "a ConductorStrategy is expected here, and a half-written config has no \
-             default_config.time_limit"
-                .to_owned(),
-        )
-    );
+    // Seed: negative / > u64::MAX are ValueError; bool/str are TypeError.
+    for name in ["negative_seed", "huge_seed"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "ValueError", "{name}: {message}");
+        assert!(message.contains("seed"), "{name}: {message}");
+    }
+    for name in ["bool_seed", "str_seed"] {
+        let (kind, message) = refused_solver_options(&globals, name);
+        assert_eq!(kind, "TypeError", "{name}: {message}");
+        assert!(message.contains("seed"), "{name}: {message}");
+    }
+
+    let (kind, message) = refused_solver_options(&globals, "not_an_options");
+    assert_eq!(kind, "TypeError");
+    assert!(message.contains("SolverOptions"), "{message}");
 }
 
-/// The conductor's preflight warnings, as a script reads them
-///
-/// The eight remarks of `ConductorStrategy.warnings()`: that they come out in
-/// the model's own order, that they compare and hash the way a script expects
-/// of a member, and that the sentence each one prints as is the very one the
-/// application's dialog shows — asserted against `ui-text`'s own function, so
-/// python cannot end up with a second set of words.
+/// Preflight warnings on `SolverOptions` match `collomatique-ui-text` verbatim
 #[test]
-fn the_conductor_warnings_are_preflight() {
-    use collomatique_strategies::{ConductorStrategy as RawConductorStrategy, ConductorWarning};
+fn the_solver_warnings_are_preflight() {
+    use collomatique_ui_text::solver::SolverWarning;
 
-    /// The eight warnings and the names python knows them by
-    ///
-    /// Written out rather than derived, since the point is to pin the two
-    /// halves of the conversion against each other: a match in `solve.rs`
-    /// would only agree with itself.
-    const NAMES: [(ConductorWarning, &str); 8] = [
-        (ConductorWarning::NoStrategyEnabled, "NO_STRATEGY_ENABLED"),
-        (ConductorWarning::NoOptimizing, "NO_OPTIMIZING"),
-        (ConductorWarning::NoSeed, "NO_SEED"),
-        (ConductorWarning::StarvedFuzzy, "STARVED_FUZZY"),
-        (ConductorWarning::WontFinish, "WONT_FINISH"),
-        (ConductorWarning::ColdFuzzy, "COLD_FUZZY"),
-        (ConductorWarning::RedundantWarmStart, "REDUNDANT_WARM_START"),
-        (ConductorWarning::OverwhelmedCpu, "OVERWHELMED_CPU"),
+    const NAMES: [(SolverWarning, &str); 3] = [
+        (
+            SolverWarning::FirstSolutionWithExactOnly,
+            "FIRST_SOLUTION_WITH_EXACT_ONLY",
+        ),
+        (
+            SolverWarning::SeedIgnoredWithoutHeuristic,
+            "SEED_IGNORED_WITHOUT_HEURISTIC",
+        ),
+        (
+            SolverWarning::ExceedsAvailableCpus,
+            "EXCEEDS_AVAILABLE_CPUS",
+        ),
     ];
 
-    let globals = run(include_str!("scripts/strategy_warnings.py"), |_| Ok(()));
+    let globals = run(include_str!("scripts/solver_warnings.py"), |_| Ok(()));
 
-    // The script asserted the shapes it could decide for itself. What is left
-    // is what only this side knows: the words, and the preset whose warnings
-    // depend on the machine the test runs on.
     assert_eq!(
         global::<BTreeMap<String, String>>(&globals, "sentences"),
         NAMES
             .into_iter()
             .map(|(warning, name)| (
                 name.to_owned(),
-                collomatique_ui_text::solver::conductor_warning_text(warning).to_owned(),
+                collomatique_ui_text::solver::solver_warning_text(warning).to_owned(),
             ))
             .collect::<BTreeMap<_, _>>(),
     );
 
-    // « Optimisation complète » says nothing about its shape, but on a machine
-    // with one or two cores its single slot is taken by the default worker and
-    // the fuzzers never get one. Which of the two it is, is the application's
-    // own answer, read here from the very structure the preset is built from.
-    let optimize = RawConductorStrategy::with_parallelism_defaults();
-    let named = |warning: ConductorWarning| {
-        NAMES
-            .into_iter()
-            .find_map(|(candidate, name)| (candidate == warning).then_some(name.to_owned()))
-            .expect("every warning has a python name")
-    };
     assert_eq!(
-        global::<Vec<String>>(&globals, "optimize_names"),
-        optimize
-            // As the script sees them: no solution is handed to a scripted solve.
-            .warnings(false)
-            .into_iter()
-            .map(named)
-            .collect::<Vec<_>>(),
+        global::<String>(&globals, "both_zero_error"),
+        "a SolverOptions needs at least one active thread \
+         (heuristic_threads and highs_threads cannot both be 0)",
     );
+}
 
-    // And a strategy that cannot be read at all is refused where it is read,
-    // with the sentence `solve` will refuse it with.
+/// In-process cooperative IR + HiGHS solve end-to-end inside Python:
+/// presets, default options, HiGHS logs, deterministic seed, cooperative stop,
+/// callback exceptions, Drop without deadlock, and INFEASIBLE detection.
+#[test]
+fn a_model_solves_in_process_with_ir_and_highs() {
+    use collomatique_ui_text::solver::SolveVerdict;
+
+    const STATUSES: [(SolveVerdict, &str); 5] = [
+        (SolveVerdict::Optimal, "OPTIMAL"),
+        (SolveVerdict::Feasible, "FEASIBLE"),
+        (SolveVerdict::Infeasible, "INFEASIBLE"),
+        (SolveVerdict::NoSolution, "NO_SOLUTION"),
+        (SolveVerdict::Error, "ERROR"),
+    ];
+
+    let globals = run(include_str!("scripts/solve_in_process.py"), |_| Ok(()));
+
     assert_eq!(
-        global::<String>(&globals, "malformed"),
-        "a ConductorStrategy's worker_count is at least 1, and 0 was given",
+        global::<BTreeMap<String, String>>(&globals, "status_sentences"),
+        STATUSES
+            .into_iter()
+            .map(|(verdict, name)| (
+                name.to_owned(),
+                collomatique_ui_text::solver::solve_verdict_text(verdict).to_owned(),
+            ))
+            .collect::<BTreeMap<_, _>>(),
     );
 }
 
@@ -15767,7 +15716,7 @@ fn the_conductor_warnings_are_preflight() {
 #[test]
 fn a_document_builds_its_colloscope_model() {
     use collomatique_constraints_colloscopes::{
-        GroupListRecompute, GroupListSolveData, SolveConfig,
+        GroupListRecompute, GroupListSolveData, IrStats, SolveConfig,
     };
 
     let dir = workspace("build-model");
@@ -15805,18 +15754,15 @@ fn a_document_builds_its_colloscope_model() {
         ..SolveConfig::default()
     };
     let built = free_config
-        .build_model(data.get_inner_data(), &mut |_line| {})
-        .expect("the fixture's model builds");
+        .build_ir(data.get_inner_data(), &mut |_line| {})
+        .expect("the fixture's IR builds");
     let stats = built.stats();
 
-    // The repr's two numbers, each summed over the three kinds the modeler
-    // distinguishes.
-    let counts = |stats: &collomatique_constraints_colloscopes::ModelStats| {
+    // The repr's two numbers: base variables + helper extras, and constraints.
+    let counts = |stats: &IrStats| {
         (
-            stats.base_variable_count + stats.constraint_extra_count + stats.objective_extra_count,
-            stats.user_constraint_count
-                + stats.constraint_defining_constraint_count
-                + stats.objective_defining_constraint_count,
+            stats.num_base_vars + stats.num_extras,
+            stats.num_constraints,
         )
     };
 
@@ -15833,9 +15779,9 @@ fn a_document_builds_its_colloscope_model() {
     );
 
     // The same, for the model the anchored config builds. The plain build has
-    // no objective at all, so it is this one that says the objective half of
-    // both counts is in the repr — and that the group-list half of the config
-    // reached the builder, since the anchor is what it asked for.
+    // no anchor objective, so it is this one that says the objective extras
+    // show up in the repr — and that the group-list half of the config reached
+    // the builder, since the anchor is what it asked for.
     let anchored_config = SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
@@ -15848,11 +15794,11 @@ fn a_document_builds_its_colloscope_model() {
         ..SolveConfig::default()
     };
     let anchored_stats = anchored_config
-        .build_model(data.get_inner_data(), &mut |_line| {})
-        .expect("the anchored model builds")
+        .build_ir(data.get_inner_data(), &mut |_line| {})
+        .expect("the anchored IR builds")
         .stats();
-    assert!(anchored_stats.objective_extra_count > 0);
-    assert!(anchored_stats.objective_defining_constraint_count > 0);
+    assert!(anchored_stats.num_extras > stats.num_extras);
+    assert!(anchored_stats.num_objectives > stats.num_objectives);
 
     let (anchored_variables, anchored_constraints) = counts(&anchored_stats);
     assert_eq!(
@@ -15866,7 +15812,7 @@ fn a_document_builds_its_colloscope_model() {
     // The log the script collected is the builder's own, verbatim: the first
     // line rust's own build emits is the first line python was handed.
     let mut first = None;
-    let _ = free_config.build_model(data.get_inner_data(), &mut |line| {
+    let _ = free_config.build_ir(data.get_inner_data(), &mut |line| {
         first.get_or_insert_with(|| line.to_owned());
     });
     let lines = global::<Vec<String>>(&globals, "lines");
@@ -15878,18 +15824,19 @@ fn a_document_builds_its_colloscope_model() {
 /// A built problem goes out as an MPS file, the whole one or the checker one
 ///
 /// The file format is the mps crate's business and is tested there; what this
-/// says is that python reaches that writer with the problem the config built,
-/// that `checker=True` picks the other of the two problems one build carries,
-/// and that a failure on the way arrives as an `ExportError` naming the file.
+/// says is that python reaches that writer with the problem lowered directly
+/// from the configured IR, that `checker=True` strips objectives before
+/// lowering, and that a failure on the way arrives as an `ExportError` naming
+/// the file.
 ///
 /// Each file is read back and asked how many rows it holds — an MPS file has
 /// one row for the objective and one per constraint — and the answer is
-/// compared with the problem rust builds here from the same document. A file
+/// compared with the problem rust lowers here from the same document. A file
 /// written from the wrong problem, or from no config at all, would not match.
 #[test]
 fn a_model_exports_to_mps() {
     use collomatique_constraints_colloscopes::{
-        GroupListRecompute, GroupListSolveData, SolveConfig,
+        GroupListRecompute, GroupListSolveData, SolveConfig, lower_to_ilp_problem,
     };
 
     let dir = workspace("export-mps");
@@ -15939,13 +15886,13 @@ fn a_model_exports_to_mps() {
         .map(|(id, _group_list)| id)
         .expect("the fixture holds the Automatique list");
 
-    let build = |config: SolveConfig| {
+    let build_ir = |config: SolveConfig| {
         config
-            .build_model(data.get_inner_data(), &mut |_line| {})
-            .expect("the fixture's model builds")
+            .build_ir(data.get_inner_data(), &mut |_line| {})
+            .expect("the fixture's IR builds")
     };
 
-    let built = build(SolveConfig {
+    let built_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
             GroupListSolveData {
@@ -15956,7 +15903,8 @@ fn a_model_exports_to_mps() {
         )]),
         ..SolveConfig::default()
     });
-    let full_rows = built.problem().get_constraints().len() + 1;
+    let full_pb = lower_to_ilp_problem(&built_ir).expect("full IR lowers to ILP");
+    let full_rows = full_pb.get_constraints().len() + 1;
     assert!(full_rows > 1);
     assert_eq!(rows(&full_target), full_rows);
 
@@ -15966,9 +15914,8 @@ fn a_model_exports_to_mps() {
     assert_eq!(rows(&again_target), full_rows);
 
     // The anchored problem carries an objective, and its checker problem is the
-    // constraints without what only that objective needed. Two problems out of
-    // one build, and the flag chooses between them.
-    let anchored = build(SolveConfig {
+    // constraints without what only that objective needed.
+    let anchored_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(
             automatic,
             GroupListSolveData {
@@ -15979,21 +15926,39 @@ fn a_model_exports_to_mps() {
         )]),
         ..SolveConfig::default()
     });
-    let checker_rows = anchored.checker_problem().get_constraints().len() + 1;
-    assert!(checker_rows < anchored.problem().get_constraints().len() + 1);
-    assert_eq!(
-        rows(&anchored_target),
-        anchored.problem().get_constraints().len() + 1
+    let anchored_pb = lower_to_ilp_problem(&anchored_ir).expect("anchored IR lowers to ILP");
+    let checker_pb =
+        lower_to_ilp_problem(&anchored_ir.without_objectives()).expect("checker IR lowers to ILP");
+    assert!(
+        anchored_pb
+            .get_objective()
+            .get_function()
+            .coefficients()
+            .len()
+            > 0
     );
+    assert_eq!(
+        checker_pb
+            .get_objective()
+            .get_function()
+            .coefficients()
+            .len(),
+        0
+    );
+    let anchored_rows = anchored_pb.get_constraints().len() + 1;
+    let checker_rows = checker_pb.get_constraints().len() + 1;
+    assert!(checker_rows < anchored_rows);
+    assert_eq!(rows(&anchored_target), anchored_rows);
     assert_eq!(rows(&checker_target), checker_rows);
 
     // And the pinned config's problem, which is a third one again: the group
     // list keeps the groups it has, so there is less to write down.
-    let pinned = build(SolveConfig {
+    let pinned_ir = build_ir(SolveConfig {
         group_lists: BTreeMap::from([(automatic, GroupListSolveData { recompute: None })]),
         ..SolveConfig::default()
     });
-    let pinned_rows = pinned.problem().get_constraints().len() + 1;
+    let pinned_pb = lower_to_ilp_problem(&pinned_ir).expect("pinned IR lowers to ILP");
+    let pinned_rows = pinned_pb.get_constraints().len() + 1;
     assert_ne!(pinned_rows, full_rows);
     assert_eq!(rows(&pinned_target), pinned_rows);
 
@@ -16007,17 +15972,183 @@ fn a_model_exports_to_mps() {
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }
 
-/// A colloscope the model cannot read is refused before an engine is looked for
+/// Direct IR MPS export matches `lower_to_ilp_problem` byte-for-byte and
+/// agrees with `ColloHighsSolver` and `CompiledEvaluator` within `1e-6`.
+#[test]
+fn a_model_mps_export_preserves_polarity_and_solves_with_highs() {
+    use std::collections::HashMap;
+
+    use collomatique_constraints_colloscopes::{
+        CompiledEvaluator, GroupListRecompute, GroupListSolveData, PeriodSolveData, SolveConfig,
+        lower_to_ilp_problem,
+    };
+    use collomatique_ilp::solvers::collo_highs::ColloHighsSolver;
+    use collomatique_ilp::solvers::{Solver, SolverModel};
+
+    let dir = workspace("export-mps-polarity");
+    let source = dir.join("polarity.collomatique");
+    blame_happy_path_document(&source);
+
+    let full_target = dir.join("full.mps");
+    let checker_target = dir.join("checker.mps");
+
+    run(include_str!("scripts/export_mps_polarity.py"), |globals| {
+        globals.set_item("source", &source)?;
+        globals.set_item("full_target", &full_target)?;
+        globals.set_item("checker_target", &checker_target)?;
+        Ok(())
+    });
+
+    let data = reload(&source);
+    let inner = data.get_inner_data();
+    let periods: Vec<_> = inner.params.periods.period_ids().collect();
+    let (p0, p1) = (periods[0], periods[1]);
+    let gl0 = inner
+        .params
+        .group_lists
+        .group_list_map
+        .keys()
+        .next()
+        .expect("the fixture holds a group list");
+
+    let config = SolveConfig {
+        periods: BTreeMap::from([
+            (
+                p0,
+                PeriodSolveData {
+                    recompute: false,
+                    use_current_values: true,
+                },
+            ),
+            (
+                p1,
+                PeriodSolveData {
+                    recompute: true,
+                    use_current_values: true,
+                },
+            ),
+        ]),
+        group_lists: BTreeMap::from([(
+            gl0,
+            GroupListSolveData {
+                recompute: Some(GroupListRecompute {
+                    previous_values_as_objective: true,
+                }),
+            },
+        )]),
+        objectify_cross_fixed_period: Some(1000.0),
+        l1_anchor_weight: 500.0,
+    };
+
+    let ir = config
+        .build_ir(inner, &mut |_line| {})
+        .expect("configured IR builds");
+    let checker_ir = ir.without_objectives();
+
+    let direct_pb = lower_to_ilp_problem(&ir).expect("direct IR lowers to ILP");
+    let checker_pb = lower_to_ilp_problem(&checker_ir).expect("checker IR lowers to ILP");
+
+    // 1. Byte-for-byte MPS parity with direct IR -> ILP lowering.
+    let expected_full =
+        collomatique_mps::generate_mps(&direct_pb, &collomatique_mps::generate_names(&direct_pb));
+    let expected_checker =
+        collomatique_mps::generate_mps(&checker_pb, &collomatique_mps::generate_names(&checker_pb));
+    assert_eq!(
+        std::fs::read_to_string(&full_target).expect("read full.mps"),
+        expected_full,
+        "Python export_mps(full) must match lower_to_ilp_problem byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&checker_target).expect("read checker.mps"),
+        expected_checker,
+        "Python export_mps(checker=True) must match lower_to_ilp_problem(without_objectives) byte-for-byte"
+    );
+
+    // 2. HiGHS feasibility & CompiledEvaluator objective parity within 1e-6.
+    let solver = ColloHighsSolver::new();
+    let direct_sol = solver
+        .build_model(&direct_pb)
+        .solve()
+        .expect("direct ILP problem must be feasible");
+    let checker_sol = solver
+        .build_model(&checker_pb)
+        .solve()
+        .expect("checker ILP problem must be feasible");
+
+    let direct_obj = direct_sol.eval();
+    assert!(
+        checker_sol.eval().abs() < 1e-6,
+        "checker problem must have zero objective, got {}",
+        checker_sol.eval()
+    );
+
+    let eval = CompiledEvaluator::from_model(&ir);
+    let mut scratch = eval.new_scratch();
+
+    let direct_values: HashMap<String, f64> = direct_sol
+        .get_values()
+        .into_iter()
+        .map(|(k, v)| (format!("{k:?}"), v))
+        .collect();
+    let direct_base_vals: Vec<i64> = ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            let key = format!("Base({var:?})");
+            direct_values
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing base var {key} in direct ILP solution"))
+                .round() as i64
+        })
+        .collect();
+    assert!(
+        eval.is_feasible(&direct_base_vals, &mut scratch)
+            .expect("direct base values valid"),
+        "direct ILP optimal solution must be feasible in CompiledEvaluator"
+    );
+    let direct_eval_obj = eval
+        .eval_objective(&direct_base_vals, &mut scratch)
+        .expect("direct eval_objective valid");
+    assert!(
+        (direct_eval_obj - direct_obj).abs() < 1e-6,
+        "CompiledEvaluator::eval_objective ({direct_eval_obj}) != direct HiGHS optimal ({direct_obj})"
+    );
+
+    let checker_values: HashMap<String, f64> = checker_sol
+        .get_values()
+        .into_iter()
+        .map(|(k, v)| (format!("{k:?}"), v))
+        .collect();
+    let checker_base_vals: Vec<i64> = checker_ir
+        .base_vars()
+        .iter()
+        .map(|(var, _)| {
+            let key = format!("Base({var:?})");
+            checker_values
+                .get(&key)
+                .unwrap_or_else(|| panic!("missing base var {key} in checker ILP solution"))
+                .round() as i64
+        })
+        .collect();
+    let checker_eval = CompiledEvaluator::from_model(&checker_ir);
+    let mut checker_scratch = checker_eval.new_scratch();
+    assert!(
+        checker_eval
+            .is_feasible(&checker_base_vals, &mut checker_scratch)
+            .expect("checker base values valid"),
+        "checker ILP solution must be feasible in CompiledEvaluator"
+    );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// A colloscope the model cannot read is refused with `ValueError` or `TypeError`
 ///
-/// The happy path of `model.blame` needs an engine subprocess, which no test in
-/// this crate spawns; what this says is everything that happens before one is
-/// asked for — that the value crosses the boundary by id, that a colloscope of
-/// another shape is refused there rather than panicked over, and that the
-/// refusal is a `ValueError` naming the mismatch.
-///
-/// The refusal order is the point: the colloscope is read, then judged against
-/// the model's own parameters, and only then is a machine looked for. So this
-/// runs on a machine with no engine at all.
+/// `model.blame` evaluates in memory without an external engine; this test
+/// covers the refusal surface — that the value crosses the boundary by id,
+/// that an out-of-range group, fixed group-list mismatch, or impossible cell is
+/// refused with `ValueError` naming the mismatch, and that extra arguments or
+/// the removed `engine=` / `on_log=` keywords raise `TypeError`.
 ///
 /// The document is the filled synthetic colloscope of the read surface's
 /// commit ([colloscope_document]) — the example was never resolved, so it has
@@ -16033,9 +16164,8 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
         Ok(())
     });
 
-    // One sentence for the one mistake, whichever of the distances it was
-    // found at: this colloscope and this model are not about the same document
-    // or disagree on a fixed group list.
+    // One sentence for the one mistake, whichever of the checks found it:
+    // this colloscope and this model do not fit together.
     let out_of_range = global::<String>(&globals, "out_of_range");
     assert!(
         out_of_range.contains("not compatible with the model"),
@@ -16045,6 +16175,11 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
     assert!(
         fixed_mismatch.contains("not compatible with the model"),
         "the refusal should say what does not fit: {fixed_mismatch}"
+    );
+    let impossible_cell = global::<String>(&globals, "impossible_cell");
+    assert!(
+        impossible_cell.contains("not compatible with the model"),
+        "the refusal should say what does not fit: {impossible_cell}"
     );
 
     // The detached refusal says what a key may be, and where to get one.
@@ -16061,6 +16196,205 @@ fn a_blame_refuses_a_colloscope_the_model_cannot_read() {
         not_a_colloscope.contains("ColloscopeData") && not_a_colloscope.contains("interrogations"),
         "the refusal should name the class expected: {not_a_colloscope}"
     );
+
+    std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
+}
+
+/// A small solvable two-period document with a valid solved colloscope, for
+/// exercising `model.blame` in-process across `ColloscopeSolveConfig` options.
+fn blame_happy_path_document(path: &Path) {
+    use collomatique_state_colloscopes::assignments::Assignments;
+    use collomatique_state_colloscopes::group_lists::{GroupList, GroupListParameters, GroupLists};
+    use collomatique_state_colloscopes::ids::Id as _;
+    use collomatique_state_colloscopes::periods::Periods;
+    use collomatique_state_colloscopes::slots::{Slot, Slots};
+    use collomatique_state_colloscopes::students::{Student, Students};
+    use collomatique_state_colloscopes::subjects::Subjects;
+    use collomatique_state_colloscopes::teachers::{Teacher, Teachers};
+    use collomatique_state_colloscopes::weeks::{WeekDesc, Weeks};
+    use collomatique_state_colloscopes::{
+        Data, GroupListId, InnerData, PeriodId, SlotId, StudentId, Subject, SubjectId,
+        SubjectInterrogationParameters, SubjectParameters, SubjectPeriodicity, TeacherId, WeekId,
+    };
+
+    let period = |n: u64| unsafe { PeriodId::new(n) };
+    let week = |n: u64| unsafe { WeekId::new(n) };
+    let subject = |n: u64| unsafe { SubjectId::new(n) };
+    let teacher = |n: u64| unsafe { TeacherId::new(n) };
+    let slot = |n: u64| unsafe { SlotId::new(n) };
+    let student = |n: u64| unsafe { StudentId::new(n) };
+    let group_list = |n: u64| unsafe { GroupListId::new(n) };
+
+    let (p0, p1) = (period(1), period(2));
+    let (w0, w1, w2, w3) = (week(81), week(82), week(83), week(84));
+    let maths = subject(11);
+    let t0 = teacher(21);
+    let slot0 = slot(71);
+    let (s0, s1, s_extra) = (student(31), student(32), student(33));
+    let gl0 = group_list(51);
+
+    let mut inner_data = InnerData::default();
+    inner_data.params.periods =
+        Periods::from_ordered_ids(None, vec![p0, p1]).expect("distinct periods");
+    inner_data.params.weeks = Weeks::from_period_rows(vec![
+        (
+            p0,
+            vec![(w0, WeekDesc::new(true)), (w1, WeekDesc::new(true))],
+        ),
+        (
+            p1,
+            vec![(w2, WeekDesc::new(true)), (w3, WeekDesc::new(true))],
+        ),
+    ])
+    .expect("distinct weeks");
+
+    inner_data.params.subjects = Subjects {
+        ordered_subject_list: vec![(
+            maths,
+            Subject {
+                parameters: SubjectParameters {
+                    name: "Maths".to_owned(),
+                    interrogation_parameters: Some(SubjectInterrogationParameters {
+                        students_per_group: nonzero_range((1, 1)),
+                        groups_per_interrogation: nonzero_range((1, 1)),
+                        duration: collomatique_time::NonZeroMinutes::new(60)
+                            .expect("an hour is non-zero"),
+                        take_duration_into_account: true,
+                        periodicity: SubjectPeriodicity::ExactlyPeriodic {
+                            periodicity_in_weeks: NonZeroU32::new(2).expect("two is non-zero"),
+                        },
+                    }),
+                },
+                excluded_periods: BTreeSet::new(),
+                week_pattern: None,
+            },
+        )]
+        .try_into()
+        .expect("distinct subjects"),
+    };
+
+    inner_data.params.teachers = Teachers {
+        teacher_map: [(
+            t0,
+            Teacher {
+                desc: person("Alice", "Euler", None, None),
+                subjects: BTreeSet::from([maths]),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+
+    let slot_start = collomatique_time::SlotStart {
+        weekday: collomatique_time::Weekday(chrono::Weekday::Mon),
+        start_time: collomatique_time::WholeMinuteTime::new(
+            chrono::NaiveTime::from_hms_opt(9, 0, 0).expect("a clock time"),
+        )
+        .expect("a whole minute"),
+    };
+    inner_data.params.slots = Slots::from_subject_rows(vec![(
+        maths,
+        vec![(
+            slot0,
+            Slot {
+                subject_id: maths,
+                teacher_id: t0,
+                start_time: slot_start,
+                extra_info: String::new(),
+                week_pattern: None,
+                cost: 0,
+            },
+        )],
+    )])
+    .expect("distinct slots");
+
+    inner_data.params.students = Students {
+        student_map: [
+            (
+                s0,
+                Student {
+                    desc: person("Bob", "Alpha", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                s1,
+                Student {
+                    desc: person("Clara", "Beta", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+            (
+                s_extra,
+                Student {
+                    desc: person("Dorian", "Gamma", None, None),
+                    excluded_periods: BTreeSet::new(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    inner_data.params.assignments = Assignments {
+        map: [
+            ((p0, maths), BTreeSet::from([s0, s1])),
+            ((p1, maths), BTreeSet::from([s0, s1])),
+        ]
+        .into_iter()
+        .collect(),
+    };
+
+    let groupes = GroupList::from_params(GroupListParameters {
+        name: "Groupes".to_owned(),
+        students_per_group: nonzero_range((1, 1)),
+        group_names: vec![None, None],
+    });
+    inner_data.params.group_lists = GroupLists {
+        group_list_map: [(gl0, groupes)].into_iter().collect(),
+        subjects_associations: [((p0, maths), gl0), ((p1, maths), gl0)]
+            .into_iter()
+            .collect(),
+    };
+
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w0, BTreeSet::from([0]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w1, BTreeSet::from([1]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w2, BTreeSet::from([0]));
+    inner_data
+        .colloscope
+        .set_interrogation(slot0, w3, BTreeSet::from([1]));
+    inner_data
+        .colloscope
+        .set_group_list(gl0, [(s0, 0), (s1, 1)].into_iter().collect());
+
+    let data = Data::from_inner_data(inner_data).expect("valid blame happy-path fixture");
+    let content = collomatique_storage::serialize_data(data.get_inner_data())
+        .expect("fixture ids fit the file format");
+    std::fs::write(path, content).expect("the fixture should be writable");
+}
+
+/// `model.blame` evaluates configured models in-process without any engine
+#[test]
+fn a_blame_evaluates_configured_models_in_process() {
+    let dir = workspace("blame-happy-path");
+    let source = dir.join("blame_happy_path.collomatique");
+    blame_happy_path_document(&source);
+
+    let globals = run(include_str!("scripts/blame_happy_path.py"), |globals| {
+        globals.set_item("source", &source)?;
+        Ok(())
+    });
+
+    assert!(global::<usize>(&globals, "empty_count") > 0);
+    assert!(global::<usize>(&globals, "fixed_only_count") > 0);
+    assert!(global::<usize>(&globals, "cross_hard_count") > 0);
+    assert_eq!(global::<usize>(&globals, "not_concerned_count"), 1);
 
     std::fs::remove_dir_all(&dir).expect("the temporary directory should be removable");
 }

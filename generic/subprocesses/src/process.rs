@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 // each child is spawned with a controlling tty, so a parent's death closes the pty master and
 // hangs up the child (SIGHUP → terminate). On windows a kill-on-close Job Object provides the
 // equivalent guarantee (see `job` below). No other platform has a mechanism here, so refuse to
-// build rather than silently orphan solver processes.
+// build rather than silently orphan worker processes.
 #[cfg(not(any(unix, windows)))]
 compile_error!(
     "collomatique-subprocesses teardown requires a controlling-tty (unix) or job-object (windows) backend"
@@ -430,10 +430,7 @@ impl Process {
                 let mut buf = Vec::new();
                 match buf_reader.read_until(b'\n', &mut buf) {
                     Ok(0) => {
-                        let exit_code = match child.lock().unwrap().wait() {
-                            Ok(code) => code,
-                            Err(_) => None,
-                        };
+                        let exit_code = child.lock().unwrap().wait().unwrap_or_default();
                         on_exit(exit_code);
                         break;
                     }

@@ -1,8 +1,8 @@
 //! The colloscope application's half of the RPC protocol.
 //!
-//! [`collomatique_rpc`] owns the transport, the ILP and strategy jobs, and the
-//! envelopes that carry them. Everything below mentions a colloscope document,
-//! which is exactly why it is not there.
+//! [`collomatique_rpc`] owns the transport and the generic envelopes that carry
+//! messages. Everything below mentions a colloscope document, which is exactly
+//! why it is not there.
 //!
 //! What rides on it is the hosted Python script: the host says which script to
 //! run, and the script asks for the document and hands one back. The

@@ -538,7 +538,7 @@ pub enum ViolationCategoryKey {
     },
 }
 
-impl collomatique_ilp_modeler::ViolationImplication for ConstraintDesc {
+impl collomatique_model_ir::ViolationImplication for ConstraintDesc {
     type CategoryKey = ViolationCategoryKey;
 
     fn violation_category(&self) -> Option<Self::CategoryKey> {
@@ -1150,7 +1150,7 @@ mod tests {
 
     #[test]
     fn student_not_concerned_by_group_list_is_uncategorized_and_only_self_implies() {
-        use collomatique_ilp_modeler::ViolationImplication;
+        use collomatique_model_ir::ViolationImplication;
 
         let c1 = ConstraintDesc::Level4(PreferenceConstraint::StudentNotConcernedByGroupList {
             student: student(1),

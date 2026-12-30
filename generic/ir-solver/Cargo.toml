@@ -1,0 +1,17 @@
+[package]
+name = "collomatique-ir-solver"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+serde = ["dep:serde", "collomatique-model-ir/serde"]
+
+[dependencies]
+collomatique-model-ir = { path = "../model-ir" }
+serde = { workspace = true, features = ["derive"], optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

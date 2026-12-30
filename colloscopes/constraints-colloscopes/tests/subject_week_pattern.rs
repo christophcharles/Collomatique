@@ -18,12 +18,14 @@
 //! The document is built through the checked op path, not from a
 //! `.collomatique` fixture: the file format does not carry the field yet.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 use collomatique_constraints_colloscopes::{
-    ColloscopeModel, ConstraintDesc, ConstraintSource, ExtraVarName, InfeasibleConstraint,
-    InternalVar, ProgressiveConstraint, StructuralConstraint, Var, build_model,
+    ColloscopeIrModel, ConstraintDesc, ExtraVarName, InfeasibleConstraint, ProgressiveConstraint,
+    StructuralConstraint, Var,
 };
 use collomatique_state::{AppState, traits::Manager};
 use collomatique_state_colloscopes::{
@@ -296,15 +298,13 @@ fn build_document(scenario: Scenario) -> Built {
 }
 
 /// Every `PeriodicityOncePerBlockInfeasible` row the model carries.
-fn block_infeasibilities(model: &ColloscopeModel) -> Vec<&InfeasibleConstraint> {
-    model
-        .problem()
-        .get_constraints()
+fn block_infeasibilities(ir: &ColloscopeIrModel) -> Vec<&InfeasibleConstraint> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level0(
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level0(
                 c @ InfeasibleConstraint::PeriodicityOncePerBlockInfeasible { .. },
-            )) => Some(c),
+            ) => Some(c),
             _ => None,
         })
         .collect()
@@ -312,20 +312,16 @@ fn block_infeasibilities(model: &ColloscopeModel) -> Vec<&InfeasibleConstraint> 
 
 /// Every `(first_week, last_week)` a `PeriodicityInterrogationCountExact` row
 /// covers for `subject`.
-fn exact_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
-    model
-        .problem()
-        .get_constraints()
+fn exact_count_windows(ir: &ColloscopeIrModel, subject: SubjectId) -> BTreeSet<(usize, usize)> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level3(
-                ProgressiveConstraint::PeriodicityInterrogationCountExact {
-                    subject: s,
-                    first_week,
-                    last_week,
-                    ..
-                },
-            )) if *s == subject => Some((first_week.0, last_week.0)),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level3(ProgressiveConstraint::PeriodicityInterrogationCountExact {
+                subject: s,
+                first_week,
+                last_week,
+                ..
+            }) if *s == subject => Some((first_week.0, last_week.0)),
             _ => None,
         })
         .collect()
@@ -336,33 +332,26 @@ fn exact_count_windows(model: &ColloscopeModel, subject: SubjectId) -> BTreeSet<
 /// Both variable families are read: `GroupInInterrogation` is the base variable
 /// whose domain `compute_week_range` derives from the choke point, and
 /// `StudentAtInterrogation` is the extra every periodicity sum is written over.
-fn weeks_with_variables(model: &ColloscopeModel, slot: SlotId) -> BTreeSet<usize> {
-    model
-        .problem()
-        .get_variables()
-        .keys()
-        .filter_map(|var| match var {
-            InternalVar::Base(Var::GroupInInterrogation { slot: s, week, .. })
-            | InternalVar::Extra(ExtraVarName::StudentAtInterrogation { slot: s, week, .. })
-                if *s == slot =>
-            {
-                Some(week.0)
-            }
-            _ => None,
-        })
-        .collect()
+fn weeks_with_variables(ir: &ColloscopeIrModel, slot: SlotId) -> BTreeSet<usize> {
+    let base_weeks = ir.base_vars().iter().filter_map(|(var, _)| match var {
+        Var::GroupInInterrogation { slot: s, week, .. } if *s == slot => Some(week.0),
+        _ => None,
+    });
+    let extra_weeks = ir.extra_names().iter().filter_map(|extra| match extra {
+        ExtraVarName::StudentAtInterrogation { slot: s, week, .. } if *s == slot => Some(week.0),
+        _ => None,
+    });
+    base_weeks.chain(extra_weeks).collect()
 }
 
 /// Every global week carrying an `IncompatSaturated` row.
-fn incompat_saturated_weeks(model: &ColloscopeModel) -> BTreeSet<usize> {
-    model
-        .problem()
-        .get_constraints()
+fn incompat_saturated_weeks(ir: &ColloscopeIrModel) -> BTreeSet<usize> {
+    ir.constraints()
         .iter()
-        .filter_map(|(_constraint, source)| match source {
-            ConstraintSource::User(ConstraintDesc::Level1(
-                StructuralConstraint::IncompatSaturated { week, .. },
-            )) => Some(week.0),
+        .filter_map(|(_expr, desc)| match desc {
+            ConstraintDesc::Level1(StructuralConstraint::IncompatSaturated { week, .. }) => {
+                Some(week.0)
+            }
             _ => None,
         })
         .collect()
@@ -373,9 +362,9 @@ fn nine_weeks_do_not_tile_into_blocks_of_two() {
     // The state layer accepts this document — the multiple rule is solver-side
     // blame, not a gate invariant — so the builder is where it surfaces.
     let built = build_document(Scenario::default());
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
-    let infeasible = block_infeasibilities(&model);
+    let infeasible = block_infeasibilities(&ir);
     assert_eq!(
         infeasible.len(),
         2,
@@ -407,19 +396,19 @@ fn a_subject_week_pattern_makes_the_blocks_tile() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
     assert!(
-        block_infeasibilities(&model).is_empty(),
+        block_infeasibilities(&ir).is_empty(),
         "eight subject-active weeks tile into blocks of two, so no infeasible row \
          should be emitted, found {:?}",
-        block_infeasibilities(&model),
+        block_infeasibilities(&ir),
     );
 
     // Four blocks, one of them stretching around the pause: the pairs are
     // (0,1) (2,3) (4,5) and (6,8).
     assert_eq!(
-        exact_count_windows(&model, built.maths),
+        exact_count_windows(&ir, built.maths),
         BTreeSet::from([(0, 1), (2, 3), (4, 5), (6, 8)]),
         "the tiling should chunk the subject-active weeks, not the calendar ones",
     );
@@ -431,9 +420,9 @@ fn a_paused_week_carries_no_interrogation_variable() {
         maths_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
-    let maths_weeks = weeks_with_variables(&model, built.maths_slot);
+    let maths_weeks = weeks_with_variables(&ir, built.maths_slot);
     assert!(
         !maths_weeks.contains(&PAUSED_WEEK),
         "the subject's pattern switches week {PAUSED_WEEK} off, so nothing can be \
@@ -446,7 +435,7 @@ fn a_paused_week_carries_no_interrogation_variable() {
     );
 
     // The pattern is per subject: physics does not wear it and keeps week 7.
-    let physics_weeks = weeks_with_variables(&model, built.physics_slot);
+    let physics_weeks = weeks_with_variables(&ir, built.physics_slot);
     assert_eq!(
         physics_weeks,
         (0..WEEK_COUNT).collect::<BTreeSet<_>>(),
@@ -463,9 +452,9 @@ fn an_exactly_periodic_subject_keeps_one_run_across_the_pause() {
         physics_paused: true,
         ..Default::default()
     });
-    let model = build_model(&built.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&built.params, &BTreeMap::new());
 
-    let windows = exact_count_windows(&model, built.physics);
+    let windows = exact_count_windows(&ir, built.physics);
     assert_eq!(
         windows,
         BTreeSet::from([(0, 3), (1, 4), (2, 5), (3, 6), (4, 8)]),
@@ -474,18 +463,14 @@ fn an_exactly_periodic_subject_keeps_one_run_across_the_pause() {
     );
 
     // A cut run would show up as an infeasibility instead of windows.
-    let cut = model
-        .problem()
-        .get_constraints()
-        .iter()
-        .any(|(_c, source)| {
-            matches!(
-                source,
-                ConstraintSource::User(ConstraintDesc::Level0(
-                    InfeasibleConstraint::PeriodicityExactlyPeriodicInfeasible { .. }
-                ))
+    let cut = ir.constraints().iter().any(|(_expr, desc)| {
+        matches!(
+            desc,
+            ConstraintDesc::Level0(
+                InfeasibleConstraint::PeriodicityExactlyPeriodicInfeasible { .. }
             )
-        });
+        )
+    });
     assert!(
         !cut,
         "the run is eight weeks long, longer than the periodicity of four"
@@ -502,9 +487,9 @@ fn an_incompat_stops_at_a_paused_week() {
         maths_incompat: true,
         ..Default::default()
     });
-    let model = build_model(&paused.params, &BTreeMap::new());
+    let ir = common::build_specialized_ir(&paused.params, &BTreeMap::new());
     assert_eq!(
-        incompat_saturated_weeks(&model),
+        incompat_saturated_weeks(&ir),
         (0..WEEK_COUNT)
             .filter(|w| *w != PAUSED_WEEK)
             .collect::<BTreeSet<_>>(),
@@ -518,7 +503,10 @@ fn an_incompat_stops_at_a_paused_week() {
         ..Default::default()
     });
     assert_eq!(
-        incompat_saturated_weeks(&build_model(&running.params, &BTreeMap::new())),
+        incompat_saturated_weeks(&common::build_specialized_ir(
+            &running.params,
+            &BTreeMap::new()
+        )),
         (0..WEEK_COUNT).collect::<BTreeSet<_>>(),
     );
 }
